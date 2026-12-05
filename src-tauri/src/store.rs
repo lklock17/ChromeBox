@@ -110,6 +110,8 @@ pub struct AppSettings {
     pub auto_submit_appeal: bool,
     #[serde(default = "default_true")]
     pub auto_check_updates: bool,
+    #[serde(default)]
+    pub sidebar_collapsed: bool,
 }
 
 impl Default for AppSettings {
@@ -124,6 +126,7 @@ impl Default for AppSettings {
             scan_threads: default_scan_threads(),
             auto_submit_appeal: true,
             auto_check_updates: true,
+            sidebar_collapsed: false,
         }
     }
 }

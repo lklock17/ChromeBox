@@ -259,10 +259,12 @@ pub fn launch_installer(path: &Path) -> Result<(), String> {
         Command::new("msiexec.exe")
             .arg("/i")
             .arg(path)
+            .arg("/passive")
             .spawn()
             .map_err(|e| format!("Gagal menjalankan installer MSI: {e}"))?;
     } else {
         Command::new(path)
+            .args(["/P", "/UPDATE", "/R"])
             .spawn()
             .map_err(|e| format!("Gagal menjalankan installer EXE: {e}"))?;
     }

@@ -1,6 +1,6 @@
 [package]
 name = "chromebox"
-version = "1.1.0"
+version = "1.2.0"
 description = "ChromeBox - Chrome Profile Launcher Panel"
 authors = ["Devcurl"]
 edition = "2021"

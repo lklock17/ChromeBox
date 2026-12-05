@@ -201,6 +201,11 @@
       text.includes("has not been suspended on this account") ||
       text.includes("has not been suspended") ||
       text.includes("not been suspended") ||
+      text.includes("your antigravity access is active") ||
+      text.includes("access to antigravity is active") ||
+      text.includes("antigravity access is active") ||
+      text.includes("is active on this account") ||
+      (text.includes("antigravity") && text.includes("no action is needed")) ||
       text.includes("access has been restored") ||
       text.includes("access to antigravity has been reactivated") ||
       text.includes("has been reactivated")

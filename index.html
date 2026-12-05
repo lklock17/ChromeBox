@@ -7,7 +7,26 @@
     <link rel="stylesheet" href="/src/style.css" />
   </head>
   <body>
-    <div id="app" class="app-shell">
+    <div class="window-frame">
+      <header class="titlebar" id="titlebar">
+        <div class="titlebar-left">
+          <button id="btnToggleSidebar" class="titlebar-toggle-btn" title="Ciutkan / Lebarkan Sidebar"></button>
+          <div class="titlebar-drag" data-tauri-drag-region>
+            <span id="titlebarLogo" class="titlebar-logo" data-tauri-drag-region></span>
+            <span class="titlebar-title" data-tauri-drag-region>ChromeBox</span>
+            <span class="titlebar-sub" data-tauri-drag-region>Chrome Profile Panel</span>
+            <span id="titlebarVersion" class="titlebar-ver" data-tauri-drag-region>v1.2.0</span>
+          </div>
+        </div>
+        <div class="titlebar-drag-spacer" data-tauri-drag-region></div>
+        <div class="titlebar-controls">
+          <button id="btnWinMin" class="titlebar-btn" title="Minimize"></button>
+          <button id="btnWinMax" class="titlebar-btn" title="Maximize"></button>
+          <button id="btnWinClose" class="titlebar-btn close" title="Tutup"></button>
+        </div>
+      </header>
+
+      <div id="app" class="app-shell">
       <aside class="sidebar">
         <div class="brand">
           <div class="brand-logo" id="brandLogo"></div>
@@ -20,23 +39,23 @@
         <div class="sidebar-scroll">
           <nav class="nav-section">
             <div class="nav-label">Tampilan</div>
-            <button class="nav-item active" data-filter="all">
+            <button class="nav-item active" data-filter="all" title="Semua Profil">
               <span class="nav-icon" data-icon="grid"></span>
               <span class="nav-title">Semua Profil</span>
               <span class="nav-badge" id="countAll">0</span>
             </button>
-            <button class="nav-item" data-filter="pinned">
-              <span class="nav-icon" data-icon="star"></span>
+            <button class="nav-item" data-filter="pinned" title="Favorit">
+              <span class="nav-icon icon-gold" data-icon="star"></span>
               <span class="nav-title">Favorit</span>
               <span class="nav-badge" id="countPinned">0</span>
             </button>
-            <button class="nav-item" data-filter="recent">
-              <span class="nav-icon" data-icon="clock"></span>
+            <button class="nav-item" data-filter="recent" title="Sering Dipakai">
+              <span class="nav-icon icon-sky" data-icon="clock"></span>
               <span class="nav-title">Sering Dipakai</span>
               <span class="nav-badge" id="countRecent">0</span>
             </button>
-            <button class="nav-item" data-filter="custom">
-              <span class="nav-icon" data-icon="folderPlus"></span>
+            <button class="nav-item" data-filter="custom" title="Profil Custom">
+              <span class="nav-icon icon-teal" data-icon="folderPlus"></span>
               <span class="nav-title">Profil Custom</span>
               <span class="nav-badge" id="countCustom">0</span>
             </button>
@@ -44,18 +63,18 @@
 
           <nav class="nav-section">
             <div class="nav-label">Antigravity</div>
-            <button class="nav-item" data-filter="ag_active">
-              <span class="status-mini-dot dot-ag-active"></span>
+            <button class="nav-item" data-filter="ag_active" title="AG Aktif (Hidup)">
+              <span class="nav-icon icon-ag-active" data-icon="shieldCheck"></span>
               <span class="nav-title">AG Aktif (Hidup)</span>
               <span class="nav-badge badge-ag-active" id="countAgActive">0</span>
             </button>
-            <button class="nav-item" data-filter="ag_suspended">
-              <span class="status-mini-dot dot-ag-suspended"></span>
+            <button class="nav-item" data-filter="ag_suspended" title="AG Suspend">
+              <span class="nav-icon icon-ag-suspended" data-icon="shieldAlert"></span>
               <span class="nav-title">AG Suspend</span>
               <span class="nav-badge badge-ag-suspended" id="countAgSuspended">0</span>
             </button>
-            <button class="nav-item" data-filter="ag_unchecked">
-              <span class="status-mini-dot dot-ag-unchecked"></span>
+            <button class="nav-item" data-filter="ag_unchecked" title="AG Belum Dicek">
+              <span class="nav-icon icon-ag-unchecked" data-icon="helpCircle"></span>
               <span class="nav-title">AG Belum Dicek</span>
               <span class="nav-badge" id="countAgUnchecked">0</span>
             </button>
@@ -63,28 +82,28 @@
 
           <nav class="nav-section">
             <div class="nav-label">Status &amp; Plan</div>
-            <button class="nav-item" data-filter="logged_in">
-              <span class="status-mini-dot dot-in"></span>
+            <button class="nav-item" data-filter="logged_in" title="Login Aktif">
+              <span class="nav-icon icon-in" data-icon="userCheck"></span>
               <span class="nav-title">Login Aktif</span>
               <span class="nav-badge" id="countLoggedIn">0</span>
             </button>
-            <button class="nav-item" data-filter="paused">
-              <span class="status-mini-dot dot-paused"></span>
+            <button class="nav-item" data-filter="paused" title="Paused / Expired">
+              <span class="nav-icon icon-paused" data-icon="pauseCircle"></span>
               <span class="nav-title">Paused / Expired</span>
               <span class="nav-badge" id="countPaused">0</span>
             </button>
-            <button class="nav-item" data-filter="logged_out">
-              <span class="status-mini-dot dot-out"></span>
+            <button class="nav-item" data-filter="logged_out" title="Logout">
+              <span class="nav-icon icon-out" data-icon="logOut"></span>
               <span class="nav-title">Logout</span>
               <span class="nav-badge" id="countLoggedOut">0</span>
             </button>
-            <button class="nav-item" data-filter="paid_plan">
-              <span class="nav-icon" data-icon="sparkle"></span>
+            <button class="nav-item" data-filter="paid_plan" title="Punya Plan (Pro/Ultra)">
+              <span class="nav-icon icon-plan" data-icon="sparkle"></span>
               <span class="nav-title">Punya Plan (Pro/Ultra)</span>
               <span class="nav-badge badge-plan" id="countPaidPlan">0</span>
             </button>
-            <button class="nav-item" data-filter="multi_account">
-              <span class="nav-icon" data-icon="users"></span>
+            <button class="nav-item" data-filter="multi_account" title="Multi-Akun (2+)">
+              <span class="nav-icon icon-multi" data-icon="users"></span>
               <span class="nav-title">Multi-Akun (2+)</span>
               <span class="nav-badge" id="countMultiAccount">0</span>
             </button>
@@ -105,15 +124,18 @@
             <span class="status-text">Mengecek Chrome...</span>
           </div>
           <div class="footer-actions">
-            <button id="btnNewProfile" class="btn-secondary full-width">
+            <button id="btnNewProfile" class="btn-secondary full-width" title="Buat Profil Chrome Baru">
               <span data-icon="plus"></span>
-              <span>Profil Baru</span>
+              <span class="btn-label">Profil Baru</span>
             </button>
             <button id="btnSettings" class="icon-btn" title="Pengaturan"></button>
           </div>
           <div class="app-version-row">
-            <span id="appVersionLabel">ChromeBox v1.1.0</span>
-            <button id="btnCheckUpdate" class="version-update-btn" title="Cek pembaruan dari GitHub">Cek Update</button>
+            <span id="appVersionLabel">ChromeBox v1.2.0</span>
+            <button id="btnCheckUpdate" class="version-update-btn" title="Cek pembaruan dari GitHub">
+              <span class="btn-icon" data-icon="arrowUpCircle"></span>
+              <span class="btn-label">Cek Update</span>
+            </button>
           </div>
         </div>
       </aside>
@@ -177,6 +199,7 @@
           <div id="emptyState" class="empty-state hidden"></div>
         </section>
       </main>
+    </div>
     </div>
 
     <div id="modalBackdrop" class="modal-backdrop hidden">

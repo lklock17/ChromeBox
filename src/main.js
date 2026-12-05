@@ -39,6 +39,7 @@ const state = {
     scanThreads: 3,
     autoSubmitAppeal: true,
     autoCheckUpdates: true,
+    sidebarCollapsed: false,
   },
   chromeExe: "",
   userDataDir: "",
@@ -50,6 +51,13 @@ const state = {
 };
 
 const el = {
+  appShell: document.getElementById("app"),
+  btnToggleSidebar: document.getElementById("btnToggleSidebar"),
+  titlebarLogo: document.getElementById("titlebarLogo"),
+  titlebarVersion: document.getElementById("titlebarVersion"),
+  btnWinMin: document.getElementById("btnWinMin"),
+  btnWinMax: document.getElementById("btnWinMax"),
+  btnWinClose: document.getElementById("btnWinClose"),
   brandLogo: document.getElementById("brandLogo"),
   totalSubtitle: document.getElementById("totalSubtitle"),
   countAll: document.getElementById("countAll"),
@@ -252,6 +260,12 @@ function showToast(message, type = "info") {
 }
 
 function hydrateStaticIcons() {
+  if (el.titlebarLogo) el.titlebarLogo.innerHTML = ICONS.logo;
+  if (el.btnToggleSidebar) el.btnToggleSidebar.innerHTML = ICONS.panelLeft;
+  if (el.btnWinMin) el.btnWinMin.innerHTML = ICONS.winMin;
+  if (el.btnWinMax) el.btnWinMax.innerHTML = ICONS.winMax;
+  if (el.btnWinClose) el.btnWinClose.innerHTML = ICONS.winClose;
+
   el.brandLogo.innerHTML = ICONS.logo;
   el.btnAddGroup.innerHTML = ICONS.plus;
   el.btnSettings.innerHTML = ICONS.settings;
@@ -296,8 +310,12 @@ async function loadDashboard(showNotify = false) {
     if (el.appVersionLabel) {
       el.appVersionLabel.textContent = `ChromeBox v${state.appVersion}`;
     }
+    if (el.titlebarVersion) {
+      el.titlebarVersion.textContent = `v${state.appVersion}`;
+    }
 
     el.sortSelect.value = state.settings.sortBy || "recent";
+    syncSidebarCollapsed();
     syncViewToggleButtons();
     syncSplitModeButton();
     renderChromeStatus();
@@ -626,6 +644,14 @@ function renderSidebarCountsAndGroups() {
 
   document.querySelectorAll(".sidebar .nav-item[data-filter]").forEach((btn) => {
     btn.classList.toggle("active", btn.getAttribute("data-filter") === state.activeFilter);
+    const titleNode = btn.querySelector(".nav-title");
+    const badgeNode = btn.querySelector(".nav-badge");
+    if (badgeNode) {
+      badgeNode.classList.toggle("badge-zero", badgeNode.textContent.trim() === "0");
+    }
+    if (titleNode && badgeNode) {
+      btn.title = `${titleNode.textContent.trim()} (${badgeNode.textContent.trim()})`;
+    }
   });
 
   if (state.groups.length === 0) {
@@ -642,10 +668,10 @@ function renderSidebarCountsAndGroups() {
       const isActive = state.activeFilter === filterKey;
       return `
         <div class="group-row">
-          <button class="nav-item ${isActive ? "active" : ""}" data-group-filter="${esc(groupName)}">
+          <button class="nav-item ${isActive ? "active" : ""}" data-group-filter="${esc(groupName)}" title="${esc(groupName)} (${count})">
             <span class="nav-icon">${ICONS.tag}</span>
             <span class="nav-title">${esc(groupName)}</span>
-            <span class="nav-badge">${count}</span>
+            <span class="nav-badge ${count === 0 ? "badge-zero" : ""}">${count}</span>
           </button>
           <button class="group-delete-btn" data-delete-group="${esc(groupName)}" title="Hapus grup ${esc(groupName)}">
             ${ICONS.trash}
@@ -1912,15 +1938,35 @@ function formatBytesMb(bytes) {
   return `${(bytes / (1024 * 1024)).toFixed(2)} MiB`;
 }
 
+function syncSidebarCollapsed() {
+  const collapsed = Boolean(state.settings.sidebarCollapsed);
+  if (el.appShell) {
+    el.appShell.classList.toggle("sidebar-collapsed", collapsed);
+  }
+  if (el.btnToggleSidebar) {
+    el.btnToggleSidebar.classList.toggle("active", collapsed);
+    el.btnToggleSidebar.title = collapsed ? "Lebarkan Sidebar" : "Ciutkan ke Mode Ikon";
+  }
+}
+
+async function toggleSidebar() {
+  const next = !state.settings.sidebarCollapsed;
+  await persistSettingsPatch({ sidebarCollapsed: next });
+  syncSidebarCollapsed();
+}
+
 function renderUpdateBar() {
   if (!el.updateBar || !el.btnCheckUpdate) return;
   const info = state.updateInfo;
+  const lbl = el.btnCheckUpdate.querySelector(".btn-label");
   if (info && info.hasUpdate) {
     el.btnCheckUpdate.classList.add("has-update");
-    el.btnCheckUpdate.textContent = `Update v${info.latestVersion}!`;
+    el.btnCheckUpdate.title = `Update tersedia: ChromeBox v${info.latestVersion}`;
+    if (lbl) lbl.textContent = `Update v${info.latestVersion}!`;
   } else {
     el.btnCheckUpdate.classList.remove("has-update");
-    el.btnCheckUpdate.textContent = state.updateChecking ? "Mengecek..." : "Cek Update";
+    el.btnCheckUpdate.title = "Cek pembaruan dari GitHub";
+    if (lbl) lbl.textContent = state.updateChecking ? "Mengecek..." : "Cek Update";
   }
 
   if (!info || !info.hasUpdate || state.updateDismissed) {
@@ -2100,6 +2146,41 @@ function bindEvents() {
       renderProfiles();
     }
   });
+
+  el.btnToggleSidebar?.addEventListener("click", toggleSidebar);
+
+  const appWin = getCurrentWindow();
+  const syncMaximizeIcon = async () => {
+    if (!el.btnWinMax) return;
+    try {
+      const max = await appWin.isMaximized();
+      el.btnWinMax.innerHTML = max ? ICONS.winRestore : ICONS.winMax;
+      el.btnWinMax.title = max ? "Restore" : "Maximize";
+    } catch {
+      // Ignore
+    }
+  };
+  el.btnWinMin?.addEventListener("click", () => appWin.minimize().catch(() => {}));
+  el.btnWinMax?.addEventListener("click", async () => {
+    try {
+      await appWin.toggleMaximize();
+      await syncMaximizeIcon();
+    } catch {
+      // Ignore
+    }
+  });
+  el.btnWinClose?.addEventListener("click", () => appWin.close().catch(() => {}));
+  document.getElementById("titlebar")?.addEventListener("dblclick", async (e) => {
+    if (e.target.closest("button")) return;
+    try {
+      await appWin.toggleMaximize();
+      await syncMaximizeIcon();
+    } catch {
+      // Ignore
+    }
+  });
+  window.addEventListener("resize", syncMaximizeIcon);
+  syncMaximizeIcon();
 
   el.btnAddGroup.addEventListener("click", openAddGroupModal);
   el.btnNewProfile.addEventListener("click", openNewChromeProfileModal);

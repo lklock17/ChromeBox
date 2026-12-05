@@ -43,10 +43,159 @@ body {
   display: none !important;
 }
 
+.window-frame {
+  display: flex;
+  flex-direction: column;
+  height: 100vh;
+  background: var(--bg-canvas);
+  border: 1px solid rgba(148, 163, 184, 0.16);
+  overflow: hidden;
+}
+
+.titlebar {
+  height: 38px;
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 4px 0 10px;
+  background: linear-gradient(180deg, #131c2e 0%, #0d1422 100%);
+  border-bottom: 1px solid rgba(148, 163, 184, 0.14);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.04);
+  user-select: none;
+}
+
+.titlebar-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.titlebar-toggle-btn {
+  width: 28px;
+  height: 28px;
+  border-radius: 7px;
+  border: 1px solid rgba(148, 163, 184, 0.14);
+  background: rgba(148, 163, 184, 0.06);
+  color: var(--text-secondary);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background 0.15s, color 0.15s, border-color 0.15s;
+}
+
+.titlebar-toggle-btn:hover {
+  background: rgba(59, 130, 246, 0.16);
+  border-color: rgba(59, 130, 246, 0.4);
+  color: #93c5fd;
+}
+
+.titlebar-toggle-btn.active {
+  background: rgba(59, 130, 246, 0.2);
+  border-color: rgba(59, 130, 246, 0.5);
+  color: #93c5fd;
+}
+
+.titlebar-toggle-btn svg {
+  width: 15px;
+  height: 15px;
+}
+
+.titlebar-drag {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 38px;
+  padding-right: 12px;
+  cursor: default;
+}
+
+.titlebar-drag-spacer {
+  flex: 1;
+  height: 38px;
+}
+
+.titlebar-logo {
+  width: 18px;
+  height: 18px;
+  display: inline-flex;
+  flex-shrink: 0;
+}
+
+.titlebar-logo svg {
+  width: 18px;
+  height: 18px;
+}
+
+.titlebar-title {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--text-primary);
+  letter-spacing: -0.01em;
+}
+
+.titlebar-sub {
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+
+.titlebar-ver {
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: rgba(59, 130, 246, 0.14);
+  border: 1px solid rgba(59, 130, 246, 0.28);
+  color: #93c5fd;
+  font-size: 10px;
+  font-weight: 700;
+}
+
+.titlebar-controls {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.titlebar-btn {
+  width: 34px;
+  height: 30px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-secondary);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background 0.13s, color 0.13s;
+}
+
+.titlebar-btn svg {
+  width: 14px;
+  height: 14px;
+}
+
+.titlebar-btn:hover {
+  background: rgba(148, 163, 184, 0.14);
+  color: var(--text-primary);
+}
+
+.titlebar-btn.close:hover {
+  background: rgba(239, 68, 68, 0.85);
+  color: #ffffff;
+}
+
 .app-shell {
   display: grid;
   grid-template-columns: 238px 1fr;
-  height: 100vh;
+  flex: 1;
+  min-height: 0;
+  transition: grid-template-columns 0.2s ease;
+}
+
+.app-shell.sidebar-collapsed {
+  grid-template-columns: 64px 1fr;
 }
 
 /* Sidebar */
@@ -450,7 +599,7 @@ button {
   display: flex;
   flex-direction: column;
   min-width: 0;
-  height: 100vh;
+  min-height: 0;
 }
 
 .topbar {
@@ -1788,4 +1937,210 @@ button {
   white-space: pre-wrap;
   max-height: 180px;
   overflow-y: auto;
+}
+
+/* Tailored Sidebar Icon Tints */
+.nav-icon.icon-gold {
+  color: #fbbf24;
+}
+
+.nav-icon.icon-sky {
+  color: #38bdf8;
+}
+
+.nav-icon.icon-teal {
+  color: #2dd4bf;
+}
+
+.nav-icon.icon-ag-active {
+  color: #4ade80;
+  filter: drop-shadow(0 0 5px rgba(74, 222, 128, 0.35));
+}
+
+.nav-icon.icon-ag-suspended {
+  color: #ff5c6a;
+  filter: drop-shadow(0 0 5px rgba(255, 92, 106, 0.35));
+}
+
+.nav-icon.icon-ag-unchecked {
+  color: #94a3b8;
+}
+
+.nav-icon.icon-in {
+  color: #10b981;
+}
+
+.nav-icon.icon-paused {
+  color: #f59e0b;
+}
+
+.nav-icon.icon-out {
+  color: #ef4444;
+}
+
+.nav-icon.icon-plan {
+  color: #c084fc;
+}
+
+.nav-icon.icon-multi {
+  color: #60a5fa;
+}
+
+.version-update-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.version-update-btn .btn-icon {
+  width: 13px;
+  height: 13px;
+  display: inline-flex;
+}
+
+.version-update-btn .btn-icon svg {
+  width: 13px;
+  height: 13px;
+}
+
+/* Collapsible Icon-Only Sidebar Mode */
+.app-shell.sidebar-collapsed .sidebar {
+  padding: 12px 8px;
+  align-items: center;
+}
+
+.app-shell.sidebar-collapsed .brand {
+  justify-content: center;
+  padding: 2px 0;
+}
+
+.app-shell.sidebar-collapsed .brand-text,
+.app-shell.sidebar-collapsed .nav-label,
+.app-shell.sidebar-collapsed .nav-title,
+.app-shell.sidebar-collapsed .group-empty-hint,
+.app-shell.sidebar-collapsed .group-delete-btn,
+.app-shell.sidebar-collapsed .status-text,
+.app-shell.sidebar-collapsed #appVersionLabel,
+.app-shell.sidebar-collapsed .btn-label {
+  display: none;
+}
+
+.app-shell.sidebar-collapsed .sidebar-scroll {
+  width: 100%;
+  align-items: center;
+  padding-right: 0;
+  gap: 10px;
+}
+
+.app-shell.sidebar-collapsed .nav-section {
+  width: 100%;
+  align-items: center;
+  padding-top: 8px;
+  border-top: 1px solid rgba(148, 163, 184, 0.1);
+}
+
+.app-shell.sidebar-collapsed .nav-section:first-child {
+  padding-top: 0;
+  border-top: none;
+}
+
+.app-shell.sidebar-collapsed .nav-label-row {
+  justify-content: center;
+  padding: 0 0 4px;
+}
+
+.app-shell.sidebar-collapsed .group-row {
+  width: 100%;
+  justify-content: center;
+}
+
+.app-shell.sidebar-collapsed .nav-item {
+  width: 44px;
+  height: 38px;
+  padding: 0;
+  justify-content: center;
+  position: relative;
+  flex: none;
+}
+
+.app-shell.sidebar-collapsed .nav-icon {
+  width: 18px;
+  height: 18px;
+}
+
+.app-shell.sidebar-collapsed .nav-icon svg {
+  width: 18px;
+  height: 18px;
+}
+
+.app-shell.sidebar-collapsed .nav-badge {
+  position: absolute;
+  top: 2px;
+  right: 2px;
+  padding: 0 4px;
+  min-width: 15px;
+  height: 14px;
+  line-height: 14px;
+  font-size: 9px;
+  text-align: center;
+}
+
+.app-shell.sidebar-collapsed .nav-badge.badge-zero {
+  display: none;
+}
+
+.app-shell.sidebar-collapsed .sidebar-footer {
+  width: 100%;
+  align-items: center;
+  gap: 8px;
+  padding-top: 10px;
+}
+
+.app-shell.sidebar-collapsed .status-pill {
+  width: 38px;
+  height: 28px;
+  padding: 0;
+  justify-content: center;
+}
+
+.app-shell.sidebar-collapsed .footer-actions {
+  flex-direction: column;
+  align-items: center;
+  width: 100%;
+  gap: 6px;
+}
+
+.app-shell.sidebar-collapsed #btnNewProfile {
+  width: 38px;
+  height: 34px;
+  padding: 0;
+  flex: none;
+}
+
+.app-shell.sidebar-collapsed #btnSettings {
+  width: 38px;
+  height: 34px;
+}
+
+.app-shell.sidebar-collapsed .app-version-row {
+  justify-content: center;
+  padding: 0;
+}
+
+.app-shell.sidebar-collapsed .version-update-btn {
+  width: 38px;
+  height: 30px;
+  padding: 0;
+  justify-content: center;
+  border-radius: var(--radius-sm);
+}
+
+.app-shell.sidebar-collapsed .version-update-btn .btn-icon {
+  width: 15px;
+  height: 15px;
+}
+
+.app-shell.sidebar-collapsed .version-update-btn .btn-icon svg {
+  width: 15px;
+  height: 15px;
 }

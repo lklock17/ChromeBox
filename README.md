@@ -11,8 +11,8 @@ Panel desktop Windows berbasis **Tauri v2** (Rust + Vanilla JS) untuk mengelola,
 
 Unduh installer versi terbaru langsung dari halaman **[GitHub Releases](https://github.com/lklock17/ChromeBox/releases/latest)**:
 
-- **`ChromeBox_1.1.0_x64-setup.exe`** *(NSIS Installer — disarankan untuk sebagian besar pengguna)*
-- **`ChromeBox_1.1.0_x64_en-US.msi`** *(MSI Installer)*
+- **`ChromeBox_1.2.0_x64-setup.exe`** *(NSIS Installer — disarankan untuk sebagian besar pengguna)*
+- **`ChromeBox_1.2.0_x64_en-US.msi`** *(MSI Installer)*
 
 ### Persyaratan Sistem
 - **OS**: Windows 10 / Windows 11 (64-bit / x64)
@@ -40,6 +40,7 @@ Unduh installer versi terbaru langsung dari halaman **[GitHub Releases](https://
 - **Scan Status Antigravity Otomatis Tanpa Ekstensi (1–5 Paralel + Auto Appeal + Auto Close)**:
   - Menggunakan **Windows UI Automation native** langsung dari backend Rust `chromebox.exe` (tidak perlu memasang ekstensi).
   - Otomatis membaca halaman `https://antigravity.google.com/appeal?authuser=N`, menandai **AG Aktif (Hijau)** atau **AG Suspend (Merah)**, otomatis mencentang persetujuan ToS & klik **Submit Appeal** saat suspend, lalu menutup tab/jendela scan secara otomatis.
+- **Tampilan Modern & Sidebar Mode Ikon**: custom titlebar gelap terintegrasi plus tombol ciutkan/lebarkan sidebar di pojok kiri atas untuk mengubah sidebar menjadi rail ikon ringkas dengan ikon berwarna sesuai kategori.
 - **Auto & Manual Update via GitHub Releases**: pengecekan pembaruan otomatis saat aplikasi dibuka (dapat diatur di Pengaturan) maupun manual melalui tombol **Cek Update** di kiri bawah, lengkap dengan unduh dan instalasi installer terbaru dalam 1 klik.
 - **Manajemen Lengkap**: Grup / Tag (buka seluruh profil dalam 1 grup dengan 1 klik), Favorit (*Pin*), pencarian cepat (`Ctrl+K`), tampilan **Grid / List**, dan dukungan **Profil Custom (`--user-data-dir`)** untuk Chrome portable.
 
@@ -48,14 +49,14 @@ Unduh installer versi terbaru langsung dari halaman **[GitHub Releases](https://
 ## Cara Penggunaan
 
 ### 1. Instalasi & Menjalankan ChromeBox
-1. Jalankan `ChromeBox_1.1.0_x64-setup.exe` dan ikuti proses instalasi sampai selesai.
+1. Jalankan `ChromeBox_1.2.0_x64-setup.exe` dan ikuti proses instalasi sampai selesai.
 2. Buka **ChromeBox** dari Start Menu atau shortcut Desktop.
 3. Pada tampilan utama, ChromeBox otomatis menampilkan seluruh profil Google Chrome yang terdeteksi beserta email, plan, dan status login-nya.
 
 ### 2. Membuka Profil, Pencarian & Filter
 - **Buka Profil**: klik langsung kartu atau baris profil untuk membuka Chrome dengan profil tersebut.
 - **Pencarian Cepat**: tekan `Ctrl+K` (atau `/`), lalu ketik nama profil, nomor folder, email, plan (`pro`/`ultra`), atau status AG (`aktif`/`suspend`).
-- **Filter Sidebar**: gunakan menu di panel kiri (*Semua Profil*, *Favorit*, *Sering Dipakai*, *AG Aktif*, *AG Suspend*, *AG Belum Dicek*, *Login Aktif*, *Paused*, *Logout*, *Punya Plan*, *Multi-Akun*).
+- **Filter Sidebar & Mode Ikon**: gunakan menu di panel kiri (*Semua Profil*, *Favorit*, *Sering Dipakai*, *AG Aktif*, *AG Suspend*, *AG Belum Dicek*, *Login Aktif*, *Paused*, *Logout*, *Punya Plan*, *Multi-Akun*). Klik tombol panel di pojok kiri atas titlebar untuk menciutkan sidebar menjadi mode ikon saja (arahkan kursor untuk melihat tooltip nama & jumlah).
 - **Pisah Akun**: klik tombol **Pisah Akun** di toolbar atas jika 1 profil berisi beberapa akun Google dan Anda ingin melihatnya sebagai kartu terpisah.
 - **Aksi Cepat pada Kartu**:
   - Ikon **Bintang**: sematkan ke *Favorit*.

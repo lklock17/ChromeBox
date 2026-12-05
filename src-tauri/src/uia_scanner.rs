@@ -140,6 +140,11 @@ pub fn classify_appeal_text(text_lc: &str) -> PageClass {
     if text_lc.contains("has not been suspended on this account")
         || text_lc.contains("has not been suspended")
         || text_lc.contains("not been suspended")
+        || text_lc.contains("your antigravity access is active")
+        || text_lc.contains("access to antigravity is active")
+        || text_lc.contains("antigravity access is active")
+        || text_lc.contains("is active on this account")
+        || (text_lc.contains("antigravity") && text_lc.contains("no action is needed"))
         || text_lc.contains("access has been restored")
         || text_lc.contains("has been reactivated")
     {
@@ -863,6 +868,12 @@ mod tests {
         assert_eq!(
             classify_appeal_text(
                 "reactivate your access to antigravity\nyour access to antigravity has not been suspended on this account."
+            ),
+            PageClass::Active
+        );
+        assert_eq!(
+            classify_appeal_text(
+                "your antigravity access is active\nyour access to antigravity is active on this account, and no action is needed."
             ),
             PageClass::Active
         );
