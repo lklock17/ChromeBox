@@ -193,6 +193,7 @@ impl ScannerState {
         scanner
     }
 
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub fn active_jobs_snapshot(&self) -> Vec<ActiveScanJob> {
         let q = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if !q.running {

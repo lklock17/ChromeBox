@@ -2206,6 +2206,7 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
     }
 
+    #[cfg(windows)]
     #[test]
     fn test_aumid_matching_standard_and_custom_profiles() {
         let real_udd = Path::new(r"C:\Users\demo\AppData\Local\Google\Chrome\User Data");
