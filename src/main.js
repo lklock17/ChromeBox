@@ -8,6 +8,7 @@ const state = {
   customProfiles: [],
   groups: [],
   agStatuses: {},
+  accountPlans: {},
   scanner: {
     running: false,
     serverPort: 47823,
@@ -221,6 +222,21 @@ function effectivePlanOf(profile) {
   return (profile.detectedPlan || "").trim();
 }
 
+function getAccountPlanOverride(directory, email) {
+  const cleanEmail = String(email || "").trim();
+  if (!cleanEmail) return "";
+  return String(state.accountPlans[agKey(directory, cleanEmail)] || "").trim();
+}
+
+function effectiveSplitAccountPlan(profile, acc, idx) {
+  const accOverride = getAccountPlanOverride(profile.directory, acc?.email);
+  if (accOverride) return accOverride;
+  if (idx === 0) return effectivePlanOf(profile);
+  if (String(acc?.hostedDomain || "").trim()) return "Workspace";
+  if (acc?.status === "logged_in" || acc?.status === "paused") return "Free";
+  return "";
+}
+
 function isPaidPlan(plan) {
   const p = (plan || "").trim().toLowerCase();
   return p !== "" && p !== "free";
@@ -318,11 +334,12 @@ async function loadDashboard(showNotify = false) {
     state.customProfiles = data.customProfiles || [];
     state.groups = data.groups || [];
     state.agStatuses = data.agStatuses || {};
+    state.accountPlans = data.accountPlans || {};
     state.scanner = data.scanner || state.scanner;
     state.autoLoginJobs = data.autoLoginJobs || [];
     state.proxyConfig = { ...state.proxyConfig, ...(data.proxyConfig || {}) };
     state.activeRelays = data.activeRelays || 0;
-    state.appVersion = data.appVersion || state.appVersion || "1.3.1";
+    state.appVersion = data.appVersion || state.appVersion || "1.3.2";
     state.extensionDir = data.extensionDir || "";
     state.settings = data.settings || state.settings;
     state.chromeExe = data.chromeExe || "";
@@ -683,7 +700,7 @@ function buildDisplayItems() {
           authStatus: acc.status || p.authStatus || "logged_out",
           agStatus,
           agAppealed: isAccountAppealed(p.directory, acc.email),
-          plan: idx === 0 ? plan : "",
+          plan: effectiveSplitAccountPlan(p, acc, idx),
           detectedPlan: p.detectedPlan || "",
           accounts: [acc],
           parentAccountCount: accounts.length,
@@ -1325,7 +1342,7 @@ function renderActionsHtml(item) {
       <button class="card-action-btn ${pinClass}" data-action="pin" data-kind="${item.kind}" data-id="${esc(item.directory)}" title="${pinTitle}">${pinIcon}</button>
       <button class="card-action-btn" data-action="incognito" data-kind="${item.kind}" data-id="${esc(item.directory)}" title="Buka Mode Incognito">${ICONS.incognito}</button>
       <button class="card-action-btn" data-action="folder" data-kind="${item.kind}" data-id="${esc(item.directory)}" title="Buka Folder Profil">${ICONS.folder}</button>
-      <button class="card-action-btn" data-action="edit" data-kind="${item.kind}" data-id="${esc(item.directory)}" title="Edit Plan, Status AG, Grup & Pengaturan">${ICONS.edit}</button>
+      <button class="card-action-btn" data-action="edit" data-kind="${item.kind}" data-id="${esc(item.directory)}" data-email="${item.splitAccount ? esc(item.targetEmail || "") : ""}" title="Edit Plan, Status AG, Grup & Pengaturan">${ICONS.edit}</button>
       ${deleteBtn}
     </div>
   `;
@@ -1676,13 +1693,35 @@ function openScanModal() {
   });
 }
 
-function openEditStandardModal(directory) {
+function openEditStandardModal(directory, splitEmail = "") {
   const p = state.profiles.find((item) => item.directory === directory);
   if (!p) return;
 
   const groupOptions = state.groups.map((g) => `<option value="${esc(g)}"></option>`).join("");
   const accounts = p.accounts || [];
   const primaryEmail = accounts[0] ? accounts[0].email : p.email || "";
+  const cleanSplitEmail = String(splitEmail || "").trim();
+  const targetAgEmail = cleanSplitEmail || primaryEmail;
+  const isSecondarySplit = Boolean(
+    cleanSplitEmail && (!primaryEmail || cleanSplitEmail.toLowerCase() !== primaryEmail.toLowerCase())
+  );
+  const splitAcc = isSecondarySplit
+    ? accounts.find((a) => (a.email || "").toLowerCase() === cleanSplitEmail.toLowerCase())
+    : null;
+  const splitAutoPlan = splitAcc?.hostedDomain ? "Workspace" : "Free";
+  const planFieldLabel = isSecondarySplit
+    ? `Plan Google Akun: ${esc(cleanSplitEmail)} (kosongkan = otomatis)`
+    : "Plan Google (kosongkan = deteksi otomatis Chrome)";
+  const planFieldValue = isSecondarySplit
+    ? getAccountPlanOverride(directory, cleanSplitEmail)
+    : p.planOverride || "";
+  const planFieldPlaceholder = isSecondarySplit
+    ? `Otomatis: ${splitAutoPlan}`
+    : `Otomatis: ${p.detectedPlan || "Tidak ada"}`;
+  const planFieldHint = isSecondarySplit
+    ? `Otomatis: ${esc(splitAutoPlan)}. Chrome hanya menyimpan AI Tier otomatis untuk akun utama Chrome Sync; untuk akun sekunder (/u/1+), atur plan secara manual di sini.`
+    : `Deteksi otomatis Chrome: ${esc(p.detectedPlan || "Logout / Tidak ada")} (AI Tier: ${p.aiSubscriptionTier || 0}). Chrome hanya mengisi AI Tier otomatis jika profil login Chrome Sync (bukan login Gmail web saja).`;
+
   const accountsPreview =
     accounts.length > 0
       ? `<div class="accounts-box">${accounts
@@ -1702,7 +1741,7 @@ function openEditStandardModal(directory) {
           ${accountsPreview}
         </div>
         <div class="form-field">
-          <label>Status Antigravity Cepat (${esc(primaryEmail || p.directory)})</label>
+          <label>Status Antigravity Cepat (${esc(targetAgEmail || p.directory)})</label>
           <div class="ag-quick-row">
             <button type="button" class="mini-pill-btn green" data-modal-ag="active">Set AG Aktif (Hijau)</button>
             <button type="button" class="mini-pill-btn red" data-modal-ag="suspended">Set AG Suspend (Merah)</button>
@@ -1710,8 +1749,8 @@ function openEditStandardModal(directory) {
           </div>
         </div>
         <div class="form-field">
-          <label>Plan Google (kosongkan = deteksi otomatis Chrome)</label>
-          <input type="text" name="planOverride" list="planPresets" value="${esc(p.planOverride || "")}" placeholder="Otomatis: ${esc(p.detectedPlan || "Tidak ada")}" />
+          <label>${planFieldLabel}</label>
+          <input type="text" name="planOverride" list="planPresets" value="${esc(planFieldValue)}" placeholder="${esc(planFieldPlaceholder)}" />
           <datalist id="planPresets">
             <option value="AI Ultra"></option>
             <option value="AI Pro"></option>
@@ -1721,25 +1760,12 @@ function openEditStandardModal(directory) {
             <option value="Student Pro"></option>
             <option value="Free"></option>
           </datalist>
-          <span class="form-hint">Deteksi otomatis Chrome: ${esc(p.detectedPlan || "Logout / Tidak ada")} (AI Tier: ${p.aiSubscriptionTier || 0})</span>
+          <span class="form-hint">${planFieldHint}</span>
         </div>
         <div class="form-field">
           <label>Alias / Nama di Panel (opsional)</label>
           <input type="text" name="alias" value="${esc(p.alias)}" placeholder="${esc(p.name)}" />
           <span class="form-hint">Folder Chrome: ${esc(p.directory)}</span>
-        </div>
-        <div class="form-field">
-          <label>Plan Google (kosongkan = deteksi otomatis Chrome)</label>
-          <input type="text" name="planOverride" list="customPlanPresets" value="${esc(existing?.planOverride || "")}" placeholder="Otomatis: ${esc(existing?.detectedPlan || "Tidak ada")}" />
-          <datalist id="customPlanPresets">
-            <option value="AI Ultra"></option>
-            <option value="AI Pro"></option>
-            <option value="AI Plus"></option>
-            <option value="Google One"></option>
-            <option value="Workspace"></option>
-            <option value="Student Pro"></option>
-            <option value="Free"></option>
-          </datalist>
         </div>
         <div class="form-field">
           <label>Grup / Tag</label>
@@ -1810,7 +1836,7 @@ function openEditStandardModal(directory) {
     btn.addEventListener("click", async () => {
       const status = btn.getAttribute("data-modal-ag");
       try {
-        await invoke("set_ag_status_manual", { directory, email: primaryEmail, status });
+        await invoke("set_ag_status_manual", { directory, email: targetAgEmail, status });
         showToast(
           status === "active"
             ? "Ditandai AG Aktif (Hijau)"
@@ -1820,7 +1846,7 @@ function openEditStandardModal(directory) {
           "success"
         );
         await loadDashboard(false);
-        openEditStandardModal(directory);
+        openEditStandardModal(directory, cleanSplitEmail);
       } catch (err) {
         showToast(String(err), "error");
       }
@@ -1841,7 +1867,7 @@ function openEditStandardModal(directory) {
         btn.getAttribute("data-email") || "",
         btn.getAttribute("data-current") || ""
       );
-      openEditStandardModal(directory);
+      openEditStandardModal(directory, cleanSplitEmail);
     } else if (action === "scan-single-account") {
       const slotRaw = btn.getAttribute("data-slot");
       const targetDir = btn.getAttribute("data-dir");
@@ -1873,6 +1899,7 @@ function openEditStandardModal(directory) {
   document.getElementById("formEditStandard").addEventListener("submit", async (e) => {
     e.preventDefault();
     const fd = new FormData(e.target);
+    const enteredPlan = String(fd.get("planOverride") || "").trim();
     try {
       await invoke("update_profile_meta", {
         directory,
@@ -1882,10 +1909,12 @@ function openEditStandardModal(directory) {
           note: String(fd.get("note") || ""),
           startupUrl: String(fd.get("startupUrl") || ""),
           extraArgs: String(fd.get("extraArgs") || ""),
-          planOverride: String(fd.get("planOverride") || ""),
+          planOverride: isSecondarySplit ? p.planOverride || "" : enteredPlan,
           proxyEnabled: fd.get("proxyEnabled") === "on",
           proxyRaw: String(fd.get("proxyRaw") || "").trim(),
           pinned: fd.get("pinned") === "on",
+          accountEmail: isSecondarySplit ? cleanSplitEmail : "",
+          accountPlanOverride: isSecondarySplit ? enteredPlan : null,
         },
       });
       closeModal();
@@ -3434,10 +3463,15 @@ function bindEvents() {
       } else if (action === "folder") {
         await openFolder(kind, id);
       } else if (action === "edit") {
-        if (kind === "custom") {
-          openCustomProfileModal(id);
-        } else {
-          openEditStandardModal(id);
+        try {
+          if (kind === "custom") {
+            openCustomProfileModal(id);
+          } else {
+            const splitEmail = actionBtn.getAttribute("data-email") || "";
+            openEditStandardModal(id, splitEmail);
+          }
+        } catch (err) {
+          showToast(`Gagal membuka form edit: ${err}`, "error");
         }
       } else if (action === "delete-standard") {
         openDeleteProfileConfirmModal(id);

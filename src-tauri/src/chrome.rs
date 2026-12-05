@@ -103,6 +103,7 @@ struct ProfilePrefDetails {
     sync_paused: bool,
     cached_auth_error: bool,
     pref_ai_tier: Option<i64>,
+    pref_has_subscription_benefits: bool,
     pref_accounts: Vec<PrefAccountEntry>,
     cookie_accounts: Vec<CookieListedAccount>,
 }
@@ -407,87 +408,129 @@ fn is_nonzero_timestamp_val(val: Option<&Value>) -> bool {
     }
 }
 
-fn read_profile_preferences(profile_dir: &Path) -> ProfilePrefDetails {
-    let mut out = ProfilePrefDetails::default();
-    let pref_path = profile_dir.join("Preferences");
-    let Ok(raw) = fs::read_to_string(&pref_path) else {
-        return out;
-    };
-    let Ok(json) = serde_json::from_str::<Value>(&raw) else {
-        return out;
-    };
-
-    out.signin_pending = is_nonzero_timestamp_val(json.pointer("/signin/signin_pending_start_time"));
-    out.sync_paused = is_nonzero_timestamp_val(json.pointer("/signin/sync_paused_start_time"));
-    out.cached_auth_error = json
-        .pointer("/sync/cached_persistent_auth_error")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-
-    out.pref_ai_tier = json
+fn extract_plan_hints(json: &Value) -> (Option<i64>, bool) {
+    let ai_tier = json
         .pointer("/account_values/sync/ai_subscription_tier")
         .or_else(|| json.pointer("/sync/ai_subscription_tier"))
         .and_then(Value::as_i64);
+    let has_benefits = json
+        .pointer("/account_values/sync/subscription_benefits")
+        .or_else(|| json.pointer("/sync/subscription_benefits"))
+        .and_then(Value::as_array)
+        .map(|arr| !arr.is_empty())
+        .unwrap_or(false);
+    (ai_tier, has_benefits)
+}
 
-    if let Some(arr) = json.get("account_info").and_then(Value::as_array) {
-        for item in arr {
-            let email = item
-                .get("email")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .trim()
-                .to_string();
-            let gaia_id = item
-                .get("gaia")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .trim()
-                .to_string();
-            if email.is_empty() && gaia_id.is_empty() {
-                continue;
+fn read_profile_preferences(profile_dir: &Path) -> ProfilePrefDetails {
+    let mut out = ProfilePrefDetails::default();
+    let pref_path = profile_dir.join("Preferences");
+    if let Ok(raw) = fs::read_to_string(&pref_path) {
+        if let Ok(json) = serde_json::from_str::<Value>(&raw) {
+            out.signin_pending =
+                is_nonzero_timestamp_val(json.pointer("/signin/signin_pending_start_time"));
+            out.sync_paused =
+                is_nonzero_timestamp_val(json.pointer("/signin/sync_paused_start_time"));
+            out.cached_auth_error = json
+                .pointer("/sync/cached_persistent_auth_error")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+
+            let (ai_tier, has_benefits) = extract_plan_hints(&json);
+            out.pref_ai_tier = ai_tier;
+            out.pref_has_subscription_benefits = has_benefits;
+
+            if let Some(arr) = json.get("account_info").and_then(Value::as_array) {
+                for item in arr {
+                    let email = item
+                        .get("email")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    let gaia_id = item
+                        .get("gaia")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    if email.is_empty() && gaia_id.is_empty() {
+                        continue;
+                    }
+                    let full_name = item
+                        .get("full_name")
+                        .and_then(Value::as_str)
+                        .or_else(|| item.get("given_name").and_then(Value::as_str))
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    let hosted_domain = item
+                        .get("hd")
+                        .and_then(Value::as_str)
+                        .filter(|s| *s != "NO_HOSTED_DOMAIN")
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+
+                    out.pref_accounts.push(PrefAccountEntry {
+                        email,
+                        full_name,
+                        gaia_id,
+                        hosted_domain,
+                    });
+                }
             }
-            let full_name = item
-                .get("full_name")
-                .and_then(Value::as_str)
-                .or_else(|| item.get("given_name").and_then(Value::as_str))
-                .unwrap_or("")
-                .trim()
-                .to_string();
-            let hosted_domain = item
-                .get("hd")
-                .and_then(Value::as_str)
-                .filter(|s| *s != "NO_HOSTED_DOMAIN")
-                .unwrap_or("")
-                .trim()
-                .to_string();
 
-            out.pref_accounts.push(PrefAccountEntry {
-                email,
-                full_name,
-                gaia_id,
-                hosted_domain,
-            });
+            if let Some(b64) = json
+                .pointer("/gaia_cookie/last_list_accounts_binary_data")
+                .and_then(Value::as_str)
+            {
+                out.cookie_accounts = decode_list_accounts_proto(b64);
+            }
         }
     }
 
-    if let Some(b64) = json
-        .pointer("/gaia_cookie/last_list_accounts_binary_data")
-        .and_then(Value::as_str)
-    {
-        out.cookie_accounts = decode_list_accounts_proto(b64);
+    if out.pref_ai_tier.unwrap_or(0) <= 0 || !out.pref_has_subscription_benefits {
+        let secure_pref_path = profile_dir.join("Secure Preferences");
+        if let Ok(raw) = fs::read_to_string(&secure_pref_path) {
+            if let Ok(json) = serde_json::from_str::<Value>(&raw) {
+                let (sec_tier, sec_benefits) = extract_plan_hints(&json);
+                if out.pref_ai_tier.unwrap_or(0) <= 0 {
+                    if let Some(t) = sec_tier.filter(|&v| v > 0) {
+                        out.pref_ai_tier = Some(t);
+                    }
+                }
+                if sec_benefits {
+                    out.pref_has_subscription_benefits = true;
+                }
+            }
+        }
     }
 
     out
 }
 
+#[allow(dead_code)]
 pub fn map_ai_tier_to_plan(tier: i64, is_managed: bool, hosted_domain: &str, has_account: bool) -> String {
+    map_ai_tier_and_benefits_to_plan(tier, false, is_managed, hosted_domain, has_account)
+}
+
+pub fn map_ai_tier_and_benefits_to_plan(
+    tier: i64,
+    has_subscription_benefits: bool,
+    is_managed: bool,
+    hosted_domain: &str,
+    has_account: bool,
+) -> String {
     match tier {
         1 => "AI Pro".to_string(),
         2 => "AI Ultra".to_string(),
         3 => "AI Plus".to_string(),
         t if t > 3 => format!("AI Plan (Tier {t})"),
         _ => {
-            if is_managed || !hosted_domain.trim().is_empty() {
+            if has_subscription_benefits {
+                "Google One".to_string()
+            } else if is_managed || !hosted_domain.trim().is_empty() {
                 "Workspace".to_string()
             } else if has_account {
                 "Free".to_string()
@@ -792,8 +835,9 @@ pub fn read_chrome_profiles(user_data_dir: &Path) -> Result<Vec<RawChromeProfile
         let any_hd = !hosted_domain.is_empty()
             || accounts.iter().any(|a| !a.hosted_domain.is_empty());
         let has_logged_account = auth_status == "logged_in" || auth_status == "paused";
-        let detected_plan = map_ai_tier_to_plan(
+        let detected_plan = map_ai_tier_and_benefits_to_plan(
             ai_subscription_tier,
+            prefs.pref_has_subscription_benefits,
             is_managed || any_hd,
             &hosted_domain,
             has_logged_account,
@@ -868,7 +912,13 @@ pub fn read_custom_user_data_primary_profile(user_data_dir: &Path) -> Option<Raw
     let ai_tier = prefs.pref_ai_tier.unwrap_or(0);
     let any_hd = !hosted_domain.is_empty() || accounts.iter().any(|a| !a.hosted_domain.is_empty());
     let has_logged_account = auth_status == "logged_in" || auth_status == "paused";
-    let detected_plan = map_ai_tier_to_plan(ai_tier, any_hd, &hosted_domain, has_logged_account);
+    let detected_plan = map_ai_tier_and_benefits_to_plan(
+        ai_tier,
+        prefs.pref_has_subscription_benefits,
+        any_hd,
+        &hosted_domain,
+        has_logged_account,
+    );
 
     let avatar_file = if def_dir.join("Google Profile Picture.png").is_file() {
         "Google Profile Picture.png".to_string()
@@ -2040,6 +2090,18 @@ mod tests {
         assert_eq!(map_ai_tier_to_plan(0, true, "corp.id", true), "Workspace");
         assert_eq!(map_ai_tier_to_plan(0, false, "", true), "Free");
         assert_eq!(map_ai_tier_to_plan(0, false, "", false), "");
+    }
+
+    #[test]
+    fn test_map_ai_tier_and_benefits_fallback() {
+        assert_eq!(
+            map_ai_tier_and_benefits_to_plan(0, true, false, "", true),
+            "Google One"
+        );
+        assert_eq!(
+            map_ai_tier_and_benefits_to_plan(1, true, false, "", true),
+            "AI Pro"
+        );
     }
 
     #[test]

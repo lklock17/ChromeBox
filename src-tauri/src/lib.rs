@@ -130,6 +130,7 @@ pub struct DashboardPayload {
     pub proxy_config: ProxyConfig,
     pub active_relays: usize,
     pub ag_statuses: HashMap<String, AgStatusRecord>,
+    pub account_plans: HashMap<String, String>,
     pub scanner: ScanQueueSnapshot,
     pub auto_login_jobs: Vec<AutoLoginJobSnapshot>,
     pub app_version: String,
@@ -154,6 +155,10 @@ pub struct ProfileMetaUpdate {
     pub proxy_enabled: bool,
     #[serde(default)]
     pub proxy_raw: String,
+    #[serde(default)]
+    pub account_email: String,
+    #[serde(default)]
+    pub account_plan_override: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -499,6 +504,7 @@ async fn get_dashboard_data(
             proxy_config: snapshot.proxy_config,
             active_relays,
             ag_statuses: snapshot.ag_statuses,
+            account_plans: snapshot.account_plans,
             scanner: scan_snap,
             auto_login_jobs: login_snap,
             app_version: updater::CURRENT_VERSION.to_string(),
@@ -1163,6 +1169,18 @@ fn update_profile_meta(
     meta.proxy_enabled = update.proxy_enabled;
     meta.proxy_raw = clean_proxy;
 
+    if !update.account_email.trim().is_empty() {
+        if let Some(plan_val) = update.account_plan_override {
+            let key = store::ag_status_key(&directory, &update.account_email);
+            let trimmed = plan_val.trim();
+            if trimmed.is_empty() {
+                state.account_plans.remove(&key);
+            } else {
+                state.account_plans.insert(key, trimmed.to_string());
+            }
+        }
+    }
+
     let udd_override = state.settings.user_data_dir_override.clone();
     store.save_locked(&state)?;
     drop(state);
@@ -1766,6 +1784,9 @@ fn delete_chrome_profile(store: State<Arc<StoreState>>, directory: String) -> Re
     let prefix = format!("{dir_clean}::");
     state
         .ag_statuses
+        .retain(|k, _| !k.starts_with(&prefix));
+    state
+        .account_plans
         .retain(|k, _| !k.starts_with(&prefix));
     store.save_locked(&state)?;
     Ok(())

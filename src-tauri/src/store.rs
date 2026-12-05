@@ -213,6 +213,8 @@ pub struct PanelState {
     #[serde(default)]
     pub ag_statuses: HashMap<String, AgStatusRecord>,
     #[serde(default)]
+    pub account_plans: HashMap<String, String>,
+    #[serde(default)]
     pub proxy_config: ProxyConfig,
 }
 
