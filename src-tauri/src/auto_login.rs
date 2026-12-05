@@ -1,0 +1,1992 @@
+use crate::chrome::spawn_standard_profile;
+use crate::scanner::percent_encode_query;
+use serde::Serialize;
+use std::collections::HashSet;
+use std::mem::{size_of, ManuallyDrop};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tauri::{AppHandle, Emitter};
+use windows::core::{BOOL, BSTR};
+use windows::Win32::Foundation::{HWND, LPARAM, RECT};
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
+};
+use windows::Win32::System::Variant::{
+    VariantClear, VARIANT, VARIANT_0, VARIANT_0_0, VARIANT_0_0_0, VT_BSTR, VT_I4,
+};
+use windows::Win32::UI::Accessibility::{
+    CUIAutomation, IUIAutomation, IUIAutomationCondition, IUIAutomationElement,
+    IUIAutomationInvokePattern, IUIAutomationLegacyIAccessiblePattern, IUIAutomationValuePattern,
+    TreeScope_Descendants, UIA_ButtonControlTypeId, UIA_ComboBoxControlTypeId,
+    UIA_ControlTypePropertyId, UIA_DocumentControlTypeId, UIA_EditControlTypeId,
+    UIA_HyperlinkControlTypeId, UIA_InvokePatternId, UIA_LegacyIAccessiblePatternId,
+    UIA_ListItemControlTypeId, UIA_TextControlTypeId, UIA_ValuePatternId,
+};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_KEYUP,
+    KEYEVENTF_UNICODE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEINPUT, VIRTUAL_KEY, VK_BACK,
+    VK_CONTROL, VK_RETURN,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    EnumWindows, GetClassNameW, GetWindowRect, GetWindowTextW, IsWindow, IsWindowVisible,
+    SetCursorPos, SetForegroundWindow, ShowWindow, SW_RESTORE,
+};
+
+static LOGIN_JOB_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AutoLoginCredentials {
+    pub email: String,
+    pub password: String,
+    pub totp_secret: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ParsedAccountInput {
+    Empty,
+    EmailOnly(String),
+    AutoLogin(AutoLoginCredentials),
+}
+
+fn clean_invisible_chars(s: &str) -> String {
+    s.trim()
+        .trim_matches(|c| matches!(c, '\u{feff}' | '\u{200b}' | '\u{200c}' | '\u{200d}'))
+        .trim()
+        .to_string()
+}
+
+fn normalize_email(raw: &str) -> String {
+    let cleaned = clean_invisible_chars(raw);
+    if cleaned.is_empty() {
+        return String::new();
+    }
+    if cleaned.contains('@') {
+        return cleaned.split_whitespace().collect::<String>();
+    }
+    let valid_local = cleaned.len() >= 3
+        && cleaned.len() <= 64
+        && cleaned
+            .chars()
+            .next()
+            .map(|c| c.is_ascii_alphanumeric())
+            .unwrap_or(false)
+        && cleaned
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '+' | '-'));
+    if valid_local {
+        format!("{cleaned}@gmail.com")
+    } else {
+        String::new()
+    }
+}
+
+fn normalize_totp_secret(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| matches!(c.to_ascii_uppercase(), 'A'..='Z' | '2'..='7'))
+        .map(|c| c.to_ascii_uppercase())
+        .collect()
+}
+
+pub fn looks_like_account_input(raw: &str) -> bool {
+    let cleaned = clean_invisible_chars(raw);
+    if cleaned.is_empty() {
+        return false;
+    }
+    cleaned.contains('|')
+        || cleaned.contains("----")
+        || (cleaned.contains('@') && !cleaned.chars().any(char::is_whitespace))
+}
+
+pub fn parse_profile_account_input(raw: &str) -> ParsedAccountInput {
+    let line = clean_invisible_chars(raw);
+    if line.is_empty() {
+        return ParsedAccountInput::Empty;
+    }
+
+    if line.contains('|') {
+        let parts: Vec<String> = line.split('|').map(clean_invisible_chars).collect();
+        let email = normalize_email(parts.first().map(String::as_str).unwrap_or(""));
+        let password = parts.get(1).cloned().unwrap_or_default();
+        let mut totp_raw = parts.get(2).cloned().unwrap_or_default();
+        if parts.len() >= 4
+            && totp_raw.contains('@')
+            && !parts[3].contains('@')
+            && !parts[3].is_empty()
+        {
+            totp_raw = parts[3].clone();
+        }
+        let totp_secret = normalize_totp_secret(&totp_raw);
+
+        if !email.is_empty() && !password.is_empty() {
+            return ParsedAccountInput::AutoLogin(AutoLoginCredentials {
+                email,
+                password,
+                totp_secret,
+            });
+        }
+        if password.is_empty() && email.contains('@') {
+            return ParsedAccountInput::EmailOnly(email);
+        }
+        return ParsedAccountInput::Empty;
+    }
+
+    if line.contains("----") {
+        let parts: Vec<String> = line.split("----").map(clean_invisible_chars).collect();
+        let email = normalize_email(parts.first().map(String::as_str).unwrap_or(""));
+        let password = parts.get(1).cloned().unwrap_or_default();
+        let totp_raw = if parts.len() >= 4 && !parts[3].is_empty() {
+            parts[3].as_str()
+        } else if parts.len() >= 3 && !parts[2].contains('@') {
+            parts[2].as_str()
+        } else {
+            ""
+        };
+        let totp_secret = normalize_totp_secret(totp_raw);
+
+        if !email.is_empty() && !password.is_empty() {
+            return ParsedAccountInput::AutoLogin(AutoLoginCredentials {
+                email,
+                password,
+                totp_secret,
+            });
+        }
+        if password.is_empty() && email.contains('@') {
+            return ParsedAccountInput::EmailOnly(email);
+        }
+        return ParsedAccountInput::Empty;
+    }
+
+    if line.contains('@') && !line.chars().any(char::is_whitespace) {
+        return ParsedAccountInput::EmailOnly(line);
+    }
+
+    ParsedAccountInput::Empty
+}
+
+fn base32_decode(secret: &str) -> Option<Vec<u8>> {
+    let cleaned = normalize_totp_secret(secret);
+    if cleaned.is_empty() {
+        return None;
+    }
+
+    let mut out = Vec::with_capacity((cleaned.len() * 5) / 8);
+    let mut buffer: u32 = 0;
+    let mut bits_left: u8 = 0;
+
+    for ch in cleaned.bytes() {
+        let val = match ch {
+            b'A'..=b'Z' => ch - b'A',
+            b'2'..=b'7' => ch - b'2' + 26,
+            _ => return None,
+        };
+        buffer = (buffer << 5) | (val as u32);
+        bits_left += 5;
+        if bits_left >= 8 {
+            bits_left -= 8;
+            out.push(((buffer >> bits_left) & 0xFF) as u8);
+        }
+    }
+
+    if out.is_empty() {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+fn sha1(data: &[u8]) -> [u8; 20] {
+    let mut h0: u32 = 0x67452301;
+    let mut h1: u32 = 0xEFCDAB89;
+    let mut h2: u32 = 0x98BADCFE;
+    let mut h3: u32 = 0x10325476;
+    let mut h4: u32 = 0xC3D2E1F0;
+
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut msg = data.to_vec();
+    msg.push(0x80);
+    while (msg.len() % 64) != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+
+    for chunk in msg.chunks_exact(64) {
+        let mut w = [0u32; 80];
+        for i in 0..16 {
+            let j = i * 4;
+            w[i] = u32::from_be_bytes([chunk[j], chunk[j + 1], chunk[j + 2], chunk[j + 3]]);
+        }
+        for i in 16..80 {
+            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+        }
+
+        let (mut a, mut b, mut c, mut d, mut e) = (h0, h1, h2, h3, h4);
+        for (i, &wi) in w.iter().enumerate() {
+            let (f, k) = match i {
+                0..=19 => ((b & c) | ((!b) & d), 0x5A827999u32),
+                20..=39 => (b ^ c ^ d, 0x6ED9EBA1u32),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1BBCDCu32),
+                _ => (b ^ c ^ d, 0xCA62C1D6u32),
+            };
+            let temp = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(k)
+                .wrapping_add(wi);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = temp;
+        }
+
+        h0 = h0.wrapping_add(a);
+        h1 = h1.wrapping_add(b);
+        h2 = h2.wrapping_add(c);
+        h3 = h3.wrapping_add(d);
+        h4 = h4.wrapping_add(e);
+    }
+
+    let mut digest = [0u8; 20];
+    digest[0..4].copy_from_slice(&h0.to_be_bytes());
+    digest[4..8].copy_from_slice(&h1.to_be_bytes());
+    digest[8..12].copy_from_slice(&h2.to_be_bytes());
+    digest[12..16].copy_from_slice(&h3.to_be_bytes());
+    digest[16..20].copy_from_slice(&h4.to_be_bytes());
+    digest
+}
+
+fn hmac_sha1(key: &[u8], msg: &[u8]) -> [u8; 20] {
+    let mut k_block = [0u8; 64];
+    if key.len() > 64 {
+        let hashed = sha1(key);
+        k_block[..20].copy_from_slice(&hashed);
+    } else {
+        k_block[..key.len()].copy_from_slice(key);
+    }
+
+    let mut i_pad = Vec::with_capacity(64 + msg.len());
+    let mut o_pad = Vec::with_capacity(64 + 20);
+    for &b in &k_block {
+        i_pad.push(b ^ 0x36);
+        o_pad.push(b ^ 0x5C);
+    }
+    i_pad.extend_from_slice(msg);
+    let inner_hash = sha1(&i_pad);
+    o_pad.extend_from_slice(&inner_hash);
+    sha1(&o_pad)
+}
+
+pub fn generate_totp_at(secret: &str, unix_secs: u64) -> Option<(String, u64)> {
+    let key = base32_decode(secret)?;
+    let period = 30u64;
+    let counter = unix_secs / period;
+    let remaining = period - (unix_secs % period);
+    let mac = hmac_sha1(&key, &counter.to_be_bytes());
+    let offset = (mac[19] & 0x0F) as usize;
+    let bin = ((mac[offset] as u32 & 0x7F) << 24)
+        | ((mac[offset + 1] as u32) << 16)
+        | ((mac[offset + 2] as u32) << 8)
+        | (mac[offset + 3] as u32);
+    let code = bin % 1_000_000;
+    Some((format!("{code:06}"), remaining))
+}
+
+pub fn generate_totp_now(secret: &str) -> Option<(String, u64)> {
+    generate_totp_at(secret, now_unix_secs())
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AutoLoginJobSnapshot {
+    pub job_id: String,
+    pub directory: String,
+    pub email: String,
+    pub has_totp: bool,
+    /// "launching" | "running" | "waiting_manual" | "success" | "failed" | "cancelled"
+    pub status: String,
+    pub step: String,
+    pub started_at: u64,
+    pub updated_at: u64,
+}
+
+pub struct AutoLoginState {
+    app: AppHandle,
+    jobs: Mutex<Vec<AutoLoginJobSnapshot>>,
+    cancelled: Mutex<HashSet<String>>,
+    launch_gate: Mutex<()>,
+}
+
+impl AutoLoginState {
+    pub fn new(app: AppHandle) -> Arc<Self> {
+        Arc::new(Self {
+            app,
+            jobs: Mutex::new(Vec::new()),
+            cancelled: Mutex::new(HashSet::new()),
+            launch_gate: Mutex::new(()),
+        })
+    }
+
+    pub fn snapshot(&self) -> Vec<AutoLoginJobSnapshot> {
+        self.jobs
+            .lock()
+            .map(|j| j.clone())
+            .unwrap_or_default()
+    }
+
+    fn emit_snapshot(&self) {
+        let snap = self.snapshot();
+        let _ = self.app.emit("auto-login-updated", snap);
+    }
+
+    fn update_job(&self, job_id: &str, status: &str, step: impl Into<String>) {
+        let step_str = step.into();
+        let now = now_unix_secs();
+        if let Ok(mut jobs) = self.jobs.lock() {
+            if let Some(job) = jobs.iter_mut().find(|j| j.job_id == job_id) {
+                job.status = status.to_string();
+                job.step = step_str;
+                job.updated_at = now;
+            }
+        }
+        self.emit_snapshot();
+    }
+
+    fn is_cancelled(&self, job_id: &str) -> bool {
+        self.cancelled
+            .lock()
+            .map(|c| c.contains(job_id))
+            .unwrap_or(false)
+    }
+
+    pub fn cancel_job(&self, job_id: &str) -> Vec<AutoLoginJobSnapshot> {
+        if let Ok(mut c) = self.cancelled.lock() {
+            c.insert(job_id.to_string());
+        }
+        if let Ok(mut jobs) = self.jobs.lock() {
+            if let Some(job) = jobs.iter_mut().find(|j| j.job_id == job_id) {
+                if matches!(job.status.as_str(), "launching" | "running" | "waiting_manual") {
+                    job.status = "cancelled".to_string();
+                    job.step = "Auto-login dihentikan oleh pengguna".to_string();
+                    job.updated_at = now_unix_secs();
+                }
+            }
+        }
+        let snap = self.snapshot();
+        let _ = self.app.emit("auto-login-updated", snap.clone());
+        snap
+    }
+
+    pub fn dismiss_job(&self, job_id: &str) -> Vec<AutoLoginJobSnapshot> {
+        if let Ok(mut jobs) = self.jobs.lock() {
+            jobs.retain(|j| j.job_id != job_id);
+        }
+        if let Ok(mut c) = self.cancelled.lock() {
+            c.remove(job_id);
+        }
+        let snap = self.snapshot();
+        let _ = self.app.emit("auto-login-updated", snap.clone());
+        snap
+    }
+
+    pub fn start_job(
+        self: &Arc<Self>,
+        chrome_exe: PathBuf,
+        user_data_override: String,
+        directory: String,
+        creds: AutoLoginCredentials,
+    ) -> Result<AutoLoginJobSnapshot, String> {
+        let seq = LOGIN_JOB_SEQ.fetch_add(1, Ordering::Relaxed);
+        let job_id = format!("login-{seq}");
+        let now = now_unix_secs();
+
+        let job = AutoLoginJobSnapshot {
+            job_id: job_id.clone(),
+            directory: directory.clone(),
+            email: creds.email.clone(),
+            has_totp: !creds.totp_secret.is_empty(),
+            status: "launching".to_string(),
+            step: format!("Membuka Chrome untuk {}...", creds.email),
+            started_at: now,
+            updated_at: now,
+        };
+
+        if let Ok(mut jobs) = self.jobs.lock() {
+            if jobs.len() >= 10 {
+                if let Some(idx) = jobs
+                    .iter()
+                    .position(|j| matches!(j.status.as_str(), "success" | "failed" | "cancelled"))
+                {
+                    jobs.remove(idx);
+                }
+            }
+            jobs.push(job.clone());
+        }
+        self.emit_snapshot();
+
+        let mgr = Arc::clone(self);
+        thread::spawn(move || {
+            run_auto_login_worker(mgr, job_id, chrome_exe, user_data_override, directory, creds);
+        });
+
+        Ok(job)
+    }
+}
+
+struct OwnedVariant(VARIANT);
+
+impl OwnedVariant {
+    fn from_i32(val: i32) -> Self {
+        Self(VARIANT {
+            Anonymous: VARIANT_0 {
+                Anonymous: ManuallyDrop::new(VARIANT_0_0 {
+                    vt: VT_I4,
+                    wReserved1: 0,
+                    wReserved2: 0,
+                    wReserved3: 0,
+                    Anonymous: VARIANT_0_0_0 { lVal: val },
+                }),
+            },
+        })
+    }
+
+    fn from_str(val: &str) -> Self {
+        Self(VARIANT {
+            Anonymous: VARIANT_0 {
+                Anonymous: ManuallyDrop::new(VARIANT_0_0 {
+                    vt: VT_BSTR,
+                    wReserved1: 0,
+                    wReserved2: 0,
+                    wReserved3: 0,
+                    Anonymous: VARIANT_0_0_0 {
+                        bstrVal: ManuallyDrop::new(BSTR::from(val)),
+                    },
+                }),
+            },
+        })
+    }
+
+    fn as_ref(&self) -> &VARIANT {
+        &self.0
+    }
+}
+
+impl Drop for OwnedVariant {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = VariantClear(&mut self.0);
+        }
+    }
+}
+
+struct LoginUiaConditions {
+    doc: IUIAutomationCondition,
+    edit: IUIAutomationCondition,
+    combo_box: IUIAutomationCondition,
+    button: IUIAutomationCondition,
+    link: IUIAutomationCondition,
+    list_item: IUIAutomationCondition,
+    text: IUIAutomationCondition,
+}
+
+impl LoginUiaConditions {
+    unsafe fn new(uia: &IUIAutomation) -> Result<Self, String> {
+        let v_doc = OwnedVariant::from_i32(UIA_DocumentControlTypeId.0);
+        let v_edit = OwnedVariant::from_i32(UIA_EditControlTypeId.0);
+        let v_combo = OwnedVariant::from_i32(UIA_ComboBoxControlTypeId.0);
+        let v_btn = OwnedVariant::from_i32(UIA_ButtonControlTypeId.0);
+        let v_link = OwnedVariant::from_i32(UIA_HyperlinkControlTypeId.0);
+        let v_li = OwnedVariant::from_i32(UIA_ListItemControlTypeId.0);
+        let v_text = OwnedVariant::from_i32(UIA_TextControlTypeId.0);
+
+        Ok(Self {
+            doc: uia
+                .CreatePropertyCondition(UIA_ControlTypePropertyId, v_doc.as_ref())
+                .map_err(|e| e.to_string())?,
+            edit: uia
+                .CreatePropertyCondition(UIA_ControlTypePropertyId, v_edit.as_ref())
+                .map_err(|e| e.to_string())?,
+            combo_box: uia
+                .CreatePropertyCondition(UIA_ControlTypePropertyId, v_combo.as_ref())
+                .map_err(|e| e.to_string())?,
+            button: uia
+                .CreatePropertyCondition(UIA_ControlTypePropertyId, v_btn.as_ref())
+                .map_err(|e| e.to_string())?,
+            link: uia
+                .CreatePropertyCondition(UIA_ControlTypePropertyId, v_link.as_ref())
+                .map_err(|e| e.to_string())?,
+            list_item: uia
+                .CreatePropertyCondition(UIA_ControlTypePropertyId, v_li.as_ref())
+                .map_err(|e| e.to_string())?,
+            text: uia
+                .CreatePropertyCondition(UIA_ControlTypePropertyId, v_text.as_ref())
+                .map_err(|e| e.to_string())?,
+        })
+    }
+}
+
+fn normalize_page_text(s: &str) -> String {
+    s.replace(['’', '‘'], "'")
+        .replace(['“', '”'], "\"")
+        .to_lowercase()
+}
+
+fn is_address_bar_name(name_lc: &str) -> bool {
+    name_lc.contains("address and search")
+        || name_lc.contains("bilah alamat")
+        || name_lc.contains("omnibox")
+        || name_lc.contains("address bar")
+}
+
+unsafe extern "system" fn enum_chrome_hwnd_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    if !IsWindowVisible(hwnd).as_bool() {
+        return BOOL(1);
+    }
+
+    let mut cls_buf = [0u16; 64];
+    let cls_len = GetClassNameW(hwnd, &mut cls_buf);
+    if cls_len <= 0 {
+        return BOOL(1);
+    }
+    let cls = String::from_utf16_lossy(&cls_buf[..cls_len as usize]);
+    if cls != "Chrome_WidgetWin_1" {
+        return BOOL(1);
+    }
+
+    let mut rect = RECT::default();
+    if GetWindowRect(hwnd, &mut rect).is_ok() {
+        let w = rect.right - rect.left;
+        let h = rect.bottom - rect.top;
+        if w < 150 || h < 150 {
+            return BOOL(1);
+        }
+    }
+
+    let mut title_buf = [0u16; 256];
+    let title_len = GetWindowTextW(hwnd, &mut title_buf);
+    let title = if title_len > 0 {
+        String::from_utf16_lossy(&title_buf[..title_len as usize])
+    } else {
+        String::new()
+    };
+
+    let out = &mut *(lparam.0 as *mut Vec<(isize, String)>);
+    out.push((hwnd.0 as isize, title));
+    BOOL(1)
+}
+
+fn enum_visible_chrome_hwnds() -> Vec<(isize, String)> {
+    let mut out: Vec<(isize, String)> = Vec::new();
+    let ptr = &mut out as *mut Vec<(isize, String)> as isize;
+    unsafe {
+        let _ = EnumWindows(Some(enum_chrome_hwnd_cb), LPARAM(ptr));
+    }
+    out
+}
+
+unsafe fn find_best_document(
+    win: &IUIAutomationElement,
+    conds: &LoginUiaConditions,
+) -> Option<(IUIAutomationElement, String)> {
+    let Ok(docs) = win.FindAll(TreeScope_Descendants, &conds.doc) else {
+        return None;
+    };
+    let Ok(count) = docs.Length() else {
+        return None;
+    };
+
+    let mut best: Option<(i32, IUIAutomationElement, String)> = None;
+    for i in 0..count.min(16) {
+        let Ok(d) = docs.GetElement(i) else {
+            continue;
+        };
+        let doc_url = d
+            .GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+            .ok()
+            .and_then(|vp| vp.CurrentValue().ok())
+            .map(|b| b.to_string())
+            .unwrap_or_default();
+        let url_lc = doc_url.trim().to_lowercase();
+        let name_lc = d
+            .CurrentName()
+            .map(|b| normalize_page_text(&b.to_string()))
+            .unwrap_or_default();
+
+        let mut score = 0i32;
+        if url_lc.contains("cb_login=")
+            || url_lc.contains("accounts.google.com")
+            || url_lc.contains("mail.google.com")
+            || url_lc.contains("gds.google.com")
+        {
+            score += 100;
+        }
+        if url_lc.starts_with("https://") || url_lc.starts_with("http://") {
+            score += 50;
+        }
+        if name_lc.contains("sign in")
+            || name_lc.contains("gmail")
+            || name_lc.contains("google")
+            || name_lc.contains("masuk")
+            || name_lc.contains("2-step")
+            || name_lc.contains("verifikasi")
+        {
+            score += 30;
+        }
+        if let Ok(rect) = d.CurrentBoundingRectangle() {
+            if (rect.right - rect.left) >= 300 && (rect.bottom - rect.top) >= 200 {
+                score += 20;
+            }
+        }
+        if url_lc.starts_with("chrome://")
+            || url_lc.starts_with("chrome-untrusted://")
+            || url_lc.starts_with("about:")
+        {
+            score -= 80;
+        }
+
+        if best.as_ref().map(|(s, _, _)| score > *s).unwrap_or(true) {
+            best = Some((score, d, doc_url));
+        }
+    }
+
+    best.map(|(_, d, url)| (d, url))
+}
+
+unsafe fn read_window_url(
+    win: &IUIAutomationElement,
+    doc_url: &str,
+    conds: &LoginUiaConditions,
+) -> String {
+    let doc_lc = doc_url.trim().to_lowercase();
+    if doc_lc.starts_with("http://")
+        || doc_lc.starts_with("https://")
+        || doc_lc.contains(".google.com")
+    {
+        return doc_url.trim().to_string();
+    }
+
+    let Ok(edits) = win.FindAll(TreeScope_Descendants, &conds.edit) else {
+        return doc_url.trim().to_string();
+    };
+    let Ok(count) = edits.Length() else {
+        return doc_url.trim().to_string();
+    };
+    let mut fallback_url = String::new();
+    for i in 0..count.min(40) {
+        let Ok(ed) = edits.GetElement(i) else {
+            continue;
+        };
+        let Ok(vp) = ed.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+        else {
+            continue;
+        };
+        let Ok(val) = vp.CurrentValue() else {
+            continue;
+        };
+        let s = val.to_string().trim().to_string();
+        if s.is_empty() {
+            continue;
+        }
+        let s_lc = s.to_lowercase();
+        let name_lc = ed
+            .CurrentName()
+            .map(|b| normalize_page_text(&b.to_string()))
+            .unwrap_or_default();
+
+        if s_lc.contains("accounts.google.com")
+            || s_lc.contains("mail.google.com")
+            || s_lc.contains("gds.google.com")
+        {
+            return s;
+        }
+        if is_address_bar_name(&name_lc)
+            || s_lc.contains("google.com")
+            || s_lc.starts_with("http://")
+            || s_lc.starts_with("https://")
+            || s_lc.starts_with("chrome://")
+        {
+            if fallback_url.is_empty() || is_address_bar_name(&name_lc) {
+                fallback_url = s;
+            }
+        }
+    }
+    if !fallback_url.is_empty() {
+        fallback_url
+    } else {
+        doc_url.trim().to_string()
+    }
+}
+
+unsafe fn read_doc_text(doc: &IUIAutomationElement, conds: &LoginUiaConditions) -> String {
+    let mut parts = Vec::new();
+    for cond in [&conds.text, &conds.button, &conds.link, &conds.list_item] {
+        if let Ok(els) = doc.FindAll(TreeScope_Descendants, cond) {
+            if let Ok(cnt) = els.Length() {
+                for i in 0..cnt.min(80) {
+                    if let Ok(el) = els.GetElement(i) {
+                        if let Ok(name) = el.CurrentName() {
+                            let s = name.to_string();
+                            if !s.trim().is_empty() {
+                                parts.push(s);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    normalize_page_text(&parts.join("\n"))
+}
+
+unsafe fn invoke_uia_element(el: &IUIAutomationElement) -> bool {
+    if let Ok(ip) = el.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId) {
+        if ip.Invoke().is_ok() {
+            return true;
+        }
+    }
+    if let Ok(lp) =
+        el.GetCurrentPatternAs::<IUIAutomationLegacyIAccessiblePattern>(UIA_LegacyIAccessiblePatternId)
+    {
+        if lp.DoDefaultAction().is_ok() {
+            return true;
+        }
+    }
+    false
+}
+
+unsafe fn click_exact_element(
+    root: &IUIAutomationElement,
+    conds: &LoginUiaConditions,
+    names_lc: &[&str],
+) -> bool {
+    for cond in [&conds.button, &conds.link] {
+        let Ok(els) = root.FindAll(TreeScope_Descendants, cond) else {
+            continue;
+        };
+        let Ok(cnt) = els.Length() else {
+            continue;
+        };
+        for i in 0..cnt.min(60) {
+            let Ok(el) = els.GetElement(i) else {
+                continue;
+            };
+            let enabled = el.CurrentIsEnabled().map(|b| b.as_bool()).unwrap_or(false);
+            if !enabled {
+                continue;
+            }
+            let Ok(name) = el.CurrentName() else {
+                continue;
+            };
+            let nm = normalize_page_text(name.to_string().trim());
+            if names_lc.iter().any(|&target| nm == target) && invoke_uia_element(&el) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+unsafe fn click_contains_element(
+    root: &IUIAutomationElement,
+    conds: &LoginUiaConditions,
+    needles_lc: &[&str],
+) -> bool {
+    for cond in [&conds.link, &conds.list_item, &conds.button, &conds.text] {
+        let Ok(els) = root.FindAll(TreeScope_Descendants, cond) else {
+            continue;
+        };
+        let Ok(cnt) = els.Length() else {
+            continue;
+        };
+        for i in 0..cnt.min(80) {
+            let Ok(el) = els.GetElement(i) else {
+                continue;
+            };
+            let Ok(name) = el.CurrentName() else {
+                continue;
+            };
+            let nm = normalize_page_text(name.to_string().trim());
+            if needles_lc.iter().any(|&n| nm.contains(n)) && invoke_uia_element(&el) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+unsafe fn find_edit_in_container(
+    container: &IUIAutomationElement,
+    cond: &IUIAutomationCondition,
+    want_password: bool,
+    preferred_keywords: &[&str],
+    require_keyword_match: bool,
+) -> Option<IUIAutomationElement> {
+    let els = container.FindAll(TreeScope_Descendants, cond).ok()?;
+    let cnt = els.Length().ok()?;
+    let mut fallback: Option<IUIAutomationElement> = None;
+
+    for i in 0..cnt.min(40) {
+        let Ok(ed) = els.GetElement(i) else {
+            continue;
+        };
+        let enabled = ed.CurrentIsEnabled().map(|b| b.as_bool()).unwrap_or(false);
+        if !enabled {
+            continue;
+        }
+        let is_pw = ed
+            .CurrentIsPassword()
+            .map(|b| b.as_bool())
+            .unwrap_or(false);
+        let name = ed
+            .CurrentName()
+            .map(|b| normalize_page_text(&b.to_string()))
+            .unwrap_or_default();
+
+        if is_address_bar_name(&name) {
+            continue;
+        }
+
+        if want_password {
+            if is_pw || name.contains("password") || name.contains("sandi") {
+                return Some(ed);
+            }
+            continue;
+        }
+
+        if is_pw {
+            continue;
+        }
+        if preferred_keywords.iter().any(|&kw| name.contains(kw)) {
+            return Some(ed);
+        }
+        if !require_keyword_match && fallback.is_none() {
+            fallback = Some(ed);
+        }
+    }
+
+    if require_keyword_match {
+        None
+    } else {
+        fallback
+    }
+}
+
+unsafe fn find_doc_edit(
+    doc: &IUIAutomationElement,
+    conds: &LoginUiaConditions,
+    want_password: bool,
+    preferred_keywords: &[&str],
+) -> Option<IUIAutomationElement> {
+    if let Some(found) = find_edit_in_container(doc, &conds.edit, want_password, preferred_keywords, false) {
+        return Some(found);
+    }
+    if !want_password {
+        return find_edit_in_container(doc, &conds.combo_box, false, preferred_keywords, false);
+    }
+    None
+}
+
+unsafe fn find_win_auth_edit(
+    win: &IUIAutomationElement,
+    conds: &LoginUiaConditions,
+    want_password: bool,
+    preferred_keywords: &[&str],
+) -> Option<IUIAutomationElement> {
+    if let Some(found) = find_edit_in_container(win, &conds.edit, want_password, preferred_keywords, true) {
+        return Some(found);
+    }
+    if !want_password {
+        return find_edit_in_container(win, &conds.combo_box, false, preferred_keywords, true);
+    }
+    None
+}
+
+fn send_key_chord(vk1: VIRTUAL_KEY, vk2: VIRTUAL_KEY) {
+    let inputs = [
+        INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: vk1,
+                    wScan: 0,
+                    dwFlags: Default::default(),
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        },
+        INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: vk2,
+                    wScan: 0,
+                    dwFlags: Default::default(),
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        },
+        INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: vk2,
+                    wScan: 0,
+                    dwFlags: KEYEVENTF_KEYUP,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        },
+        INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: vk1,
+                    wScan: 0,
+                    dwFlags: KEYEVENTF_KEYUP,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        },
+    ];
+    unsafe {
+        let _ = SendInput(&inputs, size_of::<INPUT>() as i32);
+    }
+}
+
+fn send_single_vk(vk: VIRTUAL_KEY) {
+    let inputs = [
+        INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: vk,
+                    wScan: 0,
+                    dwFlags: Default::default(),
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        },
+        INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: vk,
+                    wScan: 0,
+                    dwFlags: KEYEVENTF_KEYUP,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        },
+    ];
+    unsafe {
+        let _ = SendInput(&inputs, size_of::<INPUT>() as i32);
+    }
+}
+
+fn send_unicode_string(text: &str) {
+    for unit in text.encode_utf16() {
+        let inputs = [
+            INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: VIRTUAL_KEY(0),
+                        wScan: unit,
+                        dwFlags: KEYEVENTF_UNICODE,
+                        time: 0,
+                        dwExtraInfo: 0,
+                    },
+                },
+            },
+            INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: VIRTUAL_KEY(0),
+                        wScan: unit,
+                        dwFlags: KEYEVENTF_UNICODE | KEYEVENTF_KEYUP,
+                        time: 0,
+                        dwExtraInfo: 0,
+                    },
+                },
+            },
+        ];
+        unsafe {
+            let _ = SendInput(&inputs, size_of::<INPUT>() as i32);
+        }
+        thread::sleep(Duration::from_millis(15));
+    }
+}
+
+unsafe fn click_element_center(el: &IUIAutomationElement) {
+    let Ok(rect) = el.CurrentBoundingRectangle() else {
+        return;
+    };
+    let w = rect.right - rect.left;
+    let h = rect.bottom - rect.top;
+    if w <= 0 || h <= 0 {
+        return;
+    }
+    let cx = rect.left + w / 2;
+    let cy = rect.top + h / 2;
+    let _ = SetCursorPos(cx, cy);
+    thread::sleep(Duration::from_millis(30));
+    let inputs = [
+        INPUT {
+            r#type: INPUT_MOUSE,
+            Anonymous: INPUT_0 {
+                mi: MOUSEINPUT {
+                    dx: 0,
+                    dy: 0,
+                    mouseData: 0,
+                    dwFlags: MOUSEEVENTF_LEFTDOWN,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        },
+        INPUT {
+            r#type: INPUT_MOUSE,
+            Anonymous: INPUT_0 {
+                mi: MOUSEINPUT {
+                    dx: 0,
+                    dy: 0,
+                    mouseData: 0,
+                    dwFlags: MOUSEEVENTF_LEFTUP,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        },
+    ];
+    let _ = SendInput(&inputs, size_of::<INPUT>() as i32);
+    thread::sleep(Duration::from_millis(60));
+}
+
+unsafe fn fill_uia_input(
+    hwnd: isize,
+    el: &IUIAutomationElement,
+    value: &str,
+    is_password: bool,
+    force_keyboard: bool,
+) -> bool {
+    if !force_keyboard {
+        if let Ok(vp) = el.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId) {
+            if vp.SetValue(&BSTR::from(value)).is_ok() {
+                thread::sleep(Duration::from_millis(120));
+                if is_password {
+                    return true;
+                }
+                if let Ok(readback) = vp.CurrentValue() {
+                    if readback.to_string().trim() == value.trim() {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+
+    let hwnd_win = HWND(hwnd as *mut core::ffi::c_void);
+    let _ = ShowWindow(hwnd_win, SW_RESTORE);
+    let _ = SetForegroundWindow(hwnd_win);
+    click_element_center(el);
+    let _ = el.SetFocus();
+    thread::sleep(Duration::from_millis(100));
+
+    send_key_chord(VK_CONTROL, VIRTUAL_KEY(b'A' as u16));
+    thread::sleep(Duration::from_millis(40));
+    send_single_vk(VK_BACK);
+    thread::sleep(Duration::from_millis(40));
+    send_unicode_string(value);
+    thread::sleep(Duration::from_millis(100));
+    true
+}
+
+unsafe fn navigate_via_address_bar(
+    hwnd: isize,
+    win: &IUIAutomationElement,
+    conds: &LoginUiaConditions,
+    url: &str,
+) -> bool {
+    let Ok(edits) = win.FindAll(TreeScope_Descendants, &conds.edit) else {
+        return false;
+    };
+    let Ok(cnt) = edits.Length() else {
+        return false;
+    };
+    for i in 0..cnt.min(10) {
+        let Ok(ed) = edits.GetElement(i) else {
+            continue;
+        };
+        let name = ed
+            .CurrentName()
+            .map(|b| normalize_page_text(&b.to_string()))
+            .unwrap_or_default();
+        if !(name.contains("address") || name.contains("alamat")) {
+            continue;
+        }
+        if let Ok(vp) = ed.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId) {
+            let hwnd_win = HWND(hwnd as *mut core::ffi::c_void);
+            let _ = ShowWindow(hwnd_win, SW_RESTORE);
+            let _ = SetForegroundWindow(hwnd_win);
+            let _ = ed.SetFocus();
+            let _ = vp.SetValue(&BSTR::from(url));
+            thread::sleep(Duration::from_millis(80));
+            send_single_vk(VK_RETURN);
+            return true;
+        }
+    }
+    false
+}
+
+fn is_google_title(title_lc: &str) -> bool {
+    title_lc.contains("sign in")
+        || title_lc.contains("gmail")
+        || title_lc.contains("google")
+        || title_lc.contains("masuk")
+        || title_lc.contains("login")
+}
+
+fn find_new_chrome_window(existing_hwnds: &HashSet<isize>, timeout: Duration) -> Option<isize> {
+    let start = Instant::now();
+    let mut first_new: Option<(isize, Instant)> = None;
+
+    while start.elapsed() < timeout {
+        let wins = enum_visible_chrome_hwnds();
+        for (hwnd, title) in &wins {
+            if existing_hwnds.contains(hwnd) {
+                continue;
+            }
+            let title_lc = normalize_page_text(title);
+            if is_google_title(&title_lc) || title_lc.contains("chrome") {
+                return Some(*hwnd);
+            }
+            if first_new.is_none() {
+                first_new = Some((*hwnd, Instant::now()));
+            }
+        }
+        if let Some((hwnd, seen_at)) = first_new {
+            if seen_at.elapsed() >= Duration::from_millis(800) {
+                return Some(hwnd);
+            }
+        }
+        thread::sleep(Duration::from_millis(150));
+    }
+    first_new.map(|(h, _)| h)
+}
+
+fn run_auto_login_worker(
+    mgr: Arc<AutoLoginState>,
+    job_id: String,
+    chrome_exe: PathBuf,
+    user_data_override: String,
+    directory: String,
+    creds: AutoLoginCredentials,
+) {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+    }
+    let Ok(uia) = (unsafe {
+        CoCreateInstance::<_, IUIAutomation>(&CUIAutomation, None, CLSCTX_INPROC_SERVER)
+    }) else {
+        mgr.update_job(&job_id, "failed", "Gagal inisialisasi Windows UI Automation");
+        return;
+    };
+    let Ok(conds) = (unsafe { LoginUiaConditions::new(&uia) }) else {
+        mgr.update_job(&job_id, "failed", "Gagal membuat kondisi UIA");
+        return;
+    };
+
+    let continue_target = format!("https://mail.google.com/mail/?cb_login={job_id}");
+    let login_url = format!(
+        "https://accounts.google.com/ServiceLogin?service=mail&passive=true&continue={}",
+        percent_encode_query(&continue_target)
+    );
+
+    let (existing_hwnds, initial_hwnd) = {
+        let _gate = mgr.launch_gate.lock().unwrap_or_else(|e| e.into_inner());
+        let before: HashSet<isize> = enum_visible_chrome_hwnds()
+            .into_iter()
+            .map(|(h, _)| h)
+            .collect();
+
+        let spawn_res = spawn_standard_profile(
+            &chrome_exe,
+            &user_data_override,
+            &directory,
+            false,
+            "--new-window --force-renderer-accessibility --no-first-run --no-default-browser-check --disable-signin-promo",
+            &login_url,
+        );
+        if let Err(err) = spawn_res {
+            mgr.update_job(&job_id, "failed", err);
+            return;
+        }
+
+        let captured = find_new_chrome_window(&before, Duration::from_secs(25));
+        (before, captured)
+    };
+
+    let Some(mut target_hwnd) = initial_hwnd else {
+        mgr.update_job(
+            &job_id,
+            "failed",
+            "Jendela Chrome baru tidak terdeteksi dalam 25 detik",
+        );
+        return;
+    };
+
+    mgr.update_job(&job_id, "running", "Menunggu halaman login Google...");
+
+    let deadline = Instant::now() + Duration::from_secs(180);
+    let mut email_fill_count = 0u32;
+    let mut password_fill_count = 0u32;
+    let mut totp_fill_count = 0u32;
+    let mut clicked_try_another = 0u32;
+    let mut recovery_cancel_attempts = 0u32;
+    let mut gds_skip_attempts = 0u32;
+    let mut missing_window_since: Option<Instant> = None;
+    let mut stale_window_since: Option<Instant> = None;
+    let mut last_action_at = Instant::now() - Duration::from_secs(10);
+    let mut last_diag_at = Instant::now() - Duration::from_secs(10);
+
+    while Instant::now() < deadline {
+        if mgr.is_cancelled(&job_id) {
+            return;
+        }
+
+        let hwnd_raw = HWND(target_hwnd as *mut core::ffi::c_void);
+        let win_alive = unsafe {
+            IsWindow(Some(hwnd_raw)).as_bool() && IsWindowVisible(hwnd_raw).as_bool()
+        };
+        let win_opt = if win_alive {
+            unsafe { uia.ElementFromHandle(hwnd_raw).ok() }
+        } else {
+            None
+        };
+
+        let Some(win) = win_opt else {
+            // Handle Chrome FRE intro closing and spawning the main browser window
+            if let Some(new_hwnd) = find_new_chrome_window(&existing_hwnds, Duration::from_millis(500)) {
+                target_hwnd = new_hwnd;
+                missing_window_since = None;
+                stale_window_since = None;
+                continue;
+            }
+            let started_missing = *missing_window_since.get_or_insert_with(Instant::now);
+            if started_missing.elapsed() >= Duration::from_secs(4) {
+                mgr.update_job(&job_id, "cancelled", "Jendela Chrome ditutup sebelum login selesai");
+                return;
+            }
+            thread::sleep(Duration::from_millis(400));
+            continue;
+        };
+        missing_window_since = None;
+
+        let win_title = unsafe {
+            win.CurrentName()
+                .map(|b| normalize_page_text(&b.to_string()))
+                .unwrap_or_default()
+        };
+        let doc_res = unsafe { find_best_document(&win, &conds) };
+        let (doc_opt, doc_url) = match doc_res {
+            Some((d, u)) => (Some(d), u),
+            None => (None, String::new()),
+        };
+        let cur_url_raw = unsafe { read_window_url(&win, &doc_url, &conds) };
+        let cur_url = cur_url_raw.to_lowercase();
+        let page_text = match &doc_opt {
+            Some(doc) => unsafe { read_doc_text(doc, &conds) },
+            None => String::new(),
+        };
+
+        let is_google_auth_page = cur_url.contains("accounts.google.com")
+            || page_text.contains("continue to gmail")
+            || page_text.contains("forgot email")
+            || page_text.contains("lupa email")
+            || page_text.contains("email or phone")
+            || page_text.contains("email atau ponsel")
+            || page_text.contains("enter your password")
+            || page_text.contains("masukkan sandi")
+            || page_text.contains("2-step verification")
+            || page_text.contains("verifikasi 2 langkah")
+            || page_text.contains("choose how you want to sign in")
+            || page_text.contains("pilih cara anda ingin login")
+            || win_title.contains("sign in")
+            || win_title.contains("google accounts")
+            || win_title.contains("akun google")
+            || (win_title.contains("gmail") && !cur_url.contains("mail.google.com/mail"));
+
+        // Dynamic window re-discovery if locked onto a non-Google / stale window (Win32-only scan)
+        if !cur_url.contains("google.com")
+            && !cur_url.contains("chrome://intro")
+            && !is_google_auth_page
+        {
+            let stale_since = *stale_window_since.get_or_insert_with(Instant::now);
+            if stale_since.elapsed() >= Duration::from_millis(3000) {
+                let candidate = enum_visible_chrome_hwnds().into_iter().find(|(h, title)| {
+                    *h != target_hwnd
+                        && !existing_hwnds.contains(h)
+                        && is_google_title(&normalize_page_text(title))
+                });
+                if let Some((better_hwnd, _)) = candidate {
+                    target_hwnd = better_hwnd;
+                    stale_window_since = None;
+                    continue;
+                }
+            }
+        } else {
+            stale_window_since = None;
+        }
+
+        // Dismiss Chrome First-Run "Sign in to Chrome" prompt ONLY when not on Google auth / Gmail
+        if !is_google_auth_page
+            && !cur_url.contains("mail.google.com")
+            && unsafe {
+                click_exact_element(
+                    &win,
+                    &conds,
+                    &[
+                        "continue without an account",
+                        "lanjutkan tanpa akun",
+                        "use chrome without an account",
+                        "gunakan chrome tanpa akun",
+                    ],
+                )
+            }
+        {
+            mgr.update_job(&job_id, "running", "Melewati layar sambutan Chrome...");
+            thread::sleep(Duration::from_millis(1500));
+            continue;
+        }
+
+        // Success: Landed inside Gmail inbox
+        if cur_url.contains("mail.google.com/mail")
+            && !cur_url.contains("accounts.google.com")
+            && !cur_url.contains("gds.google.com")
+        {
+            mgr.update_job(
+                &job_id,
+                "running",
+                "Login Gmail berhasil! Menyinkronkan profil...",
+            );
+            thread::sleep(Duration::from_millis(2500));
+            mgr.update_job(&job_id, "success", format!("Berhasil login ke Gmail ({})", creds.email));
+            return;
+        }
+
+        // STRICT CAPTCHA POLICY: pause and wait for manual completion; never solve/click/bypass
+        let has_captcha = cur_url.contains("recaptcha")
+            || cur_url.contains("captcha")
+            || page_text.contains("i'm not a robot")
+            || page_text.contains("saya bukan robot")
+            || page_text.contains("confirm you're not a robot")
+            || page_text.contains("konfirmasikan bahwa anda bukan robot")
+            || page_text.contains("type the text you hear or see")
+            || page_text.contains("ketik teks yang anda dengar atau lihat");
+        if has_captcha {
+            mgr.update_job(
+                &job_id,
+                "waiting_manual",
+                "CAPTCHA terdeteksi — selesaikan manual di Chrome, auto-login lanjut otomatis",
+            );
+            thread::sleep(Duration::from_millis(1500));
+            continue;
+        }
+
+        // Terminal auth failures
+        if [
+            "couldn't find your google account",
+            "couldn't find this account",
+            "tidak dapat menemukan akun google anda",
+            "tidak dapat menemukan akun ini",
+            "enter a valid email",
+            "masukkan email atau nomor telepon yang valid",
+        ]
+        .iter()
+        .any(|p| page_text.contains(p))
+        {
+            mgr.update_job(&job_id, "failed", "Akun Google tidak ditemukan");
+            return;
+        }
+
+        if [
+            "wrong password",
+            "sandi salah",
+            "password was changed",
+            "sandi diubah",
+        ]
+        .iter()
+        .any(|p| page_text.contains(p))
+        {
+            mgr.update_job(&job_id, "failed", "Password salah");
+            return;
+        }
+
+        if [
+            "account has been disabled",
+            "akun anda telah dinonaktifkan",
+        ]
+        .iter()
+        .any(|p| page_text.contains(p))
+        {
+            mgr.update_job(&job_id, "failed", "Akun dinonaktifkan oleh Google");
+            return;
+        }
+
+        // Post-login prompt 1: Recovery Info ("Make sure that you can always sign in")
+        if let Some(doc) = doc_opt.as_ref() {
+            if page_text.contains("make sure that you can always sign in")
+                || page_text.contains("pastikan anda selalu dapat login")
+                || page_text.contains("recovery info")
+                || page_text.contains("simplify your sign-in")
+                || page_text.contains("create a passkey")
+                || page_text.contains("protect your account")
+            {
+                recovery_cancel_attempts += 1;
+                mgr.update_job(&job_id, "running", "Melewati prompt info pemulihan / passkey...");
+                if recovery_cancel_attempts <= 2
+                    && unsafe {
+                        click_exact_element(
+                            doc,
+                            &conds,
+                            &[
+                                "cancel",
+                                "batal",
+                                "not now",
+                                "lain kali",
+                                "bukan sekarang",
+                                "skip",
+                                "lewati",
+                            ],
+                        )
+                    }
+                {
+                    thread::sleep(Duration::from_millis(2200));
+                    continue;
+                }
+                if unsafe {
+                    navigate_via_address_bar(target_hwnd, &win, &conds, "https://mail.google.com/mail/")
+                } {
+                    thread::sleep(Duration::from_millis(2800));
+                    continue;
+                }
+            }
+
+            // Post-login prompt 2: Set home address (gds.google.com) / speedbump
+            if cur_url.contains("gds.google.com")
+                || cur_url.contains("/speedbump/")
+                || page_text.contains("set a home address")
+                || page_text.contains("tetapkan alamat rumah")
+            {
+                gds_skip_attempts += 1;
+                mgr.update_job(&job_id, "running", "Melewati prompt alamat / speedbump Google...");
+                if gds_skip_attempts <= 2
+                    && unsafe {
+                        click_exact_element(
+                            doc,
+                            &conds,
+                            &[
+                                "skip",
+                                "lewati",
+                                "not now",
+                                "lain kali",
+                                "bukan sekarang",
+                                "cancel",
+                                "batal",
+                                "no thanks",
+                                "tidak, terima kasih",
+                            ],
+                        )
+                    }
+                {
+                    thread::sleep(Duration::from_millis(2200));
+                    continue;
+                }
+                if unsafe {
+                    navigate_via_address_bar(target_hwnd, &win, &conds, "https://mail.google.com/mail/")
+                } {
+                    thread::sleep(Duration::from_millis(2800));
+                    continue;
+                }
+            }
+        }
+
+        let click_root = doc_opt.as_ref().unwrap_or(&win);
+
+        // Check if a TOTP input field is already visible
+        let totp_edit_opt = if cur_url.contains("/challenge/totp") {
+            match &doc_opt {
+                Some(doc) => unsafe {
+                    find_doc_edit(
+                        doc,
+                        &conds,
+                        false,
+                        &[
+                            "code",
+                            "kode",
+                            "pin",
+                            "digit",
+                            "authenticator",
+                            "verification",
+                            "verifikasi",
+                        ],
+                    )
+                },
+                None => unsafe {
+                    find_win_auth_edit(
+                        &win,
+                        &conds,
+                        false,
+                        &[
+                            "code",
+                            "kode",
+                            "pin",
+                            "digit",
+                            "authenticator",
+                            "verification",
+                            "verifikasi",
+                        ],
+                    )
+                },
+            }
+        } else if cur_url.contains("/challenge/") && !cur_url.contains("/challenge/pwd") {
+            let cand = match &doc_opt {
+                Some(doc) => unsafe {
+                    find_doc_edit(
+                        doc,
+                        &conds,
+                        false,
+                        &[
+                            "code",
+                            "kode",
+                            "pin",
+                            "digit",
+                            "authenticator",
+                            "verification",
+                            "verifikasi",
+                        ],
+                    )
+                },
+                None => unsafe {
+                    find_win_auth_edit(
+                        &win,
+                        &conds,
+                        false,
+                        &[
+                            "code",
+                            "kode",
+                            "pin",
+                            "digit",
+                            "authenticator",
+                            "verification",
+                            "verifikasi",
+                        ],
+                    )
+                },
+            };
+            cand.filter(|el| {
+                let nm = unsafe {
+                    el.CurrentName()
+                        .map(|b| normalize_page_text(&b.to_string()))
+                        .unwrap_or_default()
+                };
+                [
+                    "code",
+                    "kode",
+                    "pin",
+                    "digit",
+                    "authenticator",
+                    "verification",
+                    "verifikasi",
+                ]
+                .iter()
+                .any(|kw| nm.contains(kw))
+            })
+        } else {
+            None
+        };
+
+        // PRIORITY 1: 2-Step Verification Selection Screen
+        let is_selection_screen = cur_url.contains("/challenge/selection")
+            || page_text.contains("choose how you want to sign in")
+            || page_text.contains("pilih cara anda ingin login")
+            || (page_text.contains("google authenticator")
+                && (page_text.contains("2-step verification")
+                    || page_text.contains("verifikasi 2 langkah"))
+                && totp_edit_opt.is_none());
+        if is_selection_screen && !creds.totp_secret.is_empty() {
+            mgr.update_job(&job_id, "running", "Memilih metode Google Authenticator...");
+            if unsafe {
+                click_contains_element(click_root, &conds, &["google authenticator", "authenticator"])
+            } {
+                last_action_at = Instant::now();
+                thread::sleep(Duration::from_millis(3000));
+                continue;
+            }
+        }
+
+        // PRIORITY 2: 2FA TOTP Input
+        if let Some(totp_edit) = totp_edit_opt {
+            if creds.totp_secret.is_empty() {
+                mgr.update_job(
+                    &job_id,
+                    "waiting_manual",
+                    "Diminta kode 2FA tapi TOTP secret tidak diisi — masukkan manual di Chrome",
+                );
+                thread::sleep(Duration::from_millis(1500));
+                continue;
+            }
+            if totp_fill_count < 4 && last_action_at.elapsed() >= Duration::from_millis(3500) {
+                let Some((mut code, mut rem)) = generate_totp_now(&creds.totp_secret) else {
+                    mgr.update_job(&job_id, "failed", "Format TOTP secret tidak valid (harus Base32)");
+                    return;
+                };
+                if rem <= 4 {
+                    mgr.update_job(
+                        &job_id,
+                        "running",
+                        format!("Menunggu kode TOTP baru ({rem}d)..."),
+                    );
+                    thread::sleep(Duration::from_secs(rem + 1));
+                    if let Some((next_code, next_rem)) = generate_totp_now(&creds.totp_secret) {
+                        code = next_code;
+                        rem = next_rem;
+                    }
+                }
+                totp_fill_count += 1;
+                mgr.update_job(
+                    &job_id,
+                    "running",
+                    format!("Memasukkan kode TOTP ({totp_fill_count}/4, sisa {rem}d)..."),
+                );
+                unsafe {
+                    fill_uia_input(target_hwnd, &totp_edit, &code, false, totp_fill_count > 1);
+                    if !click_exact_element(
+                        click_root,
+                        &conds,
+                        &["next", "selanjutnya", "berikutnya", "verify", "verifikasi"],
+                    ) {
+                        let _ = totp_edit.SetFocus();
+                        send_single_vk(VK_RETURN);
+                    }
+                }
+                last_action_at = Instant::now();
+                thread::sleep(Duration::from_millis(3500));
+                continue;
+            }
+        }
+
+        // PRIORITY 3: "Try another way" / "Coba cara lain"
+        if !creds.totp_secret.is_empty()
+            && clicked_try_another < 2
+            && cur_url.contains("/challenge/")
+            && !cur_url.contains("/challenge/selection")
+            && !cur_url.contains("/challenge/totp")
+            && !cur_url.contains("/challenge/pwd")
+        {
+            if unsafe {
+                click_contains_element(click_root, &conds, &["try another way", "coba cara lain"])
+            } {
+                clicked_try_another += 1;
+                mgr.update_job(
+                    &job_id,
+                    "running",
+                    format!("Mengklik 'Try another way' ({clicked_try_another}/2)..."),
+                );
+                last_action_at = Instant::now();
+                thread::sleep(Duration::from_millis(3000));
+                continue;
+            }
+        }
+
+        // PRIORITY 4: Password Input (check before Email so password screens are never confused with email)
+        let pw_edit_opt = if is_google_auth_page || cur_url.contains("/challenge/pwd") {
+            match &doc_opt {
+                Some(doc) => unsafe {
+                    find_doc_edit(doc, &conds, true, &["password", "sandi", "kata sandi"])
+                },
+                None => unsafe {
+                    find_win_auth_edit(&win, &conds, true, &["password", "sandi", "kata sandi"])
+                },
+            }
+        } else {
+            None
+        };
+
+        if let Some(pw_edit) = pw_edit_opt {
+            if password_fill_count < 3 && last_action_at.elapsed() >= Duration::from_millis(3500) {
+                password_fill_count += 1;
+                mgr.update_job(
+                    &job_id,
+                    "running",
+                    format!("Mengisi password ({password_fill_count}/3)..."),
+                );
+                unsafe {
+                    fill_uia_input(
+                        target_hwnd,
+                        &pw_edit,
+                        &creds.password,
+                        true,
+                        password_fill_count > 1,
+                    );
+                    if !click_exact_element(
+                        click_root,
+                        &conds,
+                        &["next", "selanjutnya", "berikutnya"],
+                    ) {
+                        let _ = pw_edit.SetFocus();
+                        send_single_vk(VK_RETURN);
+                    }
+                }
+                last_action_at = Instant::now();
+                thread::sleep(Duration::from_millis(3500));
+                continue;
+            }
+        } else if is_google_auth_page
+            && !cur_url.contains("/challenge/")
+            && email_fill_count < 3
+            && last_action_at.elapsed() >= Duration::from_millis(3500)
+        {
+            // PRIORITY 5: Email Input
+            let email_edit_opt = match &doc_opt {
+                Some(doc) => unsafe {
+                    find_doc_edit(
+                        doc,
+                        &conds,
+                        false,
+                        &["email", "phone", "ponsel", "nomor", "identifier"],
+                    )
+                },
+                None => unsafe {
+                    find_win_auth_edit(
+                        &win,
+                        &conds,
+                        false,
+                        &["email", "phone", "ponsel", "nomor", "identifier"],
+                    )
+                },
+            };
+            if let Some(email_edit) = email_edit_opt {
+                email_fill_count += 1;
+                mgr.update_job(
+                    &job_id,
+                    "running",
+                    format!("Mengisi email ({email_fill_count}/3)..."),
+                );
+                unsafe {
+                    fill_uia_input(
+                        target_hwnd,
+                        &email_edit,
+                        &creds.email,
+                        false,
+                        email_fill_count > 1,
+                    );
+                    if !click_exact_element(
+                        click_root,
+                        &conds,
+                        &["next", "selanjutnya", "berikutnya"],
+                    ) {
+                        let _ = email_edit.SetFocus();
+                        send_single_vk(VK_RETURN);
+                    }
+                }
+                last_action_at = Instant::now();
+                thread::sleep(Duration::from_millis(3000));
+                continue;
+            }
+        }
+
+        // Verification / Phone / QR challenge -> wait for manual intervention instead of failing
+        let needs_manual_verify = cur_url.contains("/signin/rejected")
+            || [
+                "something unusual about your activity",
+                "aktivitas yang tidak biasa",
+                "verify your identity",
+                "verifikasi identitas anda",
+                "confirm your recovery phone number",
+                "konfirmasikan nomor telepon pemulihan",
+                "scan the qr code",
+                "pindai kode qr",
+                "couldn't sign you in",
+                "google couldn't verify this account",
+                "tidak dapat memverifikasi bahwa akun ini milik",
+                "too many failed attempts",
+            ]
+            .iter()
+            .any(|p| page_text.contains(p));
+        if needs_manual_verify {
+            mgr.update_job(
+                &job_id,
+                "waiting_manual",
+                "Google meminta verifikasi tambahan (QR/HP) — selesaikan manual di Chrome",
+            );
+            thread::sleep(Duration::from_millis(1500));
+            continue;
+        }
+
+        // General post-auth consent / dismiss buttons (not on credential entry pages)
+        let on_auth_input_page = cur_url.contains("/identifier")
+            || cur_url.contains("/challenge/pwd")
+            || cur_url.contains("/challenge/totp")
+            || cur_url.contains("/challenge/selection");
+        if !on_auth_input_page
+            && doc_opt.is_some()
+            && unsafe {
+                click_exact_element(
+                    click_root,
+                    &conds,
+                    &[
+                        "i agree",
+                        "saya setuju",
+                        "confirm",
+                        "konfirmasi",
+                        "done",
+                        "selesai",
+                        "continue",
+                        "lanjutkan",
+                        "not now",
+                        "lain kali",
+                        "skip",
+                        "lewati",
+                    ],
+                )
+            }
+        {
+            mgr.update_job(&job_id, "running", "Menyetujui / melewati dialog Google...");
+            thread::sleep(Duration::from_millis(2500));
+            continue;
+        }
+
+        if last_diag_at.elapsed() >= Duration::from_secs(3) {
+            let short_url: String = if cur_url_raw.is_empty() {
+                "-".to_string()
+            } else {
+                cur_url_raw.chars().take(48).collect()
+            };
+            let has_doc = if doc_opt.is_some() { "ya" } else { "tidak" };
+            mgr.update_job(
+                &job_id,
+                "running",
+                format!("Menunggu kolom login (url: {short_url}, doc: {has_doc})"),
+            );
+            last_diag_at = Instant::now();
+        }
+
+        thread::sleep(Duration::from_millis(500));
+    }
+
+    mgr.update_job(
+        &job_id,
+        "failed",
+        "Auto-login timeout (180 detik) sebelum masuk Gmail",
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_profile_account_input() {
+        assert_eq!(parse_profile_account_input(""), ParsedAccountInput::Empty);
+        assert_eq!(parse_profile_account_input("   "), ParsedAccountInput::Empty);
+        assert_eq!(
+            parse_profile_account_input("Profile 12"),
+            ParsedAccountInput::Empty
+        );
+
+        assert_eq!(
+            parse_profile_account_input("  user@gmail.com  "),
+            ParsedAccountInput::EmailOnly("user@gmail.com".to_string())
+        );
+
+        assert_eq!(
+            parse_profile_account_input("demo.user@gmail.com|DemoPass123!|JBSWY3DPEHPK3PXP"),
+            ParsedAccountInput::AutoLogin(AutoLoginCredentials {
+                email: "demo.user@gmail.com".to_string(),
+                password: "DemoPass123!".to_string(),
+                totp_secret: "JBSWY3DPEHPK3PXP".to_string(),
+            })
+        );
+
+        assert_eq!(
+            parse_profile_account_input("\u{feff}alice@gmail.com|pass123"),
+            ParsedAccountInput::AutoLogin(AutoLoginCredentials {
+                email: "alice@gmail.com".to_string(),
+                password: "pass123".to_string(),
+                totp_secret: String::new(),
+            })
+        );
+
+        assert_eq!(
+            parse_profile_account_input("bob|secret|recovery@gmail.com|abcd efgh ijkl mnop"),
+            ParsedAccountInput::AutoLogin(AutoLoginCredentials {
+                email: "bob@gmail.com".to_string(),
+                password: "secret".to_string(),
+                totp_secret: "ABCDEFGHIJKLMNOP".to_string(),
+            })
+        );
+
+        assert_eq!(
+            parse_profile_account_input("carol@gmail.com----pw99----rec@yahoo.com----JBSWY3DPEHPK3PXP"),
+            ParsedAccountInput::AutoLogin(AutoLoginCredentials {
+                email: "carol@gmail.com".to_string(),
+                password: "pw99".to_string(),
+                totp_secret: "JBSWY3DPEHPK3PXP".to_string(),
+            })
+        );
+
+        assert_eq!(
+            parse_profile_account_input("onlyemail@gmail.com|"),
+            ParsedAccountInput::EmailOnly("onlyemail@gmail.com".to_string())
+        );
+
+        assert!(looks_like_account_input("a@b.com"));
+        assert!(looks_like_account_input("a@b.com|pw|totp"));
+        assert!(!looks_like_account_input("Kerja Kantor"));
+    }
+
+    #[test]
+    fn test_totp_rfc6238_vectors() {
+        // RFC 6238 Appendix B test key: ASCII "12345678901234567890" -> Base32 "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"
+        let secret = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";
+        // Official 8-digit vectors truncated mod 1_000_000 for 6-digit TOTP:
+        // t=59: 94287082 -> 287082
+        assert_eq!(generate_totp_at(secret, 59), Some(("287082".to_string(), 1)));
+        // t=1111111109: 07081804 -> 081804 (1111111109 % 30 == 29 -> remaining == 1)
+        assert_eq!(
+            generate_totp_at(secret, 1_111_111_109),
+            Some(("081804".to_string(), 1))
+        );
+        // t=1234567890: 89005924 -> 005924
+        assert_eq!(
+            generate_totp_at(secret, 1_234_567_890),
+            Some(("005924".to_string(), 30))
+        );
+    }
+
+    #[test]
+    fn test_totp_matches_sample_secret() {
+        let (code, rem) = generate_totp_at("jbsw y3dp-ehpk 3pxp", 1_765_000_000)
+            .expect("valid base32 secret");
+        assert_eq!(code, "934016");
+        assert_eq!(rem, 20);
+    }
+}

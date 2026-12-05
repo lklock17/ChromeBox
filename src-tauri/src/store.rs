@@ -1,0 +1,179 @@
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::fs;
+use std::path::PathBuf;
+use std::sync::Mutex;
+use tauri::{AppHandle, Manager};
+
+fn default_view_mode() -> String {
+    "grid".to_string()
+}
+
+fn default_sort_by() -> String {
+    "recent".to_string()
+}
+
+fn default_scan_threads() -> usize {
+    3
+}
+
+fn default_true() -> bool {
+    true
+}
+
+pub fn ag_status_key(directory: &str, email: &str) -> String {
+    let dir = directory.trim();
+    let em = email.trim().to_lowercase();
+    if em.is_empty() {
+        format!("{dir}::__profile__")
+    } else {
+        format!("{dir}::{em}")
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct AgStatusRecord {
+    /// "active" | "suspended" | "need_manual" | ""
+    pub status: String,
+    #[serde(default)]
+    pub checked_at: u64,
+    #[serde(default)]
+    pub source: String,
+    #[serde(default)]
+    pub appealed: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ProfileMeta {
+    #[serde(default)]
+    pub pinned: bool,
+    #[serde(default)]
+    pub alias: String,
+    #[serde(default)]
+    pub group: String,
+    #[serde(default)]
+    pub note: String,
+    #[serde(default)]
+    pub startup_url: String,
+    #[serde(default)]
+    pub extra_args: String,
+    #[serde(default)]
+    pub plan_override: String,
+    #[serde(default)]
+    pub last_launched: u64,
+    #[serde(default)]
+    pub launch_count: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CustomProfile {
+    pub id: String,
+    pub name: String,
+    pub user_data_dir: String,
+    #[serde(default)]
+    pub group: String,
+    #[serde(default)]
+    pub note: String,
+    #[serde(default)]
+    pub startup_url: String,
+    #[serde(default)]
+    pub extra_args: String,
+    #[serde(default)]
+    pub pinned: bool,
+    #[serde(default)]
+    pub last_launched: u64,
+    #[serde(default)]
+    pub launch_count: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppSettings {
+    #[serde(default)]
+    pub chrome_exe_override: String,
+    #[serde(default)]
+    pub user_data_dir_override: String,
+    #[serde(default)]
+    pub minimize_on_launch: bool,
+    #[serde(default = "default_view_mode")]
+    pub view_mode: String,
+    #[serde(default = "default_sort_by")]
+    pub sort_by: String,
+    #[serde(default)]
+    pub split_multi_accounts: bool,
+    #[serde(default = "default_scan_threads")]
+    pub scan_threads: usize,
+    #[serde(default = "default_true")]
+    pub auto_submit_appeal: bool,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            chrome_exe_override: String::new(),
+            user_data_dir_override: String::new(),
+            minimize_on_launch: false,
+            view_mode: default_view_mode(),
+            sort_by: default_sort_by(),
+            split_multi_accounts: false,
+            scan_threads: default_scan_threads(),
+            auto_submit_appeal: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct PanelState {
+    #[serde(default)]
+    pub settings: AppSettings,
+    #[serde(default)]
+    pub groups: Vec<String>,
+    #[serde(default)]
+    pub profiles: HashMap<String, ProfileMeta>,
+    #[serde(default)]
+    pub custom_profiles: Vec<CustomProfile>,
+    #[serde(default)]
+    pub ag_statuses: HashMap<String, AgStatusRecord>,
+}
+
+pub struct StoreState {
+    pub path: PathBuf,
+    pub data: Mutex<PanelState>,
+}
+
+impl StoreState {
+    pub fn init(app: &AppHandle) -> Self {
+        let base_dir = app
+            .path()
+            .app_config_dir()
+            .unwrap_or_else(|_| PathBuf::from("."));
+        let _ = fs::create_dir_all(&base_dir);
+        let path = base_dir.join("panel_state.json");
+
+        let data = fs::read_to_string(&path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<PanelState>(&raw).ok())
+            .unwrap_or_default();
+
+        Self {
+            path,
+            data: Mutex::new(data),
+        }
+    }
+
+    pub fn save_locked(&self, state: &PanelState) -> Result<(), String> {
+        if let Some(parent) = self.path.parent() {
+            fs::create_dir_all(parent).map_err(|e| format!("Gagal membuat folder config: {e}"))?;
+        }
+        let content = serde_json::to_string_pretty(state)
+            .map_err(|e| format!("Gagal serialisasi state: {e}"))?;
+        let tmp = self.path.with_extension("json.tmp");
+        fs::write(&tmp, content).map_err(|e| format!("Gagal menulis file sementara: {e}"))?;
+        fs::rename(&tmp, &self.path).map_err(|e| format!("Gagal menyimpan state: {e}"))?;
+        Ok(())
+    }
+}

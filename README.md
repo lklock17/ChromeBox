@@ -1,0 +1,134 @@
+# ChromeBox
+
+Panel desktop Windows berbasis **Tauri v2** (Rust + Vanilla JS) untuk mengelola, membuka, membuat, memisahkan, dan memindai banyak profil **Google Chrome** sekaligus dengan cepat.
+
+- **Developer**: **Devcurl**
+- **Telegram**: [@DevcURL1337](https://t.me/DevcURL1337)
+
+---
+
+## Download & Instalasi
+
+Unduh installer versi terbaru langsung dari halaman **[GitHub Releases](https://github.com/lklock17/ChromeBox/releases/latest)**:
+
+- **`ChromeBox_1.0.0_x64-setup.exe`** *(NSIS Installer — disarankan untuk sebagian besar pengguna)*
+- **`ChromeBox_1.0.0_x64_en-US.msi`** *(MSI Installer)*
+
+### Persyaratan Sistem
+- **OS**: Windows 10 / Windows 11 (64-bit / x64)
+- **Browser**: Google Chrome terpasang di Windows
+- **Runtime**: Microsoft Edge WebView2 Runtime (umumnya sudah bawaan Windows 10/11)
+
+> **Catatan Windows SmartScreen**: Karena installer belum memiliki sertifikat penandatanganan (*unsigned*), jika muncul peringatan *"Windows protected your PC"*, klik **More info** lalu klik **Run anyway**.
+
+---
+
+## Fitur Utama
+
+- **Deteksi Otomatis Profil Chrome**: membaca seluruh profil Chrome dari `%LOCALAPPDATA%\Google\Chrome\User Data\Local State` dan `Preferences` tiap profil lengkap dengan avatar asli (`Google Profile Picture.png`) dan warna aksen.
+- **Status Akun & Deteksi Plan Google**:
+  - Status autentikasi per profil dan per akun: **Login**, **Paused**, dan **Logout**.
+  - Deteksi otomatis **Plan Google** (`AI Pro`, `AI Ultra`, `AI Plus`, `Workspace`, `Free`) dari `ai_subscription_tier` / `hosted_domain`, plus override manual di modal Edit.
+- **Buat Profil Baru (3 Mode: Kosong, Email Saja, & Full Auto-Login Gmail + TOTP 2FA)**:
+  - **Kosong**: membuat folder profil baru (`Profile N` atau nama kustom) dan langsung membuka Chrome.
+  - **Email Saja**: cukup isi alamat email (mis. `nama@gmail.com`) untuk menyimpan label profil tanpa menjalankan auto-login.
+  - **Auto-Login Gmail + TOTP**: masukkan format `email|password|totp_secret` (atau `email|password`, mendukung juga pemisah `----`). ChromeBox otomatis membuka Chrome baru ke halaman login Gmail, mengisi email, password, memilih opsi **Google Authenticator**, menghasilkan kode TOTP 6 digit (RFC 6238), serta melewati prompt pemulihan/alamat hingga masuk inbox Gmail via Windows UI Automation.
+- **Hapus Profil Chrome**: tombol hapus pada setiap kartu profil (kecuali `Default`) beserta modal konfirmasi; menghapus folder profil secara permanen sekaligus membersihkan entri di `Local State`.
+- **Multi-Akun & Mode Pisah per Akun**:
+  - Menampilkan semua akun Google di dalam 1 profil (2–5+ akun) lengkap dengan slot `/u/0`, `/u/1`, `/u/2`.
+  - Toggle **Pisah Akun** memecah profil multi-akun menjadi kartu terpisah per akun + tombol bantu **Pisah ke Profil Chrome Baru**.
+- **Scan Status Antigravity Otomatis Tanpa Ekstensi (1–5 Paralel + Auto Appeal + Auto Close)**:
+  - Menggunakan **Windows UI Automation native** langsung dari backend Rust `chromebox.exe` (tidak perlu memasang ekstensi).
+  - Otomatis membaca halaman `https://antigravity.google.com/appeal?authuser=N`, menandai **AG Aktif (Hijau)** atau **AG Suspend (Merah)**, otomatis mencentang persetujuan ToS & klik **Submit Appeal** saat suspend, lalu menutup tab/jendela scan secara otomatis.
+- **Manajemen Lengkap**: Grup / Tag (buka seluruh profil dalam 1 grup dengan 1 klik), Favorit (*Pin*), pencarian cepat (`Ctrl+K`), tampilan **Grid / List**, dan dukungan **Profil Custom (`--user-data-dir`)** untuk Chrome portable.
+
+---
+
+## Cara Penggunaan
+
+### 1. Instalasi & Menjalankan ChromeBox
+1. Jalankan `ChromeBox_1.0.0_x64-setup.exe` dan ikuti proses instalasi sampai selesai.
+2. Buka **ChromeBox** dari Start Menu atau shortcut Desktop.
+3. Pada tampilan utama, ChromeBox otomatis menampilkan seluruh profil Google Chrome yang terdeteksi beserta email, plan, dan status login-nya.
+
+### 2. Membuka Profil, Pencarian & Filter
+- **Buka Profil**: klik langsung kartu atau baris profil untuk membuka Chrome dengan profil tersebut.
+- **Pencarian Cepat**: tekan `Ctrl+K` (atau `/`), lalu ketik nama profil, nomor folder, email, plan (`pro`/`ultra`), atau status AG (`aktif`/`suspend`).
+- **Filter Sidebar**: gunakan menu di panel kiri (*Semua Profil*, *Favorit*, *Sering Dipakai*, *AG Aktif*, *AG Suspend*, *AG Belum Dicek*, *Login Aktif*, *Paused*, *Logout*, *Punya Plan*, *Multi-Akun*).
+- **Pisah Akun**: klik tombol **Pisah Akun** di toolbar atas jika 1 profil berisi beberapa akun Google dan Anda ingin melihatnya sebagai kartu terpisah.
+- **Aksi Cepat pada Kartu**:
+  - Ikon **Bintang**: sematkan ke *Favorit*.
+  - Ikon **Incognito**: buka profil di mode penyamaran.
+  - Ikon **Folder**: buka folder profil di Windows Explorer.
+  - Ikon **Pensil**: edit alias, grup, catatan, plan manual, URL startup, dan argumen CLI Chrome.
+  - Klik tombol **Refresh (`F5`)** jika Anda baru saja login/mengubah sesuatu di Chrome agar status diperbarui.
+
+### 3. Membuat Profil Chrome Baru (+ Auto-Login Gmail & TOTP)
+1. Klik tombol **+ Profil Baru** di kiri bawah sidebar.
+2. Pada kolom **Email atau Akun Auto-Login (opsional)**, pilih salah satu format berikut (indikator mode di bawah kolom akan otomatis menyesuaikan):
+   - **Profil Kosong**: biarkan kosong → klik **Buat dan Buka Chrome**.
+   - **Simpan Email Saja (Tanpa Auto-Login)**: isi email saja, contoh:
+     ```text
+     nama.akun@gmail.com
+     ```
+     Profil akan diberi label email tersebut dan dibuka di Chrome tanpa login otomatis.
+   - **Auto-Login Gmail (dengan atau tanpa TOTP 2FA)**: isi salah satu format berikut:
+     ```text
+     email@gmail.com|password|TOTP_SECRET
+     email@gmail.com|password
+     email@gmail.com----password----recovery@gmail.com----TOTP_SECRET
+     ```
+     Lalu klik **Buat Profil & Auto-Login**.
+3. **Pantau Progres**: banner status di bagian atas panel akan menampilkan langkah auto-login secara live (*Mengisi email...*, *Mengisi password...*, *Memilih metode Google Authenticator...*, *Memasukkan kode TOTP...*, hingga *Berhasil login ke Gmail*).
+   - Jika Google memunculkan **CAPTCHA** atau **verifikasi HP/QR**, status akan berubah menjadi **Butuh Aksi** (*waiting_manual*). Selesaikan verifikasi secara manual di jendela Chrome yang terbuka; auto-login akan otomatis melanjutkan begitu tantangan selesai.
+   - Anda dapat menekan **Stop** pada banner kapan saja untuk menghentikan proses auto-login.
+
+### 4. Menghapus Profil Chrome
+1. **Tutup terlebih dahulu** jendela Chrome yang sedang memakai profil tersebut agar file profil tidak terkunci oleh Windows.
+2. Klik ikon **Tempat Sampah** di pojok kanan kartu profil (atau buka modal **Edit** lalu klik **Hapus Profil**).
+3. Pada dialog konfirmasi, periksa folder dan akun lalu klik **Hapus Permanen**.
+   - Folder profil akan dihapus dari disk dan entrinya dibersihkan dari `Local State` Chrome.
+   - *Catatan: profil `Default` dilindungi dan tidak dapat dihapus.*
+
+### 5. Scan Status Antigravity (`Scan AG`)
+1. Klik tombol **Scan AG** di toolbar atas.
+2. Pilih cakupan akun (*Belum dicek*, *Yang tampil di layar*, atau *Semua akun login*), jumlah thread paralel (`1`–`5`, default `3`), dan centang opsi auto-submit appeal bila diperlukan.
+3. Klik **Mulai Scan**. ChromeBox akan memproses antrean secara paralel dan memperbarui badge **AG Aktif (Hijau)** / **AG Suspend (Merah)** otomatis.
+4. Anda bisa menghentikan scan atau menandai hasil job aktif secara manual lewat tombol **Aktif / Suspend / Lewati** pada bar progres.
+
+### 6. Mengelola Grup, Profil Custom & Pengaturan
+- **Grup / Tag**: klik ikon **+** di bagian *Grup / Tag* pada sidebar untuk membuat grup baru, lalu atur grup tiap profil melalui modal **Edit**. Klik nama grup di sidebar lalu tekan **Buka Semua di Grup** untuk meluncurkan seluruh profil dalam grup sekaligus.
+- **Profil Custom**: buka menu **Profil Custom** di sidebar untuk menambahkan folder `--user-data-dir` terpisah (mis. Chrome portable).
+- **Pengaturan**: klik ikon **Roda Gigi** di kiri bawah untuk mengatur *Minimize saat buka profil*, default thread scan, path `chrome.exe` kustom, atau folder `User Data` kustom.
+
+---
+
+## Pengembangan & Build dari Source
+
+Prasyarat: **Node.js (v18+)** dan **Rust (`cargo`)** sudah terpasang.
+
+```powershell
+# Install dependensi frontend
+npm install
+
+# Jalankan mode pengembangan (live reload)
+npm run tauri dev
+
+# Jalankan unit test Rust
+cd src-tauri
+cargo test
+cd ..
+
+# Build aplikasi release tanpa installer (.exe langsung di src-tauri\target\release\chromebox.exe)
+npx tauri build --no-bundle
+
+# Build beserta installer Windows (NSIS .exe & MSI .msi di src-tauri\target\release\bundle\)
+npm run tauri build
+```
+
+---
+
+## Developer
+
+- **Nama**: **Devcurl**
+- **Telegram**: [@DevcURL1337](https://t.me/DevcURL1337)

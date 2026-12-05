@@ -1,0 +1,185 @@
+<!DOCTYPE html>
+<html lang="id">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>ChromeBox - Chrome Profile Panel</title>
+    <link rel="stylesheet" href="/src/style.css" />
+  </head>
+  <body>
+    <div id="app" class="app-shell">
+      <aside class="sidebar">
+        <div class="brand">
+          <div class="brand-logo" id="brandLogo"></div>
+          <div class="brand-text">
+            <h1>ChromeBox</h1>
+            <span id="totalSubtitle">Memuat profil...</span>
+          </div>
+        </div>
+
+        <div class="sidebar-scroll">
+          <nav class="nav-section">
+            <div class="nav-label">Tampilan</div>
+            <button class="nav-item active" data-filter="all">
+              <span class="nav-icon" data-icon="grid"></span>
+              <span class="nav-title">Semua Profil</span>
+              <span class="nav-badge" id="countAll">0</span>
+            </button>
+            <button class="nav-item" data-filter="pinned">
+              <span class="nav-icon" data-icon="star"></span>
+              <span class="nav-title">Favorit</span>
+              <span class="nav-badge" id="countPinned">0</span>
+            </button>
+            <button class="nav-item" data-filter="recent">
+              <span class="nav-icon" data-icon="clock"></span>
+              <span class="nav-title">Sering Dipakai</span>
+              <span class="nav-badge" id="countRecent">0</span>
+            </button>
+            <button class="nav-item" data-filter="custom">
+              <span class="nav-icon" data-icon="folderPlus"></span>
+              <span class="nav-title">Profil Custom</span>
+              <span class="nav-badge" id="countCustom">0</span>
+            </button>
+          </nav>
+
+          <nav class="nav-section">
+            <div class="nav-label">Antigravity</div>
+            <button class="nav-item" data-filter="ag_active">
+              <span class="status-mini-dot dot-ag-active"></span>
+              <span class="nav-title">AG Aktif (Hidup)</span>
+              <span class="nav-badge badge-ag-active" id="countAgActive">0</span>
+            </button>
+            <button class="nav-item" data-filter="ag_suspended">
+              <span class="status-mini-dot dot-ag-suspended"></span>
+              <span class="nav-title">AG Suspend</span>
+              <span class="nav-badge badge-ag-suspended" id="countAgSuspended">0</span>
+            </button>
+            <button class="nav-item" data-filter="ag_unchecked">
+              <span class="status-mini-dot dot-ag-unchecked"></span>
+              <span class="nav-title">AG Belum Dicek</span>
+              <span class="nav-badge" id="countAgUnchecked">0</span>
+            </button>
+          </nav>
+
+          <nav class="nav-section">
+            <div class="nav-label">Status &amp; Plan</div>
+            <button class="nav-item" data-filter="logged_in">
+              <span class="status-mini-dot dot-in"></span>
+              <span class="nav-title">Login Aktif</span>
+              <span class="nav-badge" id="countLoggedIn">0</span>
+            </button>
+            <button class="nav-item" data-filter="paused">
+              <span class="status-mini-dot dot-paused"></span>
+              <span class="nav-title">Paused / Expired</span>
+              <span class="nav-badge" id="countPaused">0</span>
+            </button>
+            <button class="nav-item" data-filter="logged_out">
+              <span class="status-mini-dot dot-out"></span>
+              <span class="nav-title">Logout</span>
+              <span class="nav-badge" id="countLoggedOut">0</span>
+            </button>
+            <button class="nav-item" data-filter="paid_plan">
+              <span class="nav-icon" data-icon="sparkle"></span>
+              <span class="nav-title">Punya Plan (Pro/Ultra)</span>
+              <span class="nav-badge badge-plan" id="countPaidPlan">0</span>
+            </button>
+            <button class="nav-item" data-filter="multi_account">
+              <span class="nav-icon" data-icon="users"></span>
+              <span class="nav-title">Multi-Akun (2+)</span>
+              <span class="nav-badge" id="countMultiAccount">0</span>
+            </button>
+          </nav>
+
+          <div class="nav-section groups-section">
+            <div class="nav-label-row">
+              <span class="nav-label">Grup / Tag</span>
+              <button id="btnAddGroup" class="icon-btn-sm" title="Buat grup baru"></button>
+            </div>
+            <div id="groupList" class="group-list"></div>
+          </div>
+        </div>
+
+        <div class="sidebar-footer">
+          <div id="chromeStatus" class="status-pill">
+            <span class="status-dot"></span>
+            <span class="status-text">Mengecek Chrome...</span>
+          </div>
+          <div class="footer-actions">
+            <button id="btnNewProfile" class="btn-secondary full-width">
+              <span data-icon="plus"></span>
+              <span>Profil Baru</span>
+            </button>
+            <button id="btnSettings" class="icon-btn" title="Pengaturan"></button>
+          </div>
+        </div>
+      </aside>
+
+      <main class="main-panel">
+        <header class="topbar">
+          <div class="search-box">
+            <span class="search-icon" data-icon="search"></span>
+            <input
+              id="searchInput"
+              type="text"
+              placeholder="Cari profil, email, plan (pro/ultra), atau status AG (aktif/suspend)..."
+              autocomplete="off"
+              spellcheck="false"
+            />
+            <button id="btnClearSearch" class="clear-btn hidden" title="Bersihkan pencarian"></button>
+            <kbd class="kbd-hint">Ctrl+K</kbd>
+          </div>
+
+          <div class="toolbar-controls">
+            <button id="btnSplitMode" class="btn-toolbar" title="Pisahkan profil multi-akun menjadi kartu terpisah per akun">
+              <span data-icon="split"></span>
+              <span>Pisah Akun</span>
+            </button>
+
+            <button id="btnScanAg" class="btn-scan" title="Scan status Antigravity (3 paralel otomatis)">
+              <span data-icon="radar"></span>
+              <span>Scan AG</span>
+            </button>
+
+            <select id="sortSelect" class="select-control" title="Urutkan profil">
+              <option value="recent">Terakhir Dipakai</option>
+              <option value="ag_active">AG Aktif dulu</option>
+              <option value="ag_suspended">AG Suspend dulu</option>
+              <option value="plan">Plan (Ultra / Pro dulu)</option>
+              <option value="auth">Status (Login dulu)</option>
+              <option value="accounts">Jumlah Akun terbanyak</option>
+              <option value="name_asc">Nama (A - Z)</option>
+              <option value="name_desc">Nama (Z - A)</option>
+              <option value="folder">Nomor Folder</option>
+              <option value="frequent">Paling Sering</option>
+            </select>
+
+            <div class="view-toggle" role="group" aria-label="Mode tampilan">
+              <button id="btnViewGrid" class="toggle-btn active" title="Tampilan Grid"></button>
+              <button id="btnViewList" class="toggle-btn" title="Tampilan List"></button>
+            </div>
+
+            <button id="btnRefresh" class="icon-btn" title="Muat ulang daftar profil (F5)"></button>
+          </div>
+        </header>
+
+        <div id="scanBar" class="scan-bar hidden"></div>
+        <div id="loginBar" class="login-bar hidden"></div>
+        <div id="contextBanner" class="context-banner hidden"></div>
+        <div id="errorBanner" class="error-banner hidden"></div>
+
+        <section class="content-scroll">
+          <div id="profileContainer" class="profile-grid"></div>
+          <div id="emptyState" class="empty-state hidden"></div>
+        </section>
+      </main>
+    </div>
+
+    <div id="modalBackdrop" class="modal-backdrop hidden">
+      <div id="modalDialog" class="modal-dialog" role="dialog" aria-modal="true"></div>
+    </div>
+
+    <div id="toastContainer" class="toast-container"></div>
+
+    <script type="module" src="/src/main.js"></script>
+  </body>
+</html>

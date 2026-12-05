@@ -1,0 +1,2209 @@
+import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
+import { getCurrentWindow } from "@tauri-apps/api/window";
+import { ICONS } from "./icons.js";
+
+const state = {
+  profiles: [],
+  customProfiles: [],
+  groups: [],
+  agStatuses: {},
+  scanner: {
+    running: false,
+    serverPort: 47823,
+    concurrency: 3,
+    autoAppeal: true,
+    total: 0,
+    completed: 0,
+    activeJobs: [],
+    queuedCount: 0,
+    activeFound: 0,
+    suspendedFound: 0,
+    appealedFound: 0,
+    manualFound: 0,
+  },
+  autoLoginJobs: [],
+  extensionDir: "",
+  settings: {
+    chromeExeOverride: "",
+    userDataDirOverride: "",
+    minimizeOnLaunch: false,
+    viewMode: "grid",
+    sortBy: "recent",
+    splitMultiAccounts: false,
+    scanThreads: 3,
+    autoSubmitAppeal: true,
+  },
+  chromeExe: "",
+  userDataDir: "",
+  chromeError: null,
+  avatars: new Map(),
+  expandedAccounts: new Set(),
+  activeFilter: "all",
+  search: "",
+};
+
+const el = {
+  brandLogo: document.getElementById("brandLogo"),
+  totalSubtitle: document.getElementById("totalSubtitle"),
+  countAll: document.getElementById("countAll"),
+  countPinned: document.getElementById("countPinned"),
+  countRecent: document.getElementById("countRecent"),
+  countCustom: document.getElementById("countCustom"),
+  countAgActive: document.getElementById("countAgActive"),
+  countAgSuspended: document.getElementById("countAgSuspended"),
+  countAgUnchecked: document.getElementById("countAgUnchecked"),
+  countLoggedIn: document.getElementById("countLoggedIn"),
+  countPaused: document.getElementById("countPaused"),
+  countLoggedOut: document.getElementById("countLoggedOut"),
+  countPaidPlan: document.getElementById("countPaidPlan"),
+  countMultiAccount: document.getElementById("countMultiAccount"),
+  groupList: document.getElementById("groupList"),
+  btnAddGroup: document.getElementById("btnAddGroup"),
+  chromeStatus: document.getElementById("chromeStatus"),
+  btnNewProfile: document.getElementById("btnNewProfile"),
+  btnSettings: document.getElementById("btnSettings"),
+  searchInput: document.getElementById("searchInput"),
+  btnClearSearch: document.getElementById("btnClearSearch"),
+  btnSplitMode: document.getElementById("btnSplitMode"),
+  btnScanAg: document.getElementById("btnScanAg"),
+  sortSelect: document.getElementById("sortSelect"),
+  btnViewGrid: document.getElementById("btnViewGrid"),
+  btnViewList: document.getElementById("btnViewList"),
+  btnRefresh: document.getElementById("btnRefresh"),
+  scanBar: document.getElementById("scanBar"),
+  loginBar: document.getElementById("loginBar"),
+  contextBanner: document.getElementById("contextBanner"),
+  errorBanner: document.getElementById("errorBanner"),
+  profileContainer: document.getElementById("profileContainer"),
+  emptyState: document.getElementById("emptyState"),
+  modalBackdrop: document.getElementById("modalBackdrop"),
+  modalDialog: document.getElementById("modalDialog"),
+  toastContainer: document.getElementById("toastContainer"),
+};
+
+function esc(value) {
+  return String(value ?? "")
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&#39;");
+}
+
+function initialsOf(name) {
+  const clean = (name || "?").trim();
+  const parts = clean.split(/\s+/).filter(Boolean);
+  if (parts.length >= 2) {
+    return (parts[0][0] + parts[1][0]).toUpperCase();
+  }
+  return clean.slice(0, 2).toUpperCase();
+}
+
+function agKey(directory, email) {
+  const d = (directory || "").trim();
+  const em = (email || "").trim().toLowerCase();
+  return em ? `${d}::${em}` : `${d}::__profile__`;
+}
+
+function getAccountAgRecord(directory, email) {
+  const rec = state.agStatuses[agKey(directory, email)];
+  if (rec && rec.status) return rec;
+  if (email) {
+    const fallback = state.agStatuses[agKey(directory, "")];
+    if (fallback && fallback.status) return fallback;
+  }
+  return null;
+}
+
+function getAccountAgStatus(directory, email) {
+  const rec = getAccountAgRecord(directory, email);
+  return rec ? rec.status : "";
+}
+
+function isAccountAppealed(directory, email) {
+  const rec = getAccountAgRecord(directory, email);
+  return Boolean(rec && rec.appealed);
+}
+
+function isProfileAppealed(profile) {
+  const accounts = profile.accounts || [];
+  if (accounts.length === 0) {
+    return isAccountAppealed(profile.directory, profile.email || "");
+  }
+  return accounts.some((a) => isAccountAppealed(profile.directory, a.email));
+}
+
+function getProfileAggregateAgStatus(profile) {
+  const accounts = profile.accounts || [];
+  if (accounts.length === 0) {
+    return getAccountAgStatus(profile.directory, profile.email || "");
+  }
+  const statuses = accounts
+    .map((a) => getAccountAgStatus(profile.directory, a.email))
+    .filter(Boolean);
+  if (statuses.length === 0) {
+    return getAccountAgStatus(profile.directory, "");
+  }
+  if (statuses.includes("active")) return "active";
+  if (statuses.includes("suspended")) return "suspended";
+  if (statuses.includes("need_manual")) return "need_manual";
+  return "";
+}
+
+function agLabel(status) {
+  if (status === "active") return "AG Aktif";
+  if (status === "suspended") return "AG Suspend";
+  if (status === "need_manual") return "AG Cek Manual";
+  return "";
+}
+
+function agNameClass(status) {
+  if (status === "active") return "ag-name-active";
+  if (status === "suspended") return "ag-name-suspended";
+  return "";
+}
+
+function agSortRankActiveFirst(status) {
+  if (status === "active") return 0;
+  if (status === "need_manual") return 1;
+  if (status === "") return 2;
+  return 3;
+}
+
+function agSortRankSuspendedFirst(status) {
+  if (status === "suspended") return 0;
+  if (status === "need_manual") return 1;
+  if (status === "active") return 2;
+  return 3;
+}
+
+function effectivePlanOf(profile) {
+  const manual = (profile.planOverride || "").trim();
+  if (manual) return manual;
+  return (profile.detectedPlan || "").trim();
+}
+
+function isPaidPlan(plan) {
+  const p = (plan || "").trim().toLowerCase();
+  return p !== "" && p !== "free";
+}
+
+function planStyleClass(plan) {
+  const p = (plan || "").trim().toLowerCase();
+  if (p.includes("ultra")) return "plan-ultra";
+  if (p.includes("pro")) return "plan-pro";
+  if (p.includes("plus")) return "plan-plus";
+  if (p.includes("workspace")) return "plan-workspace";
+  if (p === "free") return "plan-free";
+  return "plan-other";
+}
+
+function planSortRank(plan) {
+  const p = (plan || "").trim().toLowerCase();
+  if (p.includes("ultra")) return 0;
+  if (p.includes("pro")) return 1;
+  if (p.includes("plus")) return 2;
+  if (p.includes("workspace")) return 3;
+  if (p && p !== "free") return 4;
+  if (p === "free") return 5;
+  return 6;
+}
+
+function authLabel(status) {
+  if (status === "logged_in") return "Login";
+  if (status === "paused") return "Paused";
+  return "Logout";
+}
+
+function authTooltip(item) {
+  if (item.authStatus === "logged_in") {
+    return "Akun Google aktif login di profil ini";
+  }
+  if (item.authStatus === "paused") {
+    return "Sesi akun Google kadaluarsa / Paused — perlu login ulang di Chrome";
+  }
+  return "Tidak ada akun Google yang login (Logout)";
+}
+
+function authSortRank(status) {
+  if (status === "logged_in") return 0;
+  if (status === "paused") return 1;
+  return 2;
+}
+
+function showToast(message, type = "info") {
+  const node = document.createElement("div");
+  node.className = `toast ${type}`;
+  node.textContent = message;
+  el.toastContainer.appendChild(node);
+  setTimeout(() => {
+    node.remove();
+  }, 2600);
+}
+
+function hydrateStaticIcons() {
+  el.brandLogo.innerHTML = ICONS.logo;
+  el.btnAddGroup.innerHTML = ICONS.plus;
+  el.btnSettings.innerHTML = ICONS.settings;
+  el.btnClearSearch.innerHTML = ICONS.close;
+  el.btnViewGrid.innerHTML = ICONS.grid;
+  el.btnViewList.innerHTML = ICONS.list;
+  el.btnRefresh.innerHTML = ICONS.refresh;
+
+  document.querySelectorAll("[data-icon]").forEach((node) => {
+    const key = node.getAttribute("data-icon");
+    if (ICONS[key]) {
+      node.innerHTML = ICONS[key];
+    }
+  });
+}
+
+let reloadTimer = null;
+function scheduleDashboardRefresh() {
+  if (reloadTimer) return;
+  reloadTimer = setTimeout(() => {
+    reloadTimer = null;
+    loadDashboard(false);
+  }, 250);
+}
+
+async function loadDashboard(showNotify = false) {
+  try {
+    const data = await invoke("get_dashboard_data");
+    state.profiles = data.profiles || [];
+    state.customProfiles = data.customProfiles || [];
+    state.groups = data.groups || [];
+    state.agStatuses = data.agStatuses || {};
+    state.scanner = data.scanner || state.scanner;
+    state.autoLoginJobs = data.autoLoginJobs || [];
+    state.extensionDir = data.extensionDir || "";
+    state.settings = data.settings || state.settings;
+    state.chromeExe = data.chromeExe || "";
+    state.userDataDir = data.userDataDir || "";
+    state.chromeError = data.chromeError || null;
+
+    el.sortSelect.value = state.settings.sortBy || "recent";
+    syncViewToggleButtons();
+    syncSplitModeButton();
+    renderChromeStatus();
+    renderScanBar();
+    renderLoginBar();
+    renderSidebarCountsAndGroups();
+    renderProfiles();
+
+    if (showNotify) {
+      showToast(`Daftar profil diperbarui (${state.profiles.length} profil Chrome)`, "success");
+    }
+
+    loadMissingAvatars();
+  } catch (err) {
+    showToast(`Gagal memuat profil: ${err}`, "error");
+  }
+}
+
+async function loadMissingAvatars() {
+  const missing = state.profiles
+    .filter((p) => p.hasAvatar && p.avatarFile && !state.avatars.has(p.directory))
+    .map((p) => ({ directory: p.directory, avatarFile: p.avatarFile }));
+
+  if (missing.length === 0) return;
+
+  try {
+    const map = await invoke("get_profile_avatars", { requests: missing });
+    let updated = 0;
+    for (const [dir, dataUrl] of Object.entries(map || {})) {
+      state.avatars.set(dir, dataUrl);
+      updated += 1;
+    }
+    if (updated > 0) {
+      patchVisibleAvatars();
+    }
+  } catch {
+    // Non-fatal
+  }
+}
+
+function patchVisibleAvatars() {
+  document.querySelectorAll("[data-avatar-dir]").forEach((node) => {
+    const dir = node.getAttribute("data-avatar-dir");
+    const url = state.avatars.get(dir);
+    if (url && !node.querySelector("img")) {
+      node.innerHTML = `<img src="${url}" alt="" loading="lazy" />`;
+    }
+  });
+}
+
+function syncViewToggleButtons() {
+  const isGrid = state.settings.viewMode !== "list";
+  el.btnViewGrid.classList.toggle("active", isGrid);
+  el.btnViewList.classList.toggle("active", !isGrid);
+}
+
+function syncSplitModeButton() {
+  const on = Boolean(state.settings.splitMultiAccounts);
+  el.btnSplitMode.classList.toggle("active", on);
+  el.btnSplitMode.title = on
+    ? "Mode Pisah per Akun AKTIF (klik untuk kembali ke mode profil)"
+    : "Pisahkan profil multi-akun menjadi kartu terpisah per akun";
+}
+
+function renderChromeStatus() {
+  const total = state.profiles.length + state.customProfiles.length;
+  const loggedIn = state.profiles.filter((p) => p.authStatus === "logged_in").length;
+  el.totalSubtitle.textContent = `${total} profil | ${loggedIn} login`;
+
+  if (state.chromeError) {
+    el.chromeStatus.className = "status-pill err";
+    el.chromeStatus.querySelector(".status-text").textContent = "Chrome perlu dikonfigurasi";
+    el.errorBanner.textContent = state.chromeError;
+    el.errorBanner.classList.remove("hidden");
+  } else {
+    el.chromeStatus.className = "status-pill ok";
+    el.chromeStatus.querySelector(".status-text").textContent = `Chrome siap (Port ${state.scanner.serverPort})`;
+    el.errorBanner.classList.add("hidden");
+  }
+}
+
+function renderScanBar() {
+  const s = state.scanner;
+  el.btnScanAg.classList.toggle("running", Boolean(s && s.running));
+
+  if (!s || !s.running) {
+    el.scanBar.classList.add("hidden");
+    el.scanBar.innerHTML = "";
+    return;
+  }
+
+  const pct = s.total > 0 ? Math.min(100, Math.round((s.completed / s.total) * 100)) : 0;
+  const nowSec = Math.floor(Date.now() / 1000);
+  const jobsHtml = (s.activeJobs || [])
+    .map((job) => {
+      const elapsed = Math.max(0, nowSec - (job.startedAt || nowSec));
+      const slotTag = job.authuser !== null && job.authuser !== undefined ? ` /u/${job.authuser}` : "";
+      return `
+        <div class="scan-job-pill">
+          <div class="scan-job-info">
+            <div class="scan-job-title">${esc(job.profileName || job.directory)}${esc(slotTag)}</div>
+            <div class="scan-job-sub">${esc(job.email || job.directory)} | ${elapsed}d</div>
+          </div>
+          <div class="scan-job-btns">
+            <button class="mini-pill-btn green" data-resolve-job="${esc(job.jobId)}" data-resolve-status="active" title="Tandai Aktif (Hijau)">Aktif</button>
+            <button class="mini-pill-btn red" data-resolve-job="${esc(job.jobId)}" data-resolve-status="suspended" title="Tandai Suspend (Merah)">Suspend</button>
+            <button class="mini-pill-btn gray" data-resolve-job="${esc(job.jobId)}" data-resolve-status="need_manual" title="Lewati ke antrean berikutnya">Lewati</button>
+          </div>
+        </div>
+      `;
+    })
+    .join("");
+
+  el.scanBar.innerHTML = `
+    <div class="scan-bar-head">
+      <div class="scan-stats">
+        <strong>Scan Antigravity (${s.concurrency} paralel${s.autoAppeal ? " + Auto Appeal" : ""})</strong>
+        <span>Progres: <strong>${s.completed} / ${s.total}</strong> (${pct}%) | Antrean: ${s.queuedCount}</span>
+        <span class="scan-stat-green">Aktif: ${s.activeFound}</span>
+        <span class="scan-stat-red">Suspend: ${s.suspendedFound}</span>
+        ${s.appealedFound ? `<span class="scan-stat-amber">Appealed: ${s.appealedFound}</span>` : ""}
+        <span class="scan-stat-amber">Manual: ${s.manualFound}</span>
+      </div>
+      <div style="display:flex;gap:6px;">
+        <button class="btn-danger" id="btnStopScan">Hentikan Scan</button>
+      </div>
+    </div>
+    <div class="scan-progress-track">
+      <div class="scan-progress-fill" style="width:${pct}%"></div>
+    </div>
+    ${jobsHtml ? `<div class="scan-jobs-row">${jobsHtml}</div>` : ""}
+  `;
+  el.scanBar.classList.remove("hidden");
+}
+
+function renderLoginBar() {
+  const jobs = state.autoLoginJobs || [];
+  if (jobs.length === 0) {
+    el.loginBar.classList.add("hidden");
+    el.loginBar.innerHTML = "";
+    return;
+  }
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  const statusMeta = (status) => {
+    if (status === "success") return { cls: "login-status-success", label: "Berhasil" };
+    if (status === "waiting_manual") return { cls: "login-status-waiting", label: "Butuh Aksi" };
+    if (status === "failed") return { cls: "login-status-failed", label: "Gagal" };
+    if (status === "cancelled") return { cls: "login-status-cancelled", label: "Dihentikan" };
+    return { cls: "login-status-running", label: "Berjalan" };
+  };
+
+  const rowsHtml = jobs
+    .map((job) => {
+      const active =
+        job.status === "launching" || job.status === "running" || job.status === "waiting_manual";
+      const elapsed = Math.max(0, nowSec - (job.startedAt || nowSec));
+      const sm = statusMeta(job.status);
+      const totpTag = job.hasTotp ? " + TOTP" : "";
+      const actionBtn = active
+        ? `<button class="mini-pill-btn red" data-cancel-login="${esc(job.jobId)}" title="Hentikan auto-login">Stop</button>`
+        : `<button class="mini-pill-btn gray" data-dismiss-login="${esc(job.jobId)}" title="Tutup notifikasi">Tutup</button>`;
+
+      return `
+        <div class="login-job-pill ${sm.cls}">
+          <div class="login-job-main">
+            <div class="login-job-head">
+              <span class="login-status-badge ${sm.cls}">${sm.label}</span>
+              <strong>${esc(job.email)}</strong>
+              <span class="login-job-meta">(${esc(job.directory)}${totpTag}) • ${elapsed}d</span>
+            </div>
+            <div class="login-job-step">${esc(job.step || "")}</div>
+          </div>
+          <div class="scan-job-btns">${actionBtn}</div>
+        </div>
+      `;
+    })
+    .join("");
+
+  el.loginBar.innerHTML = `<div class="login-jobs-list">${rowsHtml}</div>`;
+  el.loginBar.classList.remove("hidden");
+}
+
+function buildDisplayItems() {
+  const splitMode = Boolean(state.settings.splitMultiAccounts);
+  const standardItems = [];
+
+  for (const p of state.profiles) {
+    const plan = effectivePlanOf(p);
+    const accounts = p.accounts || [];
+
+    if (splitMode && accounts.length >= 2) {
+      accounts.forEach((acc, idx) => {
+        const agStatus = getAccountAgStatus(p.directory, acc.email);
+        const slot = acc.sessionIndex !== null && acc.sessionIndex !== undefined ? acc.sessionIndex : idx;
+        const label = acc.name || acc.email.split("@")[0] || p.name;
+        standardItems.push({
+          kind: "standard",
+          splitAccount: true,
+          id: `${p.directory}::${acc.email || idx}`,
+          directory: p.directory,
+          targetEmail: acc.email || "",
+          targetAuthuser: slot,
+          displayName: label,
+          rawName: p.name,
+          subtext: `${p.alias || p.name} (${p.directory}) | /u/${slot}`,
+          folderLabel: `${p.directory} /u/${slot}`,
+          accentColor: p.accentColor || "#3B82F6",
+          authStatus: acc.status || p.authStatus || "logged_out",
+          agStatus,
+          agAppealed: isAccountAppealed(p.directory, acc.email),
+          plan: idx === 0 ? plan : "",
+          detectedPlan: p.detectedPlan || "",
+          accounts: [acc],
+          parentAccountCount: accounts.length,
+          pinned: p.pinned,
+          group: p.group || "",
+          note: p.note || "",
+          activeTime: p.activeTime || 0,
+          lastLaunched: p.lastLaunched || 0,
+          launchCount: p.launchCount || 0,
+          raw: p,
+        });
+      });
+    } else {
+      const agStatus = getProfileAggregateAgStatus(p);
+      const primaryAcc = accounts[0] || null;
+      standardItems.push({
+        kind: "standard",
+        splitAccount: false,
+        id: p.directory,
+        directory: p.directory,
+        targetEmail: primaryAcc ? primaryAcc.email : p.email || "",
+        targetAuthuser:
+          primaryAcc && primaryAcc.sessionIndex !== null && primaryAcc.sessionIndex !== undefined
+            ? primaryAcc.sessionIndex
+            : 0,
+        displayName: p.alias || p.name,
+        rawName: p.name,
+        subtext: p.alias ? `${p.name} (${p.directory})` : p.directory,
+        folderLabel: p.directory,
+        accentColor: p.accentColor || "#3B82F6",
+        authStatus: p.authStatus || "logged_out",
+        agStatus,
+        agAppealed: isProfileAppealed(p),
+        plan,
+        detectedPlan: p.detectedPlan || "",
+        accounts,
+        parentAccountCount: accounts.length,
+        pinned: p.pinned,
+        group: p.group || "",
+        note: p.note || "",
+        activeTime: p.activeTime || 0,
+        lastLaunched: p.lastLaunched || 0,
+        launchCount: p.launchCount || 0,
+        raw: p,
+      });
+    }
+  }
+
+  const customItems = state.customProfiles.map((cp) => ({
+    kind: "custom",
+    splitAccount: false,
+    id: cp.id,
+    directory: cp.id,
+    targetEmail: "",
+    targetAuthuser: null,
+    displayName: cp.name,
+    rawName: cp.name,
+    subtext: cp.userDataDir,
+    folderLabel: "Custom",
+    accentColor: "#10B981",
+    authStatus: null,
+    agStatus: "",
+    plan: "",
+    detectedPlan: "",
+    accounts: [],
+    parentAccountCount: 0,
+    pinned: cp.pinned,
+    group: cp.group || "",
+    note: cp.note || "",
+    activeTime: 0,
+    lastLaunched: cp.lastLaunched || 0,
+    launchCount: cp.launchCount || 0,
+    raw: cp,
+  }));
+
+  return { standardItems, customItems };
+}
+
+function renderSidebarCountsAndGroups() {
+  const { standardItems, customItems } = buildDisplayItems();
+
+  const allCount = standardItems.length + customItems.length;
+  const pinnedCount =
+    standardItems.filter((p) => p.pinned).length + customItems.filter((p) => p.pinned).length;
+  const recentCount =
+    standardItems.filter((p) => p.launchCount > 0 || p.activeTime > 0).length +
+    customItems.filter((p) => p.launchCount > 0).length;
+
+  const agActiveCount = standardItems.filter((i) => i.agStatus === "active").length;
+  const agSuspendedCount = standardItems.filter((i) => i.agStatus === "suspended").length;
+  const agUncheckedCount = standardItems.filter(
+    (i) => i.authStatus === "logged_in" && i.agStatus !== "active" && i.agStatus !== "suspended"
+  ).length;
+
+  const loggedInCount = standardItems.filter((i) => i.authStatus === "logged_in").length;
+  const pausedCount = standardItems.filter((i) => i.authStatus === "paused").length;
+  const loggedOutCount = standardItems.filter((i) => i.authStatus === "logged_out").length;
+  const paidPlanCount = standardItems.filter((i) => isPaidPlan(i.plan)).length;
+  const multiCount = state.profiles.filter((p) => (p.accounts || []).length >= 2).length;
+
+  el.countAll.textContent = String(allCount);
+  el.countPinned.textContent = String(pinnedCount);
+  el.countRecent.textContent = String(recentCount);
+  el.countCustom.textContent = String(customItems.length);
+  el.countAgActive.textContent = String(agActiveCount);
+  el.countAgSuspended.textContent = String(agSuspendedCount);
+  el.countAgUnchecked.textContent = String(agUncheckedCount);
+  el.countLoggedIn.textContent = String(loggedInCount);
+  el.countPaused.textContent = String(pausedCount);
+  el.countLoggedOut.textContent = String(loggedOutCount);
+  el.countPaidPlan.textContent = String(paidPlanCount);
+  el.countMultiAccount.textContent = String(multiCount);
+
+  document.querySelectorAll(".sidebar .nav-item[data-filter]").forEach((btn) => {
+    btn.classList.toggle("active", btn.getAttribute("data-filter") === state.activeFilter);
+  });
+
+  if (state.groups.length === 0) {
+    el.groupList.innerHTML = `<div class="group-empty-hint">Belum ada grup. Klik + untuk mengelompokkan profil.</div>`;
+    return;
+  }
+
+  el.groupList.innerHTML = state.groups
+    .map((groupName) => {
+      const count =
+        state.profiles.filter((p) => p.group.toLowerCase() === groupName.toLowerCase()).length +
+        state.customProfiles.filter((p) => p.group.toLowerCase() === groupName.toLowerCase()).length;
+      const filterKey = `group:${groupName}`;
+      const isActive = state.activeFilter === filterKey;
+      return `
+        <div class="group-row">
+          <button class="nav-item ${isActive ? "active" : ""}" data-group-filter="${esc(groupName)}">
+            <span class="nav-icon">${ICONS.tag}</span>
+            <span class="nav-title">${esc(groupName)}</span>
+            <span class="nav-badge">${count}</span>
+          </button>
+          <button class="group-delete-btn" data-delete-group="${esc(groupName)}" title="Hapus grup ${esc(groupName)}">
+            ${ICONS.trash}
+          </button>
+        </div>
+      `;
+    })
+    .join("");
+}
+
+function naturalDirCompare(a, b) {
+  if (a === "Default" && b !== "Default") return -1;
+  if (b === "Default" && a !== "Default") return 1;
+  return a.localeCompare(b, undefined, { numeric: true, sensitivity: "base" });
+}
+
+function getCombinedItems() {
+  const { standardItems, customItems } = buildDisplayItems();
+  let list = [...standardItems, ...customItems];
+
+  if (state.activeFilter === "pinned") {
+    list = list.filter((i) => i.pinned);
+  } else if (state.activeFilter === "recent") {
+    list = list.filter((i) => i.launchCount > 0 || i.activeTime > 0);
+  } else if (state.activeFilter === "custom") {
+    list = customItems;
+  } else if (state.activeFilter === "ag_active") {
+    list = standardItems.filter((i) => i.agStatus === "active");
+  } else if (state.activeFilter === "ag_suspended") {
+    list = standardItems.filter((i) => i.agStatus === "suspended");
+  } else if (state.activeFilter === "ag_unchecked") {
+    list = standardItems.filter(
+      (i) => i.authStatus === "logged_in" && i.agStatus !== "active" && i.agStatus !== "suspended"
+    );
+  } else if (state.activeFilter === "logged_in") {
+    list = standardItems.filter((i) => i.authStatus === "logged_in");
+  } else if (state.activeFilter === "paused") {
+    list = standardItems.filter((i) => i.authStatus === "paused");
+  } else if (state.activeFilter === "logged_out") {
+    list = standardItems.filter((i) => i.authStatus === "logged_out");
+  } else if (state.activeFilter === "paid_plan") {
+    list = standardItems.filter((i) => isPaidPlan(i.plan));
+  } else if (state.activeFilter === "multi_account") {
+    list = standardItems.filter((i) => i.parentAccountCount >= 2);
+  } else if (state.activeFilter.startsWith("group:")) {
+    const g = state.activeFilter.slice(6).toLowerCase();
+    list = list.filter((i) => i.group.toLowerCase() === g);
+  }
+
+  const q = state.search.trim().toLowerCase();
+  if (q) {
+    list = list.filter((item) => {
+      const accountText = item.accounts
+        .map((a) => {
+          const ag = getAccountAgStatus(item.directory, a.email);
+          return `${a.email} ${a.name} ${a.hostedDomain} ${authLabel(a.status)} ${agLabel(ag)} ${ag}`;
+        })
+        .join(" ");
+      const statusText = item.authStatus ? `${item.authStatus} ${authLabel(item.authStatus)}` : "custom";
+      const agText = `${item.agStatus} ${agLabel(item.agStatus)} ${item.agStatus === "active" ? "hidup" : ""}`;
+      const hay = [
+        item.displayName,
+        item.rawName,
+        item.subtext,
+        item.folderLabel,
+        item.group,
+        item.note,
+        item.plan,
+        statusText,
+        agText,
+        accountText,
+      ]
+        .join(" ")
+        .toLowerCase();
+      return hay.includes(q);
+    });
+  }
+
+  const sortBy = state.settings.sortBy || "recent";
+  list.sort((a, b) => {
+    if (state.activeFilter !== "recent" && a.pinned !== b.pinned) {
+      return a.pinned ? -1 : 1;
+    }
+    if (sortBy === "ag_active") {
+      const diff = agSortRankActiveFirst(a.agStatus) - agSortRankActiveFirst(b.agStatus);
+      if (diff !== 0) return diff;
+      return naturalDirCompare(a.folderLabel, b.folderLabel);
+    }
+    if (sortBy === "ag_suspended") {
+      const diff = agSortRankSuspendedFirst(a.agStatus) - agSortRankSuspendedFirst(b.agStatus);
+      if (diff !== 0) return diff;
+      return naturalDirCompare(a.folderLabel, b.folderLabel);
+    }
+    if (sortBy === "plan") {
+      const diff = planSortRank(a.plan) - planSortRank(b.plan);
+      if (diff !== 0) return diff;
+      return authSortRank(a.authStatus) - authSortRank(b.authStatus);
+    }
+    if (sortBy === "auth") {
+      const diff = authSortRank(a.authStatus) - authSortRank(b.authStatus);
+      if (diff !== 0) return diff;
+      return b.accounts.length - a.accounts.length;
+    }
+    if (sortBy === "accounts") {
+      if (b.parentAccountCount !== a.parentAccountCount) {
+        return b.parentAccountCount - a.parentAccountCount;
+      }
+      return naturalDirCompare(a.folderLabel, b.folderLabel);
+    }
+    if (sortBy === "name_asc") {
+      return a.displayName.localeCompare(b.displayName, undefined, { numeric: true, sensitivity: "base" });
+    }
+    if (sortBy === "name_desc") {
+      return b.displayName.localeCompare(a.displayName, undefined, { numeric: true, sensitivity: "base" });
+    }
+    if (sortBy === "folder") {
+      return naturalDirCompare(a.folderLabel, b.folderLabel);
+    }
+    if (sortBy === "frequent") {
+      if (b.launchCount !== a.launchCount) return b.launchCount - a.launchCount;
+      return b.lastLaunched - a.lastLaunched;
+    }
+    const scoreA = Math.max(a.lastLaunched, a.activeTime);
+    const scoreB = Math.max(b.lastLaunched, b.activeTime);
+    if (scoreB !== scoreA) return scoreB - scoreA;
+    return naturalDirCompare(a.folderLabel, b.folderLabel);
+  });
+
+  return list;
+}
+
+function collectTargetsFromItems(items, onlyUnchecked = false) {
+  const targets = [];
+  const seen = new Set();
+
+  for (const item of items) {
+    if (item.kind !== "standard") continue;
+    // Skip profiles/accounts that are NOT actively logged in (skip BOTH logged_out and paused)
+    if (item.splitAccount) {
+      if (item.authStatus !== "logged_in" || !item.targetEmail) continue;
+      const ag = getAccountAgStatus(item.directory, item.targetEmail);
+      if (onlyUnchecked && (ag === "active" || ag === "suspended")) continue;
+      const k = agKey(item.directory, item.targetEmail);
+      if (seen.has(k)) continue;
+      seen.add(k);
+      targets.push({
+        directory: item.directory,
+        profileName: item.displayName,
+        rawProfileName: item.rawName || item.displayName,
+        email: item.targetEmail,
+        authuser: item.targetAuthuser,
+      });
+    } else {
+      if (item.authStatus !== "logged_in") continue;
+      const accounts = (item.accounts || []).filter(
+        (a) => a.status === "logged_in" && a.email && a.email.trim() !== ""
+      );
+      if (accounts.length > 0) {
+        accounts.forEach((acc, idx) => {
+          const ag = getAccountAgStatus(item.directory, acc.email);
+          if (onlyUnchecked && (ag === "active" || ag === "suspended")) return;
+          const k = agKey(item.directory, acc.email);
+          if (seen.has(k)) return;
+          seen.add(k);
+          targets.push({
+            directory: item.directory,
+            profileName: item.displayName,
+            rawProfileName: item.rawName || item.displayName,
+            email: acc.email,
+            authuser:
+              acc.sessionIndex !== null && acc.sessionIndex !== undefined ? acc.sessionIndex : idx,
+          });
+        });
+      } else if (item.targetEmail && item.targetEmail.trim() !== "") {
+        const ag = getAccountAgStatus(item.directory, item.targetEmail);
+        if (onlyUnchecked && (ag === "active" || ag === "suspended")) continue;
+        const k = agKey(item.directory, item.targetEmail);
+        if (seen.has(k)) continue;
+        seen.add(k);
+        targets.push({
+          directory: item.directory,
+          profileName: item.displayName,
+          rawProfileName: item.rawName || item.displayName,
+          email: item.targetEmail,
+          authuser: 0,
+        });
+      }
+    }
+  }
+  return targets;
+}
+
+function renderContextBanner(visibleCount) {
+  if (state.activeFilter.startsWith("group:")) {
+    const groupName = state.activeFilter.slice(6);
+    el.contextBanner.innerHTML = `
+      <div class="context-banner-info">
+        <span>Grup aktif:</span>
+        <strong>${esc(groupName)}</strong>
+        <span>(${visibleCount} item)</span>
+      </div>
+      <div style="display:flex;gap:8px;">
+        <button class="btn-secondary" id="btnScanVisibleBanner">${ICONS.radar}<span>Scan AG Grup Ini</span></button>
+        <button class="btn-primary" id="btnLaunchGroup" data-launch-group="${esc(groupName)}">${ICONS.play}<span>Buka Semua di Grup</span></button>
+      </div>
+    `;
+    el.contextBanner.classList.remove("hidden");
+  } else if (state.activeFilter === "custom") {
+    el.contextBanner.innerHTML = `
+      <div class="context-banner-info">
+        <strong>Profil Custom (--user-data-dir)</strong>
+        <span>untuk folder Chrome portable atau terpisah</span>
+      </div>
+      <button class="btn-primary" id="btnAddCustomProfile">${ICONS.plus}<span>Tambah Profil Custom</span></button>
+    `;
+    el.contextBanner.classList.remove("hidden");
+  } else if (state.activeFilter === "multi_account") {
+    const splitOn = Boolean(state.settings.splitMultiAccounts);
+    el.contextBanner.innerHTML = `
+      <div class="context-banner-info">
+        <strong>Profil Multi-Akun (2+ akun Google dalam 1 profil)</strong>
+        <span>(${visibleCount} item tampil${splitOn ? " — Mode Pisah per Akun aktif" : ""})</span>
+      </div>
+      <button class="btn-primary" id="btnBannerToggleSplit">${ICONS.split}<span>${splitOn ? "Gabungkan per Profil" : "Pisahkan Jadi Kartu per Akun"}</span></button>
+    `;
+    el.contextBanner.classList.remove("hidden");
+  } else if (state.activeFilter === "ag_unchecked") {
+    el.contextBanner.innerHTML = `
+      <div class="context-banner-info">
+        <strong>Akun Antigravity Belum Dicek</strong>
+        <span>(${visibleCount} item siap dipindai 3 paralel)</span>
+      </div>
+      <button class="btn-scan" id="btnScanVisibleBanner">${ICONS.radar}<span>Scan Semua Belum Dicek</span></button>
+    `;
+    el.contextBanner.classList.remove("hidden");
+  } else if (state.settings.splitMultiAccounts) {
+    el.contextBanner.innerHTML = `
+      <div class="context-banner-info">
+        <strong>Mode Pisah per Akun Aktif</strong>
+        <span>Profil berisi 2-5 akun ditampilkan sebagai kartu terpisah masing-masing (${visibleCount} kartu)</span>
+      </div>
+      <button class="btn-secondary" id="btnBannerToggleSplit">Kembali ke Mode Profil</button>
+    `;
+    el.contextBanner.classList.remove("hidden");
+  } else {
+    el.contextBanner.classList.add("hidden");
+    el.contextBanner.innerHTML = "";
+  }
+}
+
+function renderAvatarHtml(item) {
+  const avatarUrl = item.kind === "standard" ? state.avatars.get(item.directory) : null;
+  const attr = item.kind === "standard" ? `data-avatar-dir="${esc(item.directory)}"` : "";
+  const inner = avatarUrl
+    ? `<img src="${avatarUrl}" alt="" loading="lazy" />`
+    : esc(initialsOf(item.displayName));
+  return `<div class="avatar" ${attr}>${inner}</div>`;
+}
+
+function renderAgPillHtml(item) {
+  if (item.kind !== "standard" || item.authStatus === "logged_out") return "";
+  if (item.agStatus === "active") {
+    return `<button class="ag-pill ag-pill-active" data-action="cycle-ag" data-dir="${esc(item.directory)}" data-email="${esc(item.targetEmail)}" data-current="active" title="Antigravity Aktif (klik untuk ubah status manual)">AG Aktif</button>`;
+  }
+  if (item.agStatus === "suspended") {
+    const lbl = item.agAppealed ? "AG Suspend • Appealed" : "AG Suspend";
+    return `<button class="ag-pill ag-pill-suspended" data-action="cycle-ag" data-dir="${esc(item.directory)}" data-email="${esc(item.targetEmail)}" data-current="suspended" title="Antigravity Suspend (klik untuk ubah status manual)">${lbl}</button>`;
+  }
+  if (item.agStatus === "need_manual") {
+    return `<button class="ag-pill ag-pill-manual" data-action="cycle-ag" data-dir="${esc(item.directory)}" data-email="${esc(item.targetEmail)}" data-current="need_manual" title="Perlu cek manual (klik untuk set Aktif/Suspend)">AG Cek</button>`;
+  }
+  return "";
+}
+
+function renderBadgeStripHtml(item) {
+  if (item.kind !== "standard") {
+    return `<div class="badge-strip"><span class="chip chip-custom">Custom Dir</span></div>`;
+  }
+
+  const statusPill = `<span class="auth-pill auth-${esc(item.authStatus)}" title="${esc(authTooltip(item))}">${esc(authLabel(item.authStatus))}</span>`;
+  const agPill = renderAgPillHtml(item);
+  const planPill = item.plan
+    ? `<span class="plan-pill ${planStyleClass(item.plan)}" title="${item.raw.planOverride ? "Plan diatur manual" : "Plan terdeteksi dari Chrome"}">${esc(item.plan)}</span>`
+    : "";
+  const multiPill =
+    !item.splitAccount && item.accounts.length >= 2
+      ? `<span class="multi-badge" title="Profil ini memuat ${item.accounts.length} akun Google">${item.accounts.length} Akun</span>`
+      : "";
+
+  return `<div class="badge-strip">${statusPill}${agPill}${planPill}${multiPill}</div>`;
+}
+
+function renderAccountItemHtml(directory, profileName, acc, idx, showSplitPhysical) {
+  const isOut = acc.status === "logged_out";
+  const ag = getAccountAgStatus(directory, acc.email);
+  const agClass = ag === "active" ? "acct-ag-active" : ag === "suspended" ? "acct-ag-suspended" : "";
+  const slot = acc.sessionIndex !== null && acc.sessionIndex !== undefined ? acc.sessionIndex : idx;
+  const slotHtml = acc.sessionIndex !== null && acc.sessionIndex !== undefined
+    ? `<span class="acct-slot">/u/${acc.sessionIndex}</span>`
+    : "";
+
+  let stateTag = "";
+  if (ag === "suspended") {
+    const appealed = isAccountAppealed(directory, acc.email);
+    stateTag = `<span class="acct-state-tag logged_out">${appealed ? "Appealed" : "Suspend"}</span>`;
+  } else if (acc.status === "paused") {
+    stateTag = `<span class="acct-state-tag paused">Paused</span>`;
+  } else if (acc.status === "logged_out") {
+    stateTag = `<span class="acct-state-tag logged_out">Logout</span>`;
+  }
+
+  const titleParts = [
+    acc.name ? `${acc.name} (${acc.email})` : acc.email,
+    `Auth: ${authLabel(acc.status)}`,
+    ag ? `Antigravity: ${agLabel(ag)}` : "Antigravity: Belum dicek",
+  ];
+
+  const splitBtn = showSplitPhysical
+    ? `<button class="acct-mini-btn" data-action="split-physical" data-email="${esc(acc.email)}" title="Pisahkan ${esc(acc.email)} ke profil Chrome baru">${ICONS.split}</button>`
+    : "";
+
+  return `
+    <div class="account-item ${isOut ? "acct-item-out" : ""} ${agClass}" title="${esc(titleParts.join(" | "))}">
+      <span class="acct-dot ${esc(acc.status)}"></span>
+      <span class="acct-email">${esc(acc.email || acc.name || "Akun Google")}</span>
+      ${slotHtml}
+      ${stateTag}
+      ${
+        acc.status === "logged_in"
+          ? `<span class="acct-mini-actions">
+               <button class="acct-mini-btn" data-action="scan-single-account" data-dir="${esc(directory)}" data-profile-name="${esc(profileName)}" data-email="${esc(acc.email)}" data-slot="${slot}" title="Cek Antigravity akun ini">${ICONS.radar}</button>
+               <button class="acct-mini-btn" data-action="cycle-ag" data-dir="${esc(directory)}" data-email="${esc(acc.email)}" data-current="${esc(ag)}" title="Ubah status AG (Aktif / Suspend)">${ICONS.shieldCheck}</button>
+               ${splitBtn}
+             </span>`
+          : ""
+      }
+    </div>
+  `;
+}
+
+function renderAccountsBoxHtml(item, maxCollapsed = 3) {
+  if (item.kind !== "standard") {
+    return "";
+  }
+  const accounts = item.accounts || [];
+  if (accounts.length === 0) {
+    return `<div class="accounts-box"><div class="acct-empty">Tidak ada akun Google login</div></div>`;
+  }
+
+  const expanded = state.expandedAccounts.has(item.id);
+  const visible = expanded ? accounts : accounts.slice(0, maxCollapsed);
+  const hiddenCount = accounts.length - visible.length;
+  const showSplit = item.parentAccountCount >= 2;
+
+  const toggleBtn =
+    accounts.length > maxCollapsed
+      ? `<button class="acct-more-btn" data-action="toggle-accounts" data-id="${esc(item.id)}">${
+          expanded ? "Ringkas daftar akun" : `+${hiddenCount} akun lainnya`
+        }</button>`
+      : "";
+
+  return `
+    <div class="accounts-box">
+      ${visible
+        .map((acc, idx) => renderAccountItemHtml(item.directory, item.displayName, acc, idx, showSplit))
+        .join("")}
+      ${toggleBtn}
+    </div>
+  `;
+}
+
+function renderActionsHtml(item) {
+  const pinClass = item.pinned ? "pinned" : "";
+  const pinIcon = item.pinned ? ICONS.starFilled : ICONS.star;
+  const pinTitle = item.pinned ? "Lepas dari Favorit" : "Sematkan ke Favorit";
+
+  const scanBtn =
+    item.kind === "standard" && item.authStatus === "logged_in"
+      ? `<button class="card-action-btn" data-action="scan-item" data-id="${esc(item.id)}" title="Cek Antigravity akun login ini">${ICONS.radar}</button>`
+      : "";
+
+  const splitBtn =
+    item.kind === "standard" && item.splitAccount && item.targetEmail
+      ? `<button class="card-action-btn" data-action="split-physical" data-email="${esc(item.targetEmail)}" title="Pisahkan akun ini ke folder Profil Chrome baru">${ICONS.split}</button>`
+      : "";
+
+  const deleteBtn =
+    item.kind === "custom"
+      ? `<button class="card-action-btn danger" data-action="delete-custom" data-id="${esc(item.id)}" title="Hapus profil custom">${ICONS.trash}</button>`
+      : !item.splitAccount && item.directory.toLowerCase() !== "default"
+      ? `<button class="card-action-btn danger" data-action="delete-standard" data-id="${esc(item.directory)}" title="Hapus profil Chrome ini">${ICONS.trash}</button>`
+      : "";
+
+  return `
+    <div class="card-actions">
+      ${scanBtn}
+      ${splitBtn}
+      <button class="card-action-btn ${pinClass}" data-action="pin" data-kind="${item.kind}" data-id="${esc(item.directory)}" title="${pinTitle}">${pinIcon}</button>
+      <button class="card-action-btn" data-action="incognito" data-kind="${item.kind}" data-id="${esc(item.directory)}" title="Buka Mode Incognito">${ICONS.incognito}</button>
+      <button class="card-action-btn" data-action="folder" data-kind="${item.kind}" data-id="${esc(item.directory)}" title="Buka Folder Profil">${ICONS.folder}</button>
+      <button class="card-action-btn" data-action="edit" data-kind="${item.kind}" data-id="${esc(item.directory)}" title="Edit Plan, Status AG, Grup & Pengaturan">${ICONS.edit}</button>
+      ${deleteBtn}
+    </div>
+  `;
+}
+
+function renderProfiles() {
+  const items = getCombinedItems();
+  renderContextBanner(items.length);
+
+  if (items.length === 0) {
+    el.profileContainer.innerHTML = "";
+    el.emptyState.classList.remove("hidden");
+    if (state.search.trim()) {
+      el.emptyState.innerHTML = `
+        <h3>Tidak ada profil yang cocok</h3>
+        <p>Pencarian "${esc(state.search)}" tidak menemukan hasil.</p>
+        <button class="btn-secondary" id="btnResetSearch">Bersihkan Pencarian</button>
+      `;
+    } else if (state.activeFilter === "custom") {
+      el.emptyState.innerHTML = `
+        <h3>Belum ada profil custom</h3>
+        <p>Tambahkan folder --user-data-dir terpisah untuk meluncurkan profil Chrome portable dari panel ini.</p>
+        <button class="btn-primary" id="btnEmptyAddCustom">${ICONS.plus}<span>Tambah Profil Custom</span></button>
+      `;
+    } else {
+      el.emptyState.innerHTML = `
+        <h3>Daftar profil kosong</h3>
+        <p>Belum ada profil pada kategori ini.</p>
+      `;
+    }
+    return;
+  }
+
+  el.emptyState.classList.add("hidden");
+  const isList = state.settings.viewMode === "list";
+  el.profileContainer.className = isList ? "profile-list" : "profile-grid";
+
+  if (isList) {
+    el.profileContainer.innerHTML = items
+      .map((item) => {
+        const groupChip = item.group ? `<span class="chip chip-group">${esc(item.group)}</span>` : "";
+        const folderChip = `<span class="chip ${item.kind === "custom" ? "chip-custom" : ""}">${esc(item.folderLabel)}</span>`;
+        const showSplit = item.parentAccountCount >= 2;
+        const accountsHtml =
+          item.kind === "standard"
+            ? item.accounts.length > 0
+              ? item.accounts
+                  .map((acc, idx) => renderAccountItemHtml(item.directory, item.displayName, acc, idx, showSplit))
+                  .join("")
+              : `<div class="acct-empty">Tidak ada akun Google login</div>`
+            : `<div class="row-email">${esc(item.subtext)}</div>`;
+
+        return `
+          <div class="profile-row" style="--card-accent:${esc(item.accentColor)}" data-launch-kind="${item.kind}" data-launch-dir="${esc(item.directory)}" data-launch-slot="${item.splitAccount ? esc(item.targetAuthuser ?? "") : ""}" data-launch-email="${item.splitAccount ? esc(item.targetEmail) : ""}">
+            ${renderAvatarHtml(item)}
+            <div class="card-titles">
+              <div class="card-name ${agNameClass(item.agStatus)}">${esc(item.displayName)}</div>
+              <div style="margin-top:3px;">${renderBadgeStripHtml(item)}</div>
+            </div>
+            <div class="row-accounts">${accountsHtml}</div>
+            <div class="chip-row">${groupChip}${folderChip}</div>
+            ${renderActionsHtml(item)}
+          </div>
+        `;
+      })
+      .join("");
+  } else {
+    el.profileContainer.innerHTML = items
+      .map((item) => {
+        const groupChip = item.group ? `<span class="chip chip-group">${esc(item.group)}</span>` : "";
+        const folderChip = `<span class="chip ${item.kind === "custom" ? "chip-custom" : ""}">${esc(item.folderLabel)}</span>`;
+        const noteHtml = item.note ? `<div class="card-note">${esc(item.note)}</div>` : "";
+
+        return `
+          <div class="profile-card" style="--card-accent:${esc(item.accentColor)}" data-launch-kind="${item.kind}" data-launch-dir="${esc(item.directory)}" data-launch-slot="${item.splitAccount ? esc(item.targetAuthuser ?? "") : ""}" data-launch-email="${item.splitAccount ? esc(item.targetEmail) : ""}">
+            <div class="card-head">
+              ${renderAvatarHtml(item)}
+              <div class="card-titles">
+                <div class="card-name ${agNameClass(item.agStatus)}">${esc(item.displayName)}</div>
+                <div class="card-sub">${esc(item.subtext)}</div>
+              </div>
+            </div>
+            ${renderBadgeStripHtml(item)}
+            ${renderAccountsBoxHtml(item, 3)}
+            ${noteHtml}
+            <div class="card-footer">
+              <div class="chip-row">${groupChip}${folderChip}</div>
+              ${renderActionsHtml(item)}
+            </div>
+          </div>
+        `;
+      })
+      .join("");
+  }
+}
+
+async function launchItem(kind, directory, incognito = false, splitSlot = "", splitEmail = "") {
+  try {
+    if (kind === "custom") {
+      const target = state.customProfiles.find((p) => p.id === directory);
+      await invoke("launch_custom_profile", { id: directory, incognito, urlOverride: null });
+      showToast(`Membuka ${target ? target.name : "Profil Custom"}${incognito ? " (Incognito)" : ""}...`, "success");
+    } else {
+      const target = state.profiles.find((p) => p.directory === directory);
+      let urlOverride = null;
+      if (splitSlot !== "" && Number(splitSlot) > 0) {
+        urlOverride = `https://www.google.com/?authuser=${encodeURIComponent(splitSlot)}`;
+      }
+      await invoke("launch_chrome_profile", { directory, incognito, urlOverride });
+      const label = splitEmail || (target ? target.alias || target.name : directory);
+      showToast(`Membuka ${label}${incognito ? " (Incognito)" : ""}...`, "success");
+    }
+
+    if (state.settings.minimizeOnLaunch) {
+      try {
+        await getCurrentWindow().minimize();
+      } catch {
+        // Ignore
+      }
+    }
+
+    await loadDashboard(false);
+  } catch (err) {
+    showToast(String(err), "error");
+  }
+}
+
+async function startScanTargets(targets, concurrency, autoAppeal = null) {
+  if (!targets || targets.length === 0) {
+    showToast("Tidak ada akun login yang bisa dipindai pada pilihan ini", "error");
+    return;
+  }
+  const appealFlag =
+    autoAppeal !== null ? Boolean(autoAppeal) : state.settings.autoSubmitAppeal !== false;
+  try {
+    const snap = await invoke("start_ag_scan", {
+      targets,
+      concurrency,
+      autoAppeal: appealFlag,
+    });
+    state.scanner = snap;
+    renderScanBar();
+    showToast(
+      `Memulai scan ${targets.length} akun (${snap.concurrency} paralel${appealFlag ? " + Auto Appeal" : ""})...`,
+      "success"
+    );
+  } catch (err) {
+    showToast(String(err), "error");
+  }
+}
+
+async function cycleAgStatusManual(directory, email, current) {
+  const next = current === "active" ? "suspended" : current === "suspended" ? "" : "active";
+  try {
+    await invoke("set_ag_status_manual", { directory, email: email || "", status: next });
+    const label = next === "active" ? "AG Aktif (Hijau)" : next === "suspended" ? "AG Suspend (Merah)" : "Status AG direset";
+    showToast(label, "success");
+    await loadDashboard(false);
+  } catch (err) {
+    showToast(String(err), "error");
+  }
+}
+
+async function togglePin(kind, id) {
+  try {
+    if (kind === "custom") {
+      const found = state.customProfiles.find((p) => p.id === id);
+      if (!found) return;
+      await invoke("save_custom_profile", {
+        profile: { ...found, pinned: !found.pinned },
+      });
+    } else {
+      await invoke("toggle_pin_profile", { directory: id });
+    }
+    await loadDashboard(false);
+  } catch (err) {
+    showToast(String(err), "error");
+  }
+}
+
+async function openFolder(kind, id) {
+  try {
+    if (kind === "custom") {
+      const found = state.customProfiles.find((p) => p.id === id);
+      if (!found) return;
+      await invoke("open_profile_folder", { target: found.userDataDir, isCustom: true });
+    } else {
+      await invoke("open_profile_folder", { target: id, isCustom: false });
+    }
+  } catch (err) {
+    showToast(String(err), "error");
+  }
+}
+
+/* Modals */
+function openModal(html) {
+  el.modalDialog.innerHTML = html;
+  el.modalBackdrop.classList.remove("hidden");
+  const firstInput = el.modalDialog.querySelector("input, textarea, select");
+  if (firstInput) firstInput.focus();
+}
+
+function closeModal() {
+  el.modalBackdrop.classList.add("hidden");
+  el.modalDialog.innerHTML = "";
+}
+
+function openScanModal() {
+  const visibleTargets = collectTargetsFromItems(getCombinedItems(), false);
+  const { standardItems } = buildDisplayItems();
+  const allUnchecked = collectTargetsFromItems(standardItems, true);
+  const allLoggedIn = collectTargetsFromItems(standardItems, false);
+  const threads = state.settings.scanThreads || 3;
+  const autoAppeal = state.settings.autoSubmitAppeal !== false;
+
+  openModal(`
+    <div class="modal-header">
+      <h2>Scan Status Antigravity (Otomatis Tanpa Ekstensi)</h2>
+      <button class="icon-btn-sm" data-close-modal>${ICONS.close}</button>
+    </div>
+    <form id="formStartScan">
+      <div class="modal-body">
+        <div class="form-field">
+          <label>Cakupan Scan</label>
+          <select id="scanScopeSelect" class="select-control" style="width:100%;height:36px;">
+            <option value="unchecked">Semua akun Login belum dicek (${allUnchecked.length} akun)</option>
+            <option value="visible">Akun Login yang tampil di layar sekarang (${visibleTargets.length} akun)</option>
+            <option value="all">Semua akun Login aktif (${allLoggedIn.length} akun)</option>
+          </select>
+          <span class="form-hint">Profil Logout &amp; Paused otomatis dilewati (tidak diperiksa).</span>
+        </div>
+
+        <div class="form-field">
+          <label>Jumlah Thread Paralel Sekaligus (Default: 3)</label>
+          <select id="scanThreadsSelect" class="select-control" style="width:100%;height:36px;">
+            <option value="1" ${threads === 1 ? "selected" : ""}>1 thread (paling ringan)</option>
+            <option value="2" ${threads === 2 ? "selected" : ""}>2 threads</option>
+            <option value="3" ${threads === 3 ? "selected" : ""}>3 threads (disarankan)</option>
+            <option value="4" ${threads === 4 ? "selected" : ""}>4 threads</option>
+            <option value="5" ${threads === 5 ? "selected" : ""}>5 threads (cepat)</option>
+          </select>
+          <span class="form-hint">Langsung jalan otomatis di semua profil Chrome tanpa perlu pasang ekstensi. Profil yang sudah terbuka hanya menutup tab appeal; profil baru otomatis menutup jendelanya.</span>
+        </div>
+
+        <label class="checkbox-row">
+          <input type="checkbox" id="scanAutoAppeal" ${autoAppeal ? "checked" : ""} />
+          <span>Otomatis centang persetujuan ToS &amp; klik Submit Appeal saat akun suspend</span>
+        </label>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn-secondary" data-close-modal>Batal</button>
+        <button type="submit" class="btn-primary">${ICONS.radar}<span>Mulai Scan</span></button>
+      </div>
+    </form>
+  `);
+
+  document.getElementById("formStartScan").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const scope = document.getElementById("scanScopeSelect").value;
+    const concurrency = Number(document.getElementById("scanThreadsSelect").value) || 3;
+    const autoSubmitAppeal = document.getElementById("scanAutoAppeal").checked;
+    await persistSettingsPatch({ scanThreads: concurrency, autoSubmitAppeal });
+
+    const targets =
+      scope === "visible" ? visibleTargets : scope === "all" ? allLoggedIn : allUnchecked;
+
+    closeModal();
+    await startScanTargets(targets, concurrency, autoSubmitAppeal);
+  });
+}
+
+function openEditStandardModal(directory) {
+  const p = state.profiles.find((item) => item.directory === directory);
+  if (!p) return;
+
+  const groupOptions = state.groups.map((g) => `<option value="${esc(g)}"></option>`).join("");
+  const accounts = p.accounts || [];
+  const primaryEmail = accounts[0] ? accounts[0].email : p.email || "";
+  const accountsPreview =
+    accounts.length > 0
+      ? `<div class="accounts-box">${accounts
+          .map((acc, idx) => renderAccountItemHtml(p.directory, p.name, acc, idx, accounts.length >= 2))
+          .join("")}</div>`
+      : `<div class="accounts-box"><div class="acct-empty">Tidak ada akun Google login</div></div>`;
+
+  openModal(`
+    <div class="modal-header">
+      <h2>Edit Profil: ${esc(p.name)}</h2>
+      <button class="icon-btn-sm" data-close-modal>${ICONS.close}</button>
+    </div>
+    <form id="formEditStandard">
+      <div class="modal-body">
+        <div class="form-field">
+          <label>Akun Google di Profil Ini (${accounts.length})</label>
+          ${accountsPreview}
+        </div>
+        <div class="form-field">
+          <label>Status Antigravity Cepat (${esc(primaryEmail || p.directory)})</label>
+          <div class="ag-quick-row">
+            <button type="button" class="mini-pill-btn green" data-modal-ag="active">Set AG Aktif (Hijau)</button>
+            <button type="button" class="mini-pill-btn red" data-modal-ag="suspended">Set AG Suspend (Merah)</button>
+            <button type="button" class="mini-pill-btn gray" data-modal-ag="">Reset Status</button>
+          </div>
+        </div>
+        <div class="form-field">
+          <label>Plan Google (kosongkan = deteksi otomatis Chrome)</label>
+          <input type="text" name="planOverride" list="planPresets" value="${esc(p.planOverride || "")}" placeholder="Otomatis: ${esc(p.detectedPlan || "Tidak ada")}" />
+          <datalist id="planPresets">
+            <option value="AI Ultra"></option>
+            <option value="AI Pro"></option>
+            <option value="AI Plus"></option>
+            <option value="Google One"></option>
+            <option value="Workspace"></option>
+            <option value="Student Pro"></option>
+            <option value="Free"></option>
+          </datalist>
+          <span class="form-hint">Deteksi otomatis Chrome: ${esc(p.detectedPlan || "Logout / Tidak ada")} (AI Tier: ${p.aiSubscriptionTier || 0})</span>
+        </div>
+        <div class="form-field">
+          <label>Alias / Nama di Panel (opsional)</label>
+          <input type="text" name="alias" value="${esc(p.alias)}" placeholder="${esc(p.name)}" />
+          <span class="form-hint">Folder Chrome: ${esc(p.directory)}</span>
+        </div>
+        <div class="form-field">
+          <label>Grup / Tag</label>
+          <input type="text" name="group" list="groupDatalist" value="${esc(p.group)}" placeholder="Contoh: Kerja, Pribadi, Klien A" />
+          <datalist id="groupDatalist">${groupOptions}</datalist>
+        </div>
+        <div class="form-field">
+          <label>Catatan Singkat</label>
+          <input type="text" name="note" value="${esc(p.note)}" placeholder="Contoh: Akun iklan, Dashboard toko..." />
+        </div>
+        <div class="form-field">
+          <label>URL Otomatis Saat Dibuka (opsional)</label>
+          <input type="text" name="startupUrl" value="${esc(p.startupUrl)}" placeholder="https://..." />
+        </div>
+        <div class="form-field">
+          <label>Argumen CLI Chrome Tambahan (opsional)</label>
+          <input type="text" name="extraArgs" value="${esc(p.extraArgs)}" placeholder='--proxy-server="http://127.0.0.1:8080"' />
+        </div>
+        <label class="checkbox-row">
+          <input type="checkbox" name="pinned" ${p.pinned ? "checked" : ""} />
+          <span>Sematkan di Favorit (selalu tampil paling atas)</span>
+        </label>
+      </div>
+      <div class="modal-footer modal-footer-split">
+        <div style="display:flex;gap:8px;flex-wrap:wrap;">
+          <button type="button" class="btn-secondary" id="btnModalOpenFolder">${ICONS.folder}<span>Buka Folder</span></button>
+          ${
+            p.directory.toLowerCase() !== "default"
+              ? `<button type="button" class="btn-danger" id="btnModalDeleteProfile">${ICONS.trash}<span>Hapus Profil</span></button>`
+              : ""
+          }
+        </div>
+        <div style="display:flex;gap:8px;">
+          <button type="button" class="btn-secondary" data-close-modal>Batal</button>
+          <button type="submit" class="btn-primary">Simpan</button>
+        </div>
+      </div>
+    </form>
+  `);
+
+  document.getElementById("btnModalOpenFolder").addEventListener("click", () => {
+    openFolder("standard", directory);
+  });
+
+  document.getElementById("btnModalDeleteProfile")?.addEventListener("click", () => {
+    openDeleteProfileConfirmModal(directory);
+  });
+
+  el.modalDialog.querySelectorAll("[data-modal-ag]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const status = btn.getAttribute("data-modal-ag");
+      try {
+        await invoke("set_ag_status_manual", { directory, email: primaryEmail, status });
+        showToast(
+          status === "active"
+            ? "Ditandai AG Aktif (Hijau)"
+            : status === "suspended"
+            ? "Ditandai AG Suspend (Merah)"
+            : "Status AG direset",
+          "success"
+        );
+        await loadDashboard(false);
+        openEditStandardModal(directory);
+      } catch (err) {
+        showToast(String(err), "error");
+      }
+    });
+  });
+
+  el.modalDialog.querySelector(".accounts-box")?.addEventListener("click", async (e) => {
+    const btn = e.target.closest("[data-action]");
+    if (!btn) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const action = btn.getAttribute("data-action");
+    if (action === "cycle-ag") {
+      await cycleAgStatusManual(
+        btn.getAttribute("data-dir"),
+        btn.getAttribute("data-email") || "",
+        btn.getAttribute("data-current") || ""
+      );
+      openEditStandardModal(directory);
+    } else if (action === "scan-single-account") {
+      const slotRaw = btn.getAttribute("data-slot");
+      const targetDir = btn.getAttribute("data-dir");
+      const prof = state.profiles.find((x) => x.directory === targetDir);
+      closeModal();
+      await startScanTargets(
+        [
+          {
+            directory: targetDir,
+            profileName: btn.getAttribute("data-profile-name") || directory,
+            rawProfileName: prof ? prof.name : directory,
+            email: btn.getAttribute("data-email") || "",
+            authuser: slotRaw !== null && slotRaw !== "" ? Number(slotRaw) : 0,
+          },
+        ],
+        state.settings.scanThreads || 3
+      );
+    } else if (action === "split-physical") {
+      const email = btn.getAttribute("data-email") || "";
+      try {
+        const createdDir = await invoke("split_account_to_new_profile", { email });
+        showToast(`Profil baru "${createdDir}" dibuka untuk login ${email}`, "success");
+      } catch (err) {
+        showToast(String(err), "error");
+      }
+    }
+  });
+
+  document.getElementById("formEditStandard").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const fd = new FormData(e.target);
+    try {
+      await invoke("update_profile_meta", {
+        directory,
+        update: {
+          alias: String(fd.get("alias") || ""),
+          group: String(fd.get("group") || ""),
+          note: String(fd.get("note") || ""),
+          startupUrl: String(fd.get("startupUrl") || ""),
+          extraArgs: String(fd.get("extraArgs") || ""),
+          planOverride: String(fd.get("planOverride") || ""),
+          pinned: fd.get("pinned") === "on",
+        },
+      });
+      closeModal();
+      showToast("Metadata profil disimpan", "success");
+      await loadDashboard(false);
+    } catch (err) {
+      showToast(String(err), "error");
+    }
+  });
+}
+
+function openDeleteProfileConfirmModal(directory) {
+  const p = state.profiles.find((item) => item.directory === directory);
+  if (!p) return;
+  if (p.directory.toLowerCase() === "default") {
+    showToast("Profil Default Chrome tidak boleh dihapus", "error");
+    return;
+  }
+
+  const displayTitle = p.alias || p.name || p.directory;
+  const emails = (p.accounts || [])
+    .map((a) => a.email)
+    .filter((em) => Boolean(em && em.trim()));
+  if (emails.length === 0 && p.email) {
+    emails.push(p.email);
+  }
+  const emailSummary = emails.length > 0 ? emails.join(", ") : "Tidak ada akun login";
+
+  openModal(`
+    <div class="modal-header">
+      <h2>Hapus Profil Chrome</h2>
+      <button class="icon-btn-sm" data-close-modal>${ICONS.close}</button>
+    </div>
+    <div class="modal-body">
+      <p style="color:var(--text-primary);font-size:13px;">
+        Yakin ingin menghapus permanen profil <strong>${esc(displayTitle)}</strong>?
+      </p>
+      <div class="mode-preview-pill">
+        <div><strong>Folder:</strong> ${esc(p.directory)}</div>
+        <div><strong>Akun:</strong> ${esc(emailSummary)}</div>
+      </div>
+      <span class="form-hint" style="color:#fca5a5;">
+        Folder profil Chrome beserta seluruh data login, cookie, dan riwayat di dalamnya akan dihapus permanen. Pastikan jendela Chrome untuk profil ini sudah ditutup sebelum menghapus.
+      </span>
+    </div>
+    <div class="modal-footer">
+      <button type="button" class="btn-secondary" data-close-modal>Batal</button>
+      <button type="button" class="btn-danger" id="btnConfirmDeleteProfile">${ICONS.trash}<span>Hapus Permanen</span></button>
+    </div>
+  `);
+
+  const confirmBtn = document.getElementById("btnConfirmDeleteProfile");
+  confirmBtn.addEventListener("click", async () => {
+    confirmBtn.disabled = true;
+    confirmBtn.textContent = "Menghapus...";
+    try {
+      await invoke("delete_chrome_profile", { directory: p.directory });
+      state.avatars.delete(p.directory);
+      closeModal();
+      showToast(`Profil "${displayTitle}" (${p.directory}) berhasil dihapus`, "success");
+      await loadDashboard(false);
+    } catch (err) {
+      confirmBtn.disabled = false;
+      confirmBtn.innerHTML = `${ICONS.trash}<span>Hapus Permanen</span>`;
+      showToast(String(err), "error");
+    }
+  });
+}
+
+function openCustomProfileModal(existingId = null) {
+  const existing = existingId ? state.customProfiles.find((p) => p.id === existingId) : null;
+  const groupOptions = state.groups.map((g) => `<option value="${esc(g)}"></option>`).join("");
+
+  openModal(`
+    <div class="modal-header">
+      <h2>${existing ? "Edit Profil Custom" : "Tambah Profil Custom (--user-data-dir)"}</h2>
+      <button class="icon-btn-sm" data-close-modal>${ICONS.close}</button>
+    </div>
+    <form id="formCustomProfile">
+      <div class="modal-body">
+        <div class="form-field">
+          <label>Nama Profil</label>
+          <input type="text" name="name" required value="${esc(existing?.name || "")}" placeholder="Contoh: Chrome Portable 01" />
+        </div>
+        <div class="form-field">
+          <label>Path Folder User Data</label>
+          <input type="text" name="userDataDir" required value="${esc(existing?.userDataDir || "")}" placeholder="D:\\ChromeProfiles\\Akun01" />
+          <span class="form-hint">Folder akan dibuat otomatis oleh Chrome jika belum ada.</span>
+        </div>
+        <div class="form-field">
+          <label>Grup / Tag</label>
+          <input type="text" name="group" list="customGroupList" value="${esc(existing?.group || "")}" placeholder="Opsional" />
+          <datalist id="customGroupList">${groupOptions}</datalist>
+        </div>
+        <div class="form-field">
+          <label>Catatan</label>
+          <input type="text" name="note" value="${esc(existing?.note || "")}" placeholder="Opsional" />
+        </div>
+        <div class="form-field">
+          <label>URL Awal (opsional)</label>
+          <input type="text" name="startupUrl" value="${esc(existing?.startupUrl || "")}" placeholder="https://..." />
+        </div>
+        <div class="form-field">
+          <label>Argumen CLI Tambahan (opsional)</label>
+          <input type="text" name="extraArgs" value="${esc(existing?.extraArgs || "")}" placeholder='--proxy-server="socks5://127.0.0.1:1080"' />
+        </div>
+        <label class="checkbox-row">
+          <input type="checkbox" name="pinned" ${existing?.pinned ? "checked" : ""} />
+          <span>Sematkan di Favorit</span>
+        </label>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn-secondary" data-close-modal>Batal</button>
+        <button type="submit" class="btn-primary">Simpan</button>
+      </div>
+    </form>
+  `);
+
+  document.getElementById("formCustomProfile").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const fd = new FormData(e.target);
+    try {
+      await invoke("save_custom_profile", {
+        profile: {
+          id: existing ? existing.id : "",
+          name: String(fd.get("name") || ""),
+          userDataDir: String(fd.get("userDataDir") || ""),
+          group: String(fd.get("group") || ""),
+          note: String(fd.get("note") || ""),
+          startupUrl: String(fd.get("startupUrl") || ""),
+          extraArgs: String(fd.get("extraArgs") || ""),
+          pinned: fd.get("pinned") === "on",
+          lastLaunched: existing?.lastLaunched || 0,
+          launchCount: existing?.launchCount || 0,
+        },
+      });
+      closeModal();
+      showToast("Profil custom tersimpan", "success");
+      await loadDashboard(false);
+    } catch (err) {
+      showToast(String(err), "error");
+    }
+  });
+}
+
+function openAddGroupModal() {
+  openModal(`
+    <div class="modal-header">
+      <h2>Buat Grup Baru</h2>
+      <button class="icon-btn-sm" data-close-modal>${ICONS.close}</button>
+    </div>
+    <form id="formAddGroup">
+      <div class="modal-body">
+        <div class="form-field">
+          <label>Nama Grup</label>
+          <input type="text" name="name" required placeholder="Contoh: Kerja, Sosmed, Proyek A" />
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn-secondary" data-close-modal>Batal</button>
+        <button type="submit" class="btn-primary">Buat Grup</button>
+      </div>
+    </form>
+  `);
+
+  document.getElementById("formAddGroup").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const fd = new FormData(e.target);
+    const name = String(fd.get("name") || "").trim();
+    if (!name) return;
+    try {
+      await invoke("create_group", { name });
+      closeModal();
+      showToast(`Grup "${name}" dibuat`, "success");
+      await loadDashboard(false);
+    } catch (err) {
+      showToast(String(err), "error");
+    }
+  });
+}
+
+function detectAccountInputPreview(raw) {
+  const line = String(raw || "")
+    .trim()
+    .replace(/^[\uFEFF\u200B\u200C\u200D]+|[\uFEFF\u200B\u200C\u200D]+$/g, "");
+  if (!line) {
+    return {
+      mode: "blank",
+      cls: "mode-blank",
+      text: "Mode: Profil kosong biasa (tanpa email atau login otomatis)",
+      btnLabel: "Buat dan Buka Chrome",
+    };
+  }
+  const sep = line.includes("|") ? "|" : line.includes("----") ? "----" : null;
+  if (sep) {
+    const parts = line.split(sep).map((p) => p.trim());
+    let email = parts[0] || "";
+    if (email && !email.includes("@") && /^[A-Za-z0-9][A-Za-z0-9._+-]{2,63}$/.test(email)) {
+      email = `${email}@gmail.com`;
+    }
+    const password = parts[1] || "";
+    let totp = parts[2] || "";
+    if (parts.length >= 4 && sep === "|" && totp.includes("@") && !parts[3].includes("@") && parts[3]) {
+      totp = parts[3];
+    } else if (sep === "----" && parts.length >= 4 && parts[3]) {
+      totp = parts[3];
+    }
+    const cleanTotp = totp.replace(/[^A-Za-z2-7]/g, "");
+    if (email && password) {
+      return {
+        mode: "auto_login",
+        cls: cleanTotp ? "mode-auto-totp" : "mode-auto",
+        text: cleanTotp
+          ? `Mode: Auto-Login Gmail + Auto TOTP 2FA — ${email}`
+          : `Mode: Auto-Login Gmail (tanpa TOTP) — ${email}`,
+        btnLabel: "Buat Profil & Auto-Login",
+      };
+    }
+    if (email.includes("@")) {
+      return {
+        mode: "email_only",
+        cls: "mode-email",
+        text: `Mode: Simpan email saja (tanpa login otomatis) — ${email}`,
+        btnLabel: "Buat dan Buka Chrome",
+      };
+    }
+  }
+  if (line.includes("@") && !/\s/.test(line)) {
+    return {
+      mode: "email_only",
+      cls: "mode-email",
+      text: `Mode: Simpan email saja (tanpa login otomatis) — ${line}`,
+      btnLabel: "Buat dan Buka Chrome",
+    };
+  }
+  return {
+    mode: "blank",
+    cls: "mode-blank",
+    text: "Format tidak dikenali sebagai email/akun — akan dibuat profil kosong biasa",
+    btnLabel: "Buat dan Buka Chrome",
+  };
+}
+
+function openNewChromeProfileModal() {
+  openModal(`
+    <div class="modal-header">
+      <h2>Buat Profil Chrome Baru</h2>
+      <button class="icon-btn-sm" data-close-modal>${ICONS.close}</button>
+    </div>
+    <form id="formNewChromeProfile">
+      <div class="modal-body">
+        <div class="form-field">
+          <label>Email atau Akun Auto-Login (opsional)</label>
+          <input
+            type="text"
+            name="accountInput"
+            id="newProfileAccountInput"
+            autocomplete="off"
+            spellcheck="false"
+            placeholder="email@gmail.com  atau  email@gmail.com|password|totp_secret"
+          />
+          <div id="newProfileModeHint" class="mode-preview-pill mode-blank">
+            Mode: Profil kosong biasa (tanpa email atau login otomatis)
+          </div>
+          <span class="form-hint">Isi email saja untuk simpan label tanpa login. Isi <code>email|password|totp</code> untuk auto-login ke Gmail beserta kode 2FA TOTP otomatis.</span>
+        </div>
+        <div class="form-field">
+          <label>Nama Folder Profil (opsional)</label>
+          <input type="text" name="folderName" id="newProfileFolderInput" placeholder="Kosongkan untuk otomatis (Profile N berikutnya)" />
+          <span class="form-hint">Chrome akan langsung terbuka dengan profil baru.</span>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn-secondary" data-close-modal>Batal</button>
+        <button type="submit" id="btnSubmitNewProfile" class="btn-primary">Buat dan Buka Chrome</button>
+      </div>
+    </form>
+  `);
+
+  const accInput = document.getElementById("newProfileAccountInput");
+  const folderInput = document.getElementById("newProfileFolderInput");
+  const modeHint = document.getElementById("newProfileModeHint");
+  const submitBtn = document.getElementById("btnSubmitNewProfile");
+
+  const updatePreview = () => {
+    const rawAcc = accInput.value.trim();
+    const rawFolder = folderInput.value.trim();
+    const candidate =
+      rawAcc || (rawFolder && (rawFolder.includes("|") || rawFolder.includes("----") || (rawFolder.includes("@") && !/\s/.test(rawFolder))) ? rawFolder : "");
+    const info = detectAccountInputPreview(candidate);
+    modeHint.className = `mode-preview-pill ${info.cls}`;
+    modeHint.textContent = info.text;
+    submitBtn.textContent = info.btnLabel;
+  };
+
+  accInput.addEventListener("input", updatePreview);
+  folderInput.addEventListener("input", updatePreview);
+
+  document.getElementById("formNewChromeProfile").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const fd = new FormData(e.target);
+    const folderName = String(fd.get("folderName") || "").trim();
+    const accountInput = String(fd.get("accountInput") || "").trim();
+    try {
+      const res = await invoke("create_new_chrome_profile", {
+        folderName: folderName || null,
+        accountInput: accountInput || null,
+      });
+      closeModal();
+      if (res && res.mode === "auto_login") {
+        showToast(`Profil "${res.directory}" dibuat — memulai auto-login Gmail (${res.email})...`, "success");
+        await loadDashboard(false);
+      } else if (res && res.mode === "email_only") {
+        showToast(`Profil "${res.directory}" (${res.email}) dibuka di Chrome tanpa auto-login`, "success");
+        setTimeout(() => loadDashboard(false), 2000);
+      } else {
+        const dir = typeof res === "string" ? res : res?.directory || "";
+        showToast(`Profil "${dir}" dibuka di Chrome`, "success");
+        setTimeout(() => loadDashboard(false), 2000);
+      }
+    } catch (err) {
+      showToast(String(err), "error");
+    }
+  });
+}
+
+function openSettingsModal() {
+  openModal(`
+    <div class="modal-header">
+      <h2>Pengaturan ChromeBox</h2>
+      <button class="icon-btn-sm" data-close-modal>${ICONS.close}</button>
+    </div>
+    <form id="formSettings">
+      <div class="modal-body">
+        <label class="checkbox-row">
+          <input type="checkbox" name="minimizeOnLaunch" ${state.settings.minimizeOnLaunch ? "checked" : ""} />
+          <span>Minimize panel otomatis setelah klik buka profil</span>
+        </label>
+        <label class="checkbox-row">
+          <input type="checkbox" name="splitMultiAccounts" ${state.settings.splitMultiAccounts ? "checked" : ""} />
+          <span>Mode Pisah per Akun (tampilkan 1 kartu per akun Google pada profil multi-akun)</span>
+        </label>
+        <label class="checkbox-row">
+          <input type="checkbox" name="autoSubmitAppeal" ${state.settings.autoSubmitAppeal !== false ? "checked" : ""} />
+          <span>Auto centang ToS &amp; klik Submit Appeal saat scan menemukan akun suspend</span>
+        </label>
+        <div class="form-field">
+          <label>Default Thread Scan Antigravity (1 - 5)</label>
+          <input type="text" name="scanThreads" value="${esc(state.settings.scanThreads || 3)}" />
+        </div>
+        <div class="form-field">
+          <label>Path chrome.exe (opsional, kosongkan = deteksi otomatis)</label>
+          <input type="text" name="chromeExeOverride" value="${esc(state.settings.chromeExeOverride)}" placeholder="${esc(state.chromeExe || "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe")}" />
+          <span class="form-hint">Terdeteksi: ${esc(state.chromeExe || "Tidak ditemukan")}</span>
+        </div>
+        <div class="form-field">
+          <label>Folder User Data Chrome (opsional, kosongkan = bawaan Windows)</label>
+          <input type="text" name="userDataDirOverride" value="${esc(state.settings.userDataDirOverride)}" placeholder="${esc(state.userDataDir || "%LOCALAPPDATA%\\Google\\Chrome\\User Data")}" />
+          <span class="form-hint">Terdeteksi: ${esc(state.userDataDir || "Tidak ditemukan")}</span>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn-secondary" data-close-modal>Batal</button>
+        <button type="submit" class="btn-primary">Simpan Pengaturan</button>
+      </div>
+    </form>
+  `);
+
+  document.getElementById("formSettings").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const fd = new FormData(e.target);
+    const parsedThreads = Math.min(5, Math.max(1, Number(fd.get("scanThreads")) || 3));
+    const updated = {
+      ...state.settings,
+      minimizeOnLaunch: fd.get("minimizeOnLaunch") === "on",
+      splitMultiAccounts: fd.get("splitMultiAccounts") === "on",
+      autoSubmitAppeal: fd.get("autoSubmitAppeal") === "on",
+      scanThreads: parsedThreads,
+      chromeExeOverride: String(fd.get("chromeExeOverride") || "").trim(),
+      userDataDirOverride: String(fd.get("userDataDirOverride") || "").trim(),
+    };
+    try {
+      await invoke("update_settings", { settings: updated });
+      state.avatars.clear();
+      closeModal();
+      showToast("Pengaturan disimpan", "success");
+      await loadDashboard(false);
+    } catch (err) {
+      showToast(String(err), "error");
+    }
+  });
+}
+
+async function persistSettingsPatch(patch) {
+  state.settings = { ...state.settings, ...patch };
+  try {
+    await invoke("update_settings", { settings: state.settings });
+  } catch {
+    // Non-fatal
+  }
+}
+
+async function toggleSplitMode() {
+  const next = !state.settings.splitMultiAccounts;
+  await persistSettingsPatch({ splitMultiAccounts: next });
+  syncSplitModeButton();
+  renderSidebarCountsAndGroups();
+  renderProfiles();
+  showToast(
+    next ? "Mode Pisah per Akun aktif" : "Kembali ke tampilan per Profil Chrome",
+    "success"
+  );
+}
+
+function bindEvents() {
+  document.querySelectorAll(".sidebar .nav-item[data-filter]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.activeFilter = btn.getAttribute("data-filter");
+      renderSidebarCountsAndGroups();
+      renderProfiles();
+    });
+  });
+
+  el.groupList.addEventListener("click", async (e) => {
+    const delBtn = e.target.closest("[data-delete-group]");
+    if (delBtn) {
+      e.stopPropagation();
+      const name = delBtn.getAttribute("data-delete-group");
+      try {
+        await invoke("delete_group", { name });
+        if (state.activeFilter === `group:${name}`) {
+          state.activeFilter = "all";
+        }
+        showToast(`Grup "${name}" dihapus`);
+        await loadDashboard(false);
+      } catch (err) {
+        showToast(String(err), "error");
+      }
+      return;
+    }
+
+    const filterBtn = e.target.closest("[data-group-filter]");
+    if (filterBtn) {
+      const name = filterBtn.getAttribute("data-group-filter");
+      state.activeFilter = `group:${name}`;
+      renderSidebarCountsAndGroups();
+      renderProfiles();
+    }
+  });
+
+  el.btnAddGroup.addEventListener("click", openAddGroupModal);
+  el.btnNewProfile.addEventListener("click", openNewChromeProfileModal);
+  el.btnSettings.addEventListener("click", openSettingsModal);
+  el.btnSplitMode.addEventListener("click", toggleSplitMode);
+  el.btnScanAg.addEventListener("click", openScanModal);
+  el.btnRefresh.addEventListener("click", () => {
+    state.avatars.clear();
+    loadDashboard(true);
+  });
+
+  el.searchInput.addEventListener("input", (e) => {
+    state.search = e.target.value;
+    el.btnClearSearch.classList.toggle("hidden", state.search.length === 0);
+    renderProfiles();
+  });
+
+  el.btnClearSearch.addEventListener("click", () => {
+    state.search = "";
+    el.searchInput.value = "";
+    el.btnClearSearch.classList.add("hidden");
+    el.searchInput.focus();
+    renderProfiles();
+  });
+
+  el.sortSelect.addEventListener("change", async (e) => {
+    await persistSettingsPatch({ sortBy: e.target.value });
+    renderProfiles();
+  });
+
+  el.btnViewGrid.addEventListener("click", async () => {
+    await persistSettingsPatch({ viewMode: "grid" });
+    syncViewToggleButtons();
+    renderProfiles();
+  });
+
+  el.btnViewList.addEventListener("click", async () => {
+    await persistSettingsPatch({ viewMode: "list" });
+    syncViewToggleButtons();
+    renderProfiles();
+  });
+
+  el.scanBar.addEventListener("click", async (e) => {
+    if (e.target.closest("#btnStopScan")) {
+      const snap = await invoke("stop_ag_scan");
+      state.scanner = snap;
+      renderScanBar();
+      showToast("Scan Antigravity dihentikan");
+      return;
+    }
+    if (e.target.closest("#btnScanExtGuide")) {
+      openScanModal();
+      return;
+    }
+    const resolveBtn = e.target.closest("[data-resolve-job]");
+    if (resolveBtn) {
+      const jobId = resolveBtn.getAttribute("data-resolve-job");
+      const status = resolveBtn.getAttribute("data-resolve-status");
+      const snap = await invoke("resolve_scan_job_manual", { jobId, status });
+      state.scanner = snap;
+      renderScanBar();
+      scheduleDashboardRefresh();
+    }
+  });
+
+  el.loginBar.addEventListener("click", async (e) => {
+    const cancelBtn = e.target.closest("[data-cancel-login]");
+    if (cancelBtn) {
+      const jobId = cancelBtn.getAttribute("data-cancel-login");
+      state.autoLoginJobs = await invoke("cancel_auto_login_job", { jobId });
+      renderLoginBar();
+      return;
+    }
+    const dismissBtn = e.target.closest("[data-dismiss-login]");
+    if (dismissBtn) {
+      const jobId = dismissBtn.getAttribute("data-dismiss-login");
+      state.autoLoginJobs = await invoke("dismiss_auto_login_job", { jobId });
+      renderLoginBar();
+    }
+  });
+
+  el.contextBanner.addEventListener("click", async (e) => {
+    const launchGroupBtn = e.target.closest("[data-launch-group]");
+    if (launchGroupBtn) {
+      const group = launchGroupBtn.getAttribute("data-launch-group");
+      try {
+        const count = await invoke("launch_group_profiles", { group });
+        showToast(`Membuka ${count} profil di grup "${group}"...`, "success");
+      } catch (err) {
+        showToast(String(err), "error");
+      }
+      return;
+    }
+    if (e.target.closest("#btnAddCustomProfile")) {
+      openCustomProfileModal(null);
+      return;
+    }
+    if (e.target.closest("#btnBannerToggleSplit")) {
+      await toggleSplitMode();
+      return;
+    }
+    if (e.target.closest("#btnScanVisibleBanner")) {
+      const targets = collectTargetsFromItems(getCombinedItems(), false);
+      await startScanTargets(targets, state.settings.scanThreads || 3);
+    }
+  });
+
+  el.emptyState.addEventListener("click", (e) => {
+    if (e.target.closest("#btnResetSearch")) {
+      state.search = "";
+      el.searchInput.value = "";
+      el.btnClearSearch.classList.add("hidden");
+      renderProfiles();
+    } else if (e.target.closest("#btnEmptyAddCustom")) {
+      openCustomProfileModal(null);
+    }
+  });
+
+  el.profileContainer.addEventListener("click", async (e) => {
+    const actionBtn = e.target.closest("[data-action]");
+    if (actionBtn) {
+      e.stopPropagation();
+      const action = actionBtn.getAttribute("data-action");
+      const kind = actionBtn.getAttribute("data-kind");
+      const id = actionBtn.getAttribute("data-id");
+
+      if (action === "toggle-accounts") {
+        if (state.expandedAccounts.has(id)) {
+          state.expandedAccounts.delete(id);
+        } else {
+          state.expandedAccounts.add(id);
+        }
+        renderProfiles();
+      } else if (action === "cycle-ag") {
+        const dir = actionBtn.getAttribute("data-dir");
+        const email = actionBtn.getAttribute("data-email") || "";
+        const current = actionBtn.getAttribute("data-current") || "";
+        await cycleAgStatusManual(dir, email, current);
+      } else if (action === "scan-single-account") {
+        const directory = actionBtn.getAttribute("data-dir");
+        const profileName = actionBtn.getAttribute("data-profile-name") || directory;
+        const email = actionBtn.getAttribute("data-email") || "";
+        const slotRaw = actionBtn.getAttribute("data-slot");
+        const authuser = slotRaw !== null && slotRaw !== "" ? Number(slotRaw) : 0;
+        const prof = state.profiles.find((x) => x.directory === directory);
+        await startScanTargets(
+          [
+            {
+              directory,
+              profileName,
+              rawProfileName: prof ? prof.name : profileName,
+              email,
+              authuser,
+            },
+          ],
+          state.settings.scanThreads || 3
+        );
+      } else if (action === "scan-item") {
+        const item = getCombinedItems().find((it) => it.id === id);
+        if (item) {
+          const targets = collectTargetsFromItems([item], false);
+          await startScanTargets(targets, state.settings.scanThreads || 3);
+        }
+      } else if (action === "split-physical") {
+        const email = actionBtn.getAttribute("data-email") || "";
+        try {
+          const createdDir = await invoke("split_account_to_new_profile", { email });
+          showToast(`Profil baru "${createdDir}" dibuka untuk login ${email}`, "success");
+          setTimeout(() => loadDashboard(false), 2500);
+        } catch (err) {
+          showToast(String(err), "error");
+        }
+      } else if (action === "pin") {
+        await togglePin(kind, id);
+      } else if (action === "incognito") {
+        await launchItem(kind, id, true);
+      } else if (action === "folder") {
+        await openFolder(kind, id);
+      } else if (action === "edit") {
+        if (kind === "custom") {
+          openCustomProfileModal(id);
+        } else {
+          openEditStandardModal(id);
+        }
+      } else if (action === "delete-standard") {
+        openDeleteProfileConfirmModal(id);
+      } else if (action === "delete-custom") {
+        try {
+          await invoke("delete_custom_profile", { id });
+          showToast("Profil custom dihapus");
+          await loadDashboard(false);
+        } catch (err) {
+          showToast(String(err), "error");
+        }
+      }
+      return;
+    }
+
+    const card = e.target.closest("[data-launch-dir]");
+    if (card) {
+      const kind = card.getAttribute("data-launch-kind");
+      const dir = card.getAttribute("data-launch-dir");
+      const slot = card.getAttribute("data-launch-slot") || "";
+      const email = card.getAttribute("data-launch-email") || "";
+      await launchItem(kind, dir, false, slot, email);
+    }
+  });
+
+  el.modalBackdrop.addEventListener("click", (e) => {
+    if (e.target === el.modalBackdrop || e.target.closest("[data-close-modal]")) {
+      closeModal();
+    }
+  });
+
+  window.addEventListener("keydown", (e) => {
+    if (
+      (e.ctrlKey && e.key.toLowerCase() === "k") ||
+      (e.key === "/" &&
+        document.activeElement.tagName !== "INPUT" &&
+        document.activeElement.tagName !== "TEXTAREA")
+    ) {
+      e.preventDefault();
+      el.searchInput.focus();
+      el.searchInput.select();
+    } else if (e.key === "Escape") {
+      if (!el.modalBackdrop.classList.contains("hidden")) {
+        closeModal();
+      } else if (state.search) {
+        state.search = "";
+        el.searchInput.value = "";
+        el.btnClearSearch.classList.add("hidden");
+        renderProfiles();
+      }
+    } else if (e.key === "F5") {
+      e.preventDefault();
+      state.avatars.clear();
+      loadDashboard(true);
+    }
+  });
+
+  // Live updates from Rust scanner & periodic elapsed ticker while running
+  listen("ag-scan-updated", (event) => {
+    if (event && event.payload) {
+      state.scanner = event.payload;
+      renderScanBar();
+    }
+    scheduleDashboardRefresh();
+  });
+
+  listen("auto-login-updated", (event) => {
+    const nextJobs = Array.isArray(event?.payload) ? event.payload : [];
+    const prevById = new Map((state.autoLoginJobs || []).map((j) => [j.jobId, j]));
+    state.autoLoginJobs = nextJobs;
+    renderLoginBar();
+
+    for (const job of nextJobs) {
+      const prev = prevById.get(job.jobId);
+      if (job.status === "success" && prev?.status !== "success") {
+        showToast(`Auto-login Gmail berhasil: ${job.email}`, "success");
+        scheduleDashboardRefresh();
+        setTimeout(() => loadDashboard(false), 3000);
+      } else if (job.status === "failed" && prev?.status !== "failed") {
+        showToast(`Auto-login gagal (${job.email}): ${job.step}`, "error");
+      }
+    }
+  });
+
+  setInterval(() => {
+    if (state.scanner && state.scanner.running) {
+      renderScanBar();
+    }
+    if ((state.autoLoginJobs || []).some((j) => j.status === "launching" || j.status === "running" || j.status === "waiting_manual")) {
+      renderLoginBar();
+    }
+  }, 1000);
+}
+
+hydrateStaticIcons();
+bindEvents();
+loadDashboard(false);

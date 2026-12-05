@@ -1,0 +1,22 @@
+{
+  "manifest_version": 3,
+  "name": "ChromeBox Antigravity Checker",
+  "version": "1.1.0",
+  "description": "Deteksi cepat status Antigravity, auto centang & Submit Appeal saat suspend, lapor ke ChromeBox, dan auto-tutup tab.",
+  "permissions": ["tabs", "storage"],
+  "host_permissions": [
+    "https://antigravity.google.com/*",
+    "https://accounts.google.com/*",
+    "http://127.0.0.1/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "content_scripts": [
+    {
+      "matches": ["https://antigravity.google.com/*"],
+      "js": ["content.js"],
+      "run_at": "document_end"
+    }
+  ]
+}
