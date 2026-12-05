@@ -83,6 +83,7 @@ impl OwnedVariant {
     }
 }
 
+#[cfg(windows)]
 impl Drop for OwnedVariant {
     fn drop(&mut self) {
         unsafe {
@@ -102,6 +103,7 @@ struct UiaConditions {
     tab_item: IUIAutomationCondition,
 }
 
+#[cfg(windows)]
 impl UiaConditions {
     unsafe fn new(uia: &IUIAutomation) -> Result<Self, String> {
         let v_cls = OwnedVariant::from_str("Chrome_WidgetWin_1");
