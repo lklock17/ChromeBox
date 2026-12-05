@@ -12,9 +12,13 @@ use auto_login::{
 };
 
 use chrome::{
-    cleanup_shadow_proxy_dir, delete_chrome_profile_on_disk, load_avatars_batch,
-    next_profile_directory_name, open_in_explorer, prepare_shadow_proxy_user_data_dir,
-    read_chrome_profiles, resolve_chrome_exe, resolve_user_data_dir, spawn_custom_profile,
+    cleanup_all_shadow_proxy_dirs, clear_all_chromebox_profile_proxies,
+    clear_profile_preferences_proxy, close_chrome_until_profile_unlocked,
+    delete_chrome_profile_on_disk, detect_conflicting_proxy_extensions, find_open_chrome_profiles,
+    focus_existing_custom_profile, focus_existing_standard_profile, is_profile_loaded_in_chrome,
+    load_avatar_from_dir, load_avatars_batch, next_profile_directory_name, open_in_explorer,
+    read_chrome_profiles, read_custom_user_data_primary_profile, resolve_chrome_exe,
+    resolve_user_data_dir, set_profile_preferences_proxy, spawn_custom_profile,
     spawn_standard_profile, GoogleAccountInfo, RawChromeProfile,
 };
 use proxy::{
@@ -26,7 +30,7 @@ use scanner::{build_appeal_url, percent_encode_query, ScanQueueSnapshot, ScanTar
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -70,9 +74,57 @@ pub struct ProfileEntry {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct OpenProfilesSnapshot {
+    pub standard: Vec<String>,
+    pub custom: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LaunchProfileResult {
+    pub action: String,
+    pub proxy_conflicts: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CustomProfileEntry {
+    pub id: String,
+    pub name: String,
+    pub user_data_dir: String,
+    pub group: String,
+    pub note: String,
+    pub startup_url: String,
+    pub extra_args: String,
+    pub proxy_enabled: bool,
+    pub proxy_raw: String,
+    pub plan_override: String,
+    pub pinned: bool,
+    pub last_launched: u64,
+    pub launch_count: u32,
+    pub chrome_directory: String,
+    pub chrome_name: String,
+    pub gaia_name: String,
+    pub email: String,
+    pub hosted_domain: String,
+    pub is_managed: bool,
+    pub active_time: f64,
+    pub accent_color: String,
+    pub avatar_file: String,
+    pub has_avatar: bool,
+    pub auth_status: String,
+    pub signin_pending: bool,
+    pub sync_paused: bool,
+    pub ai_subscription_tier: i64,
+    pub detected_plan: String,
+    pub accounts: Vec<GoogleAccountInfo>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct DashboardPayload {
     pub profiles: Vec<ProfileEntry>,
-    pub custom_profiles: Vec<CustomProfile>,
+    pub custom_profiles: Vec<CustomProfileEntry>,
     pub groups: Vec<String>,
     pub settings: AppSettings,
     pub proxy_config: ProxyConfig,
@@ -107,8 +159,12 @@ pub struct ProfileMetaUpdate {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AvatarRequest {
+    #[serde(default)]
+    pub key: String,
     pub directory: String,
     pub avatar_file: String,
+    #[serde(default)]
+    pub user_data_dir: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -187,17 +243,85 @@ fn merge_profile(raw: RawChromeProfile, meta: Option<&ProfileMeta>) -> ProfileEn
     }
 }
 
+fn merge_custom_profile(cp: CustomProfile) -> CustomProfileEntry {
+    let inspected = read_custom_user_data_primary_profile(std::path::Path::new(&cp.user_data_dir));
+    match inspected {
+        Some(raw) => CustomProfileEntry {
+            id: cp.id,
+            name: cp.name,
+            user_data_dir: cp.user_data_dir,
+            group: cp.group,
+            note: cp.note,
+            startup_url: cp.startup_url,
+            extra_args: cp.extra_args,
+            proxy_enabled: cp.proxy_enabled,
+            proxy_raw: cp.proxy_raw,
+            plan_override: cp.plan_override,
+            pinned: cp.pinned,
+            last_launched: cp.last_launched,
+            launch_count: cp.launch_count,
+            chrome_directory: raw.directory,
+            chrome_name: raw.name,
+            gaia_name: raw.gaia_name,
+            email: raw.email,
+            hosted_domain: raw.hosted_domain,
+            is_managed: raw.is_managed,
+            active_time: raw.active_time,
+            accent_color: raw.accent_color,
+            avatar_file: raw.avatar_file,
+            has_avatar: raw.has_avatar,
+            auth_status: raw.auth_status,
+            signin_pending: raw.signin_pending,
+            sync_paused: raw.sync_paused,
+            ai_subscription_tier: raw.ai_subscription_tier,
+            detected_plan: raw.detected_plan,
+            accounts: raw.accounts,
+        },
+        None => CustomProfileEntry {
+            id: cp.id,
+            name: cp.name,
+            user_data_dir: cp.user_data_dir,
+            group: cp.group,
+            note: cp.note,
+            startup_url: cp.startup_url,
+            extra_args: cp.extra_args,
+            proxy_enabled: cp.proxy_enabled,
+            proxy_raw: cp.proxy_raw,
+            plan_override: cp.plan_override,
+            pinned: cp.pinned,
+            last_launched: cp.last_launched,
+            launch_count: cp.launch_count,
+            chrome_directory: "Default".to_string(),
+            chrome_name: String::new(),
+            gaia_name: String::new(),
+            email: String::new(),
+            hosted_domain: String::new(),
+            is_managed: false,
+            active_time: 0.0,
+            accent_color: "#10B981".to_string(),
+            avatar_file: String::new(),
+            has_avatar: false,
+            auth_status: "logged_out".to_string(),
+            signin_pending: false,
+            sync_paused: false,
+            ai_subscription_tier: 0,
+            detected_plan: String::new(),
+            accounts: Vec::new(),
+        },
+    }
+}
+
 fn format_relay_proxy_arg(local_port: u16) -> String {
     format!("--proxy-server=http://127.0.0.1:{local_port} --proxy-bypass-list=localhost;127.0.0.1")
 }
 
-fn resolve_profile_proxy_arg(
+fn resolve_profile_relay_port(
     relay: &ProxyRelayManager,
     profile_key: &str,
     proxy_enabled: bool,
     proxy_raw: &str,
     pool: &[String],
-) -> Result<Option<String>, String> {
+) -> Result<Option<u16>, String> {
     if !proxy_enabled {
         return Ok(None);
     }
@@ -213,7 +337,20 @@ fn resolve_profile_proxy_arg(
     };
     let parsed = parse_proxy_line(candidate)?;
     let port = relay.ensure_profile_relay(profile_key, &parsed)?;
-    Ok(Some(format_relay_proxy_arg(port)))
+    Ok(Some(port))
+}
+
+fn resolve_profile_proxy_arg(
+    relay: &ProxyRelayManager,
+    profile_key: &str,
+    proxy_enabled: bool,
+    proxy_raw: &str,
+    pool: &[String],
+) -> Result<Option<String>, String> {
+    Ok(
+        resolve_profile_relay_port(relay, profile_key, proxy_enabled, proxy_raw, pool)?
+            .map(format_relay_proxy_arg),
+    )
 }
 
 fn combine_extra_args(base: &str, proxy_arg: Option<&str>) -> String {
@@ -348,9 +485,15 @@ async fn get_dashboard_data(
             }
         };
 
+        let custom_profiles = snapshot
+            .custom_profiles
+            .into_iter()
+            .map(merge_custom_profile)
+            .collect();
+
         DashboardPayload {
             profiles,
-            custom_profiles: snapshot.custom_profiles,
+            custom_profiles,
             groups: snapshot.groups,
             settings: snapshot.settings,
             proxy_config: snapshot.proxy_config,
@@ -382,15 +525,82 @@ async fn get_profile_avatars(
         state.settings.user_data_dir_override.clone()
     };
 
-    let user_data_dir = resolve_user_data_dir(&user_data_override)?;
-    let targets: Vec<(String, String)> = requests
-        .into_iter()
-        .map(|r| (r.directory, r.avatar_file))
-        .collect();
+    let default_user_data_dir = resolve_user_data_dir(&user_data_override).ok();
 
-    tauri::async_runtime::spawn_blocking(move || load_avatars_batch(&user_data_dir, targets))
-        .await
-        .map_err(|e| format!("Gagal memuat avatar: {e}"))
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut out = HashMap::new();
+        let mut standard_targets = Vec::new();
+        for r in requests {
+            if !r.user_data_dir.trim().is_empty() {
+                let cache_key = if r.key.trim().is_empty() {
+                    r.directory.clone()
+                } else {
+                    r.key.clone()
+                };
+                if let Some(url) = load_avatar_from_dir(
+                    std::path::Path::new(r.user_data_dir.trim()),
+                    &r.directory,
+                    &r.avatar_file,
+                ) {
+                    out.insert(cache_key, url);
+                }
+            } else {
+                standard_targets.push((r.directory, r.avatar_file));
+            }
+        }
+        if let Some(ref udd) = default_user_data_dir {
+            for (k, v) in load_avatars_batch(udd, standard_targets) {
+                out.insert(k, v);
+            }
+        }
+        out
+    })
+    .await
+    .map_err(|e| format!("Gagal memuat avatar: {e}"))
+}
+
+#[tauri::command]
+fn get_open_chrome_profiles(store: State<Arc<StoreState>>) -> OpenProfilesSnapshot {
+    let (udd_override, custom_pairs) = {
+        let Ok(state) = store.data.lock() else {
+            return OpenProfilesSnapshot {
+                standard: Vec::new(),
+                custom: Vec::new(),
+            };
+        };
+        let customs: Vec<(String, String)> = state
+            .custom_profiles
+            .iter()
+            .map(|c| (c.id.clone(), c.user_data_dir.clone()))
+            .collect();
+        (state.settings.user_data_dir_override.clone(), customs)
+    };
+
+    let Ok(real_udd) = resolve_user_data_dir(&udd_override) else {
+        return OpenProfilesSnapshot {
+            standard: Vec::new(),
+            custom: Vec::new(),
+        };
+    };
+
+    let mut std_dirs = Vec::new();
+    if let Ok(entries) = fs::read_dir(&real_udd) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() && path.join("Preferences").is_file() {
+                if let Some(name) = entry.file_name().to_str() {
+                    std_dirs.push(name.to_string());
+                }
+            }
+        }
+    }
+    if !std_dirs.iter().any(|d| d.eq_ignore_ascii_case("Default")) && real_udd.join("Default").is_dir()
+    {
+        std_dirs.push("Default".to_string());
+    }
+
+    let (standard, custom) = find_open_chrome_profiles(&real_udd, &std_dirs, &custom_pairs);
+    OpenProfilesSnapshot { standard, custom }
 }
 
 #[tauri::command]
@@ -400,7 +610,7 @@ fn launch_chrome_profile(
     directory: String,
     incognito: bool,
     url_override: Option<String>,
-) -> Result<(), String> {
+) -> Result<LaunchProfileResult, String> {
     let mut state = store
         .data
         .lock()
@@ -409,6 +619,11 @@ fn launch_chrome_profile(
     let chrome_exe = resolve_chrome_exe(&state.settings.chrome_exe_override)?;
     let user_data_override = state.settings.user_data_dir_override.clone();
     let pool_snapshot = state.proxy_config.pool.clone();
+    let custom_udds: Vec<String> = state
+        .custom_profiles
+        .iter()
+        .map(|c| c.user_data_dir.clone())
+        .collect();
 
     let (base_args, proxy_enabled, proxy_raw, startup_url) = {
         let meta = state.profiles.entry(directory.clone()).or_default();
@@ -421,32 +636,61 @@ fn launch_chrome_profile(
     };
 
     let profile_key = format!("standard::{directory}");
-    let proxy_arg = resolve_profile_proxy_arg(
-        &relay,
-        &profile_key,
-        proxy_enabled,
-        &proxy_raw,
-        &pool_snapshot,
-    )?;
-
-    let (effective_udd, combined_args) = if proxy_enabled {
-        let real_udd = resolve_user_data_dir(&user_data_override)?;
-        let shadow_dir = prepare_shadow_proxy_user_data_dir(
-            &store.shadow_proxy_root(),
-            &real_udd,
-            &directory,
-        )?;
-        let iso_base = combine_extra_args(&base_args, Some("--no-first-run --no-default-browser-check"));
-        (
-            shadow_dir.to_string_lossy().to_string(),
-            combine_extra_args(&iso_base, proxy_arg.as_deref()),
-        )
+    let real_udd = resolve_user_data_dir(&user_data_override)?;
+    let proxy_conflicts = if proxy_enabled {
+        detect_conflicting_proxy_extensions(&real_udd, &directory)
     } else {
-        (
-            user_data_override,
-            combine_extra_args(&base_args, proxy_arg.as_deref()),
-        )
+        Vec::new()
     };
+
+    if proxy_enabled {
+        if is_profile_loaded_in_chrome(&real_udd, &directory)
+            && !relay.is_profile_attached(&profile_key)
+        {
+            return Err(format!(
+                "PROFILE_LOCKED_IN_CHROME::Profil '{directory}' masih aktif di memori/background Chrome tanpa proxy sehingga Chrome mengabaikan setting proxy baru."
+            ));
+        }
+        let has_url_override = url_override
+            .as_deref()
+            .map(|u| !u.trim().is_empty())
+            .unwrap_or(false);
+        if !incognito
+            && !has_url_override
+            && focus_existing_standard_profile(&real_udd, &directory, &custom_udds)
+        {
+            return Ok(LaunchProfileResult {
+                action: "focused".to_string(),
+                proxy_conflicts,
+            });
+        }
+        let port = resolve_profile_relay_port(
+            &relay,
+            &profile_key,
+            true,
+            &proxy_raw,
+            &pool_snapshot,
+        )?
+        .ok_or_else(|| "Gagal memulai relay proxy lokal".to_string())?;
+        set_profile_preferences_proxy(&real_udd, &directory, port)?;
+        relay.mark_profile_attached(&profile_key);
+    } else {
+        let has_url_override = url_override
+            .as_deref()
+            .map(|u| !u.trim().is_empty())
+            .unwrap_or(false);
+        if !incognito
+            && !has_url_override
+            && focus_existing_standard_profile(&real_udd, &directory, &custom_udds)
+        {
+            return Ok(LaunchProfileResult {
+                action: "focused".to_string(),
+                proxy_conflicts,
+            });
+        }
+        let _ = clear_profile_preferences_proxy(&real_udd, &directory);
+        relay.set_profile_relay_direct_if_running(&profile_key);
+    }
 
     let url = url_override
         .filter(|u| !u.trim().is_empty())
@@ -454,10 +698,10 @@ fn launch_chrome_profile(
 
     spawn_standard_profile(
         &chrome_exe,
-        &effective_udd,
+        &user_data_override,
         &directory,
         incognito,
-        &combined_args,
+        &base_args,
         &url,
     )?;
 
@@ -465,7 +709,100 @@ fn launch_chrome_profile(
     meta.last_launched = now_unix_secs();
     meta.launch_count = meta.launch_count.saturating_add(1);
     store.save_locked(&state)?;
-    Ok(())
+    Ok(LaunchProfileResult {
+        action: "launched".to_string(),
+        proxy_conflicts,
+    })
+}
+
+#[tauri::command]
+async fn restart_chrome_and_launch_profile(
+    store: State<'_, Arc<StoreState>>,
+    relay: State<'_, Arc<ProxyRelayManager>>,
+    directory: String,
+    incognito: bool,
+    url_override: Option<String>,
+) -> Result<LaunchProfileResult, String> {
+    let (chrome_exe, user_data_override, real_udd, pool_snapshot, base_args, proxy_enabled, proxy_raw, startup_url) = {
+        let mut state = store
+            .data
+            .lock()
+            .map_err(|_| "Gagal mengunci state aplikasi".to_string())?;
+        let chrome_exe = resolve_chrome_exe(&state.settings.chrome_exe_override)?;
+        let user_data_override = state.settings.user_data_dir_override.clone();
+        let real_udd = resolve_user_data_dir(&user_data_override)?;
+        let pool_snapshot = state.proxy_config.pool.clone();
+        let meta = state.profiles.entry(directory.clone()).or_default();
+        (
+            chrome_exe,
+            user_data_override,
+            real_udd,
+            pool_snapshot,
+            meta.extra_args.clone(),
+            meta.proxy_enabled,
+            meta.proxy_raw.clone(),
+            meta.startup_url.clone(),
+        )
+    };
+
+    let udd_clone = real_udd.clone();
+    let dir_clone = directory.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        close_chrome_until_profile_unlocked(&udd_clone, &dir_clone)
+    })
+    .await
+    .map_err(|e| format!("Gagal menutup background Chrome: {e}"))??;
+
+    relay.clear_attached_standard_profiles();
+
+    let profile_key = format!("standard::{directory}");
+    let proxy_conflicts = if proxy_enabled {
+        detect_conflicting_proxy_extensions(&real_udd, &directory)
+    } else {
+        Vec::new()
+    };
+
+    if proxy_enabled {
+        let port = resolve_profile_relay_port(
+            &relay,
+            &profile_key,
+            true,
+            &proxy_raw,
+            &pool_snapshot,
+        )?
+        .ok_or_else(|| "Gagal memulai relay proxy lokal".to_string())?;
+        set_profile_preferences_proxy(&real_udd, &directory, port)?;
+        relay.mark_profile_attached(&profile_key);
+    } else {
+        let _ = clear_profile_preferences_proxy(&real_udd, &directory);
+        relay.set_profile_relay_direct_if_running(&profile_key);
+    }
+
+    let url = url_override
+        .filter(|u| !u.trim().is_empty())
+        .unwrap_or(startup_url);
+
+    spawn_standard_profile(
+        &chrome_exe,
+        &user_data_override,
+        &directory,
+        incognito,
+        &base_args,
+        &url,
+    )?;
+
+    let mut state = store
+        .data
+        .lock()
+        .map_err(|_| "Gagal mengunci state aplikasi".to_string())?;
+    let meta = state.profiles.entry(directory).or_default();
+    meta.last_launched = now_unix_secs();
+    meta.launch_count = meta.launch_count.saturating_add(1);
+    store.save_locked(&state)?;
+    Ok(LaunchProfileResult {
+        action: "launched".to_string(),
+        proxy_conflicts,
+    })
 }
 
 #[tauri::command]
@@ -475,7 +812,7 @@ fn launch_custom_profile(
     id: String,
     incognito: bool,
     url_override: Option<String>,
-) -> Result<(), String> {
+) -> Result<LaunchProfileResult, String> {
     let mut state = store
         .data
         .lock()
@@ -498,6 +835,23 @@ fn launch_custom_profile(
             entry.startup_url.clone(),
         )
     };
+
+    let proxy_conflicts = if proxy_enabled {
+        detect_conflicting_proxy_extensions(Path::new(&user_data_dir), "Default")
+    } else {
+        Vec::new()
+    };
+
+    let has_url_override = url_override
+        .as_deref()
+        .map(|u| !u.trim().is_empty())
+        .unwrap_or(false);
+    if !incognito && !has_url_override && focus_existing_custom_profile(&user_data_dir) {
+        return Ok(LaunchProfileResult {
+            action: "focused".to_string(),
+            proxy_conflicts,
+        });
+    }
 
     let proxy_key = format!("custom::{id}");
     let proxy_arg = resolve_profile_proxy_arg(
@@ -525,7 +879,10 @@ fn launch_custom_profile(
         entry.launch_count = entry.launch_count.saturating_add(1);
     }
     store.save_locked(&state)?;
-    Ok(())
+    Ok(LaunchProfileResult {
+        action: "launched".to_string(),
+        proxy_conflicts,
+    })
 }
 
 #[tauri::command]
@@ -560,37 +917,25 @@ fn launch_group_profiles(
     for (dir, meta) in state.profiles.iter_mut() {
         if meta.group.eq_ignore_ascii_case(&target_group) && existing.contains_key(dir) {
             let proxy_key = format!("standard::{dir}");
-            let proxy_arg = resolve_profile_proxy_arg(
-                &relay,
-                &proxy_key,
-                meta.proxy_enabled,
-                &meta.proxy_raw,
-                &pool_snapshot,
-            )?;
-            let (eff_udd, combined_args) = if meta.proxy_enabled {
-                let shadow_dir = prepare_shadow_proxy_user_data_dir(
-                    &store.shadow_proxy_root(),
-                    &user_data_dir,
-                    dir,
-                )?;
-                let iso_base = combine_extra_args(
-                    &meta.extra_args,
-                    Some("--no-first-run --no-default-browser-check"),
-                );
-                (
-                    shadow_dir.to_string_lossy().to_string(),
-                    combine_extra_args(&iso_base, proxy_arg.as_deref()),
-                )
+            if meta.proxy_enabled {
+                let port = resolve_profile_relay_port(
+                    &relay,
+                    &proxy_key,
+                    true,
+                    &meta.proxy_raw,
+                    &pool_snapshot,
+                )?
+                .ok_or_else(|| "Gagal memulai relay proxy lokal".to_string())?;
+                set_profile_preferences_proxy(&user_data_dir, dir, port)?;
+                relay.mark_profile_attached(&proxy_key);
             } else {
-                (
-                    user_data_override.clone(),
-                    combine_extra_args(&meta.extra_args, proxy_arg.as_deref()),
-                )
-            };
+                let _ = clear_profile_preferences_proxy(&user_data_dir, dir);
+                relay.set_profile_relay_direct_if_running(&proxy_key);
+            }
             standard_jobs.push((
-                eff_udd,
+                user_data_override.clone(),
                 dir.clone(),
-                combined_args,
+                meta.extra_args.clone(),
                 meta.startup_url.clone(),
             ));
             meta.last_launched = now;
@@ -818,9 +1163,18 @@ fn update_profile_meta(
     meta.proxy_enabled = update.proxy_enabled;
     meta.proxy_raw = clean_proxy;
 
+    let udd_override = state.settings.user_data_dir_override.clone();
     store.save_locked(&state)?;
+    drop(state);
+
+    let profile_key = format!("standard::{directory}");
     if let Some(parsed) = parsed_opt {
-        relay.update_profile_relay_if_running(&format!("standard::{directory}"), &parsed);
+        relay.update_profile_relay_if_running(&profile_key, &parsed);
+    } else if !update.proxy_enabled {
+        if let Ok(udd) = resolve_user_data_dir(&udd_override) {
+            let _ = clear_profile_preferences_proxy(&udd, &directory);
+        }
+        relay.set_profile_relay_direct_if_running(&profile_key);
     }
     Ok(())
 }
@@ -889,6 +1243,7 @@ fn save_custom_profile(
     profile.startup_url = profile.startup_url.trim().to_string();
     profile.extra_args = profile.extra_args.trim().to_string();
     profile.proxy_raw = profile.proxy_raw.trim().to_string();
+    profile.plan_override = profile.plan_override.trim().to_string();
     let parsed_opt = if profile.proxy_enabled && !profile.proxy_raw.is_empty() {
         Some(parse_proxy_line(&profile.proxy_raw)?)
     } else {
@@ -913,23 +1268,27 @@ fn save_custom_profile(
         state.groups.push(profile.group.clone());
     }
 
-    let target_id = profile.id.clone();
-    if let Some(existing) = state.custom_profiles.iter_mut().find(|p| p.id == profile.id) {
+    let target_id = if profile.id.trim().is_empty() {
+        profile.id = format!("custom-{}", now_unix_secs());
+        profile.id.clone()
+    } else {
+        profile.id.clone()
+    };
+    let proxy_enabled = profile.proxy_enabled;
+    if let Some(existing) = state.custom_profiles.iter_mut().find(|p| p.id == target_id) {
         profile.last_launched = existing.last_launched;
         profile.launch_count = existing.launch_count;
         *existing = profile;
     } else {
-        if profile.id.trim().is_empty() {
-            profile.id = format!("custom-{}", now_unix_secs());
-        }
         state.custom_profiles.push(profile);
     }
 
     store.save_locked(&state)?;
+    let profile_key = format!("custom::{target_id}");
     if let Some(parsed) = parsed_opt {
-        if !target_id.trim().is_empty() {
-            relay.update_profile_relay_if_running(&format!("custom::{target_id}"), &parsed);
-        }
+        relay.update_profile_relay_if_running(&profile_key, &parsed);
+    } else if !proxy_enabled {
+        relay.set_profile_relay_direct_if_running(&profile_key);
     }
     Ok(state.custom_profiles.clone())
 }
@@ -964,6 +1323,8 @@ fn delete_custom_profile(
     }
 
     state.custom_profiles.retain(|p| p.id != id);
+    let prefix = format!("{id}::");
+    state.ag_statuses.retain(|k, _| !k.starts_with(&prefix));
     store.save_locked(&state)?;
     let remaining = state.custom_profiles.clone();
     drop(state);
@@ -1146,11 +1507,12 @@ async fn create_new_chrome_profile(
                 name: display_name,
                 user_data_dir: profile_dir.to_string_lossy().to_string(),
                 group: if want_gmail { "Gmail Proxy".to_string() } else { String::new() },
-                note: format!("Proxy: {proxy_label}"),
+                note: String::new(),
                 startup_url: String::new(),
                 extra_args: String::new(),
                 proxy_enabled: true,
                 proxy_raw: chosen.clone(),
+                plan_override: String::new(),
                 pinned: false,
                 last_launched: now_unix_secs(),
                 launch_count: 1,
@@ -1394,7 +1756,6 @@ fn delete_chrome_profile(store: State<Arc<StoreState>>, directory: String) -> Re
         resolve_user_data_dir(&state.settings.user_data_dir_override)?
     };
 
-    cleanup_shadow_proxy_dir(&store.shadow_proxy_root(), &dir_clean);
     delete_chrome_profile_on_disk(&user_data_dir, &dir_clean)?;
 
     let mut state = store
@@ -1559,22 +1920,36 @@ async fn toggle_profile_proxy(
     };
 
     if cur_enabled {
-        let mut state = store
-            .data
-            .lock()
-            .map_err(|_| "Gagal mengunci state aplikasi".to_string())?;
-        if kind == "custom" {
-            let entry = state
-                .custom_profiles
-                .iter_mut()
-                .find(|p| p.id == id)
-                .ok_or_else(|| "Profil custom tidak ditemukan".to_string())?;
-            entry.proxy_enabled = false;
+        let udd_override = {
+            let mut state = store
+                .data
+                .lock()
+                .map_err(|_| "Gagal mengunci state aplikasi".to_string())?;
+            let udd_override = state.settings.user_data_dir_override.clone();
+            if kind == "custom" {
+                let entry = state
+                    .custom_profiles
+                    .iter_mut()
+                    .find(|p| p.id == id)
+                    .ok_or_else(|| "Profil custom tidak ditemukan".to_string())?;
+                entry.proxy_enabled = false;
+            } else {
+                let meta = state.profiles.entry(id.clone()).or_default();
+                meta.proxy_enabled = false;
+            }
+            store.save_locked(&state)?;
+            udd_override
+        };
+
+        let key = if kind == "custom" {
+            format!("custom::{id}")
         } else {
-            let meta = state.profiles.entry(id).or_default();
-            meta.proxy_enabled = false;
-        }
-        store.save_locked(&state)?;
+            if let Ok(udd) = resolve_user_data_dir(&udd_override) {
+                let _ = clear_profile_preferences_proxy(&udd, &id);
+            }
+            format!("standard::{id}")
+        };
+        relay.set_profile_relay_direct_if_running(&key);
         return Ok(false);
     }
 
@@ -1736,6 +2111,16 @@ pub fn run() {
     tauri::Builder::default()
         .setup(|app| {
             let store = Arc::new(StoreState::init(app.handle()));
+            cleanup_all_shadow_proxy_dirs(&store.shadow_proxy_root());
+            if let Ok(udd_override) = store
+                .data
+                .lock()
+                .map(|s| s.settings.user_data_dir_override.clone())
+            {
+                if let Ok(udd) = resolve_user_data_dir(&udd_override) {
+                    clear_all_chromebox_profile_proxies(&udd);
+                }
+            }
             let scanner = ScannerState::start(app.handle().clone(), Arc::clone(&store));
             let auto_login = AutoLoginState::new(app.handle().clone());
             let relay = ProxyRelayManager::new();
@@ -1748,7 +2133,9 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             get_dashboard_data,
             get_profile_avatars,
+            get_open_chrome_profiles,
             launch_chrome_profile,
+            restart_chrome_and_launch_profile,
             launch_custom_profile,
             launch_group_profiles,
             start_ag_scan,
@@ -1786,6 +2173,23 @@ pub fn run() {
             flashproxy_generate,
             flashproxy_fixed_ips,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running ChromeBox Tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building ChromeBox Tauri application")
+        .run(|app_handle, event| {
+            if let tauri::RunEvent::Exit = event {
+                let udd_override = {
+                    let store = app_handle.state::<Arc<StoreState>>();
+                    store
+                        .data
+                        .lock()
+                        .ok()
+                        .map(|s| s.settings.user_data_dir_override.clone())
+                };
+                if let Some(udd_override) = udd_override {
+                    if let Ok(udd) = resolve_user_data_dir(&udd_override) {
+                        clear_all_chromebox_profile_proxies(&udd);
+                    }
+                }
+            }
+        });
 }

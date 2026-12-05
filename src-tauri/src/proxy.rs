@@ -1,7 +1,7 @@
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde::Serialize;
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::os::windows::process::CommandExt;
@@ -409,14 +409,22 @@ impl ParsedProxy {
 
 /* ---------------- Built-in Local Authenticating Proxy Relay ---------------- */
 
+#[derive(Debug, Clone)]
+enum RelayTarget {
+    Proxy(ParsedProxy),
+    Direct,
+}
+
 pub struct ProxyRelayManager {
-    relays: Mutex<HashMap<String, (u16, Arc<RwLock<ParsedProxy>>)>>,
+    relays: Mutex<HashMap<String, (u16, Arc<RwLock<RelayTarget>>)>>,
+    attached_profiles: Mutex<HashSet<String>>,
 }
 
 impl ProxyRelayManager {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
             relays: Mutex::new(HashMap::new()),
+            attached_profiles: Mutex::new(HashSet::new()),
         })
     }
 
@@ -438,7 +446,7 @@ impl ProxyRelayManager {
                 let mut guard = shared
                     .write()
                     .map_err(|_| "Gagal memperbarui upstream relay proxy".to_string())?;
-                *guard = proxy.clone();
+                *guard = RelayTarget::Proxy(proxy.clone());
                 return Ok(*port);
             }
         }
@@ -450,17 +458,17 @@ impl ProxyRelayManager {
             .map_err(|e| format!("Gagal membaca port relay proxy lokal: {e}"))?
             .port();
 
-        let shared_upstream = Arc::new(RwLock::new(proxy.clone()));
+        let shared_upstream = Arc::new(RwLock::new(RelayTarget::Proxy(proxy.clone())));
         let reader_ref = Arc::clone(&shared_upstream);
         thread::spawn(move || {
             for incoming in listener.incoming() {
                 if let Ok(stream) = incoming {
-                    let upstream = match reader_ref.read() {
+                    let target_mode = match reader_ref.read() {
                         Ok(g) => g.clone(),
                         Err(_) => continue,
                     };
                     thread::spawn(move || {
-                        let _ = handle_client_connection(stream, upstream);
+                        let _ = handle_client_connection(stream, target_mode);
                     });
                 }
             }
@@ -478,9 +486,38 @@ impl ProxyRelayManager {
         if let Ok(map) = self.relays.lock() {
             if let Some((_, shared)) = map.get(profile_key) {
                 if let Ok(mut guard) = shared.write() {
-                    *guard = proxy.clone();
+                    *guard = RelayTarget::Proxy(proxy.clone());
                 }
             }
+        }
+    }
+
+    pub fn set_profile_relay_direct_if_running(&self, profile_key: &str) {
+        if let Ok(map) = self.relays.lock() {
+            if let Some((_, shared)) = map.get(profile_key) {
+                if let Ok(mut guard) = shared.write() {
+                    *guard = RelayTarget::Direct;
+                }
+            }
+        }
+    }
+
+    pub fn mark_profile_attached(&self, profile_key: &str) {
+        if let Ok(mut set) = self.attached_profiles.lock() {
+            set.insert(profile_key.to_string());
+        }
+    }
+
+    pub fn is_profile_attached(&self, profile_key: &str) -> bool {
+        self.attached_profiles
+            .lock()
+            .map(|set| set.contains(profile_key))
+            .unwrap_or(false)
+    }
+
+    pub fn clear_attached_standard_profiles(&self) {
+        if let Ok(mut set) = self.attached_profiles.lock() {
+            set.retain(|k| !k.starts_with("standard::"));
         }
     }
 
@@ -757,7 +794,7 @@ fn extract_http_target_and_origin_path(
     }
 }
 
-fn handle_client_connection(mut client: TcpStream, upstream: ParsedProxy) -> Result<(), String> {
+fn handle_client_connection(mut client: TcpStream, target_mode: RelayTarget) -> Result<(), String> {
     let _ = client.set_nodelay(true);
     let _ = client.set_read_timeout(Some(Duration::from_secs(15)));
     let _ = client.set_write_timeout(Some(Duration::from_secs(15)));
@@ -789,63 +826,11 @@ fn handle_client_connection(mut client: TcpStream, upstream: ParsedProxy) -> Res
     let raw_headers: Vec<String> = lines.map(|l| l.trim_end_matches('\r').to_string()).collect();
 
     if method.eq_ignore_ascii_case("CONNECT") {
-        let mut server = match upstream.scheme {
-            ProxyScheme::Http | ProxyScheme::Https => {
-                let mut s = match connect_with_timeout(
-                    &upstream.host,
-                    upstream.port,
-                    Duration::from_secs(15),
-                ) {
-                    Ok(s) => s,
-                    Err(e) => {
-                        send_http_error(&mut client, "502 Bad Gateway", &e);
-                        return Err(e);
-                    }
-                };
-                let _ = s.set_read_timeout(Some(Duration::from_secs(15)));
-                let _ = s.set_write_timeout(Some(Duration::from_secs(15)));
-
-                let mut out = format!(
-                    "CONNECT {target} HTTP/1.1\r\nHost: {target}\r\nProxy-Connection: Keep-Alive\r\n"
-                );
-                if let Some(auth) = upstream.basic_auth_header_value() {
-                    out.push_str(&format!("Proxy-Authorization: {auth}\r\n"));
-                }
-                out.push_str("\r\n");
-
-                if let Err(e) = s.write_all(out.as_bytes()) {
-                    send_http_error(&mut client, "502 Bad Gateway", &e.to_string());
-                    return Err(e.to_string());
-                }
-
-                let (up_head, up_rest) = match read_http_head(&mut s) {
-                    Ok(r) => r,
-                    Err(e) => {
-                        send_http_error(&mut client, "502 Bad Gateway", &e);
-                        return Err(e);
-                    }
-                };
-                let code = parse_http_status_code(&up_head).unwrap_or(502);
-                if !(200..300).contains(&code) {
-                    send_http_error(
-                        &mut client,
-                        "502 Bad Gateway",
-                        &format!("Upstream CONNECT returned HTTP {code}"),
-                    );
-                    return Err(format!("Upstream CONNECT returned HTTP {code}"));
-                }
-
-                client
-                    .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
-                    .map_err(|e| e.to_string())?;
-                if !up_rest.is_empty() {
-                    let _ = client.write_all(&up_rest);
-                }
-                s
-            }
-            ProxyScheme::Socks5 => {
+        let mut server = match &target_mode {
+            RelayTarget::Direct => {
                 let (target_host, target_port) = split_connect_target(target)?;
-                let s = match connect_via_socks5(&upstream, &target_host, target_port) {
+                let s = match connect_with_timeout(&target_host, target_port, Duration::from_secs(15))
+                {
                     Ok(s) => s,
                     Err(e) => {
                         send_http_error(&mut client, "502 Bad Gateway", &e);
@@ -857,6 +842,75 @@ fn handle_client_connection(mut client: TcpStream, upstream: ParsedProxy) -> Res
                     .map_err(|e| e.to_string())?;
                 s
             }
+            RelayTarget::Proxy(upstream) => match upstream.scheme {
+                ProxyScheme::Http | ProxyScheme::Https => {
+                    let mut s = match connect_with_timeout(
+                        &upstream.host,
+                        upstream.port,
+                        Duration::from_secs(15),
+                    ) {
+                        Ok(s) => s,
+                        Err(e) => {
+                            send_http_error(&mut client, "502 Bad Gateway", &e);
+                            return Err(e);
+                        }
+                    };
+                    let _ = s.set_read_timeout(Some(Duration::from_secs(15)));
+                    let _ = s.set_write_timeout(Some(Duration::from_secs(15)));
+
+                    let mut out = format!(
+                        "CONNECT {target} HTTP/1.1\r\nHost: {target}\r\nProxy-Connection: Keep-Alive\r\n"
+                    );
+                    if let Some(auth) = upstream.basic_auth_header_value() {
+                        out.push_str(&format!("Proxy-Authorization: {auth}\r\n"));
+                    }
+                    out.push_str("\r\n");
+
+                    if let Err(e) = s.write_all(out.as_bytes()) {
+                        send_http_error(&mut client, "502 Bad Gateway", &e.to_string());
+                        return Err(e.to_string());
+                    }
+
+                    let (up_head, up_rest) = match read_http_head(&mut s) {
+                        Ok(r) => r,
+                        Err(e) => {
+                            send_http_error(&mut client, "502 Bad Gateway", &e);
+                            return Err(e);
+                        }
+                    };
+                    let code = parse_http_status_code(&up_head).unwrap_or(502);
+                    if !(200..300).contains(&code) {
+                        send_http_error(
+                            &mut client,
+                            "502 Bad Gateway",
+                            &format!("Upstream CONNECT returned HTTP {code}"),
+                        );
+                        return Err(format!("Upstream CONNECT returned HTTP {code}"));
+                    }
+
+                    client
+                        .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                        .map_err(|e| e.to_string())?;
+                    if !up_rest.is_empty() {
+                        let _ = client.write_all(&up_rest);
+                    }
+                    s
+                }
+                ProxyScheme::Socks5 => {
+                    let (target_host, target_port) = split_connect_target(target)?;
+                    let s = match connect_via_socks5(upstream, &target_host, target_port) {
+                        Ok(s) => s,
+                        Err(e) => {
+                            send_http_error(&mut client, "502 Bad Gateway", &e);
+                            return Err(e);
+                        }
+                    };
+                    client
+                        .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                        .map_err(|e| e.to_string())?;
+                    s
+                }
+            },
         };
 
         if !leftover.is_empty() {
@@ -871,38 +925,11 @@ fn handle_client_connection(mut client: TcpStream, upstream: ParsedProxy) -> Res
     }
 
     // Plain HTTP request forwarding
-    let mut server = match upstream.scheme {
-        ProxyScheme::Http | ProxyScheme::Https => {
-            let mut s = match connect_with_timeout(
-                &upstream.host,
-                upstream.port,
-                Duration::from_secs(15),
-            ) {
-                Ok(s) => s,
-                Err(e) => {
-                    send_http_error(&mut client, "502 Bad Gateway", &e);
-                    return Err(e);
-                }
-            };
-            let mut out = format!("{method} {target} {version}\r\n");
-            for h in &raw_headers {
-                let lower = h.to_ascii_lowercase();
-                if lower.starts_with("proxy-authorization:") {
-                    continue;
-                }
-                out.push_str(h);
-                out.push_str("\r\n");
-            }
-            if let Some(auth) = upstream.basic_auth_header_value() {
-                out.push_str(&format!("Proxy-Authorization: {auth}\r\n"));
-            }
-            out.push_str("\r\n");
-            s.write_all(out.as_bytes()).map_err(|e| e.to_string())?;
-            s
-        }
-        ProxyScheme::Socks5 => {
-            let (host, port, origin_path) = extract_http_target_and_origin_path(target, &raw_headers)?;
-            let mut s = match connect_via_socks5(&upstream, &host, port) {
+    let mut server = match &target_mode {
+        RelayTarget::Direct => {
+            let (host, port, origin_path) =
+                extract_http_target_and_origin_path(target, &raw_headers)?;
+            let mut s = match connect_with_timeout(&host, port, Duration::from_secs(15)) {
                 Ok(s) => s,
                 Err(e) => {
                     send_http_error(&mut client, "502 Bad Gateway", &e);
@@ -912,7 +939,9 @@ fn handle_client_connection(mut client: TcpStream, upstream: ParsedProxy) -> Res
             let mut out = format!("{method} {origin_path} {version}\r\n");
             for h in &raw_headers {
                 let lower = h.to_ascii_lowercase();
-                if lower.starts_with("proxy-authorization:") || lower.starts_with("proxy-connection:") {
+                if lower.starts_with("proxy-authorization:")
+                    || lower.starts_with("proxy-connection:")
+                {
                     continue;
                 }
                 out.push_str(h);
@@ -922,6 +951,61 @@ fn handle_client_connection(mut client: TcpStream, upstream: ParsedProxy) -> Res
             s.write_all(out.as_bytes()).map_err(|e| e.to_string())?;
             s
         }
+        RelayTarget::Proxy(upstream) => match upstream.scheme {
+            ProxyScheme::Http | ProxyScheme::Https => {
+                let mut s = match connect_with_timeout(
+                    &upstream.host,
+                    upstream.port,
+                    Duration::from_secs(15),
+                ) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        send_http_error(&mut client, "502 Bad Gateway", &e);
+                        return Err(e);
+                    }
+                };
+                let mut out = format!("{method} {target} {version}\r\n");
+                for h in &raw_headers {
+                    let lower = h.to_ascii_lowercase();
+                    if lower.starts_with("proxy-authorization:") {
+                        continue;
+                    }
+                    out.push_str(h);
+                    out.push_str("\r\n");
+                }
+                if let Some(auth) = upstream.basic_auth_header_value() {
+                    out.push_str(&format!("Proxy-Authorization: {auth}\r\n"));
+                }
+                out.push_str("\r\n");
+                s.write_all(out.as_bytes()).map_err(|e| e.to_string())?;
+                s
+            }
+            ProxyScheme::Socks5 => {
+                let (host, port, origin_path) =
+                    extract_http_target_and_origin_path(target, &raw_headers)?;
+                let mut s = match connect_via_socks5(upstream, &host, port) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        send_http_error(&mut client, "502 Bad Gateway", &e);
+                        return Err(e);
+                    }
+                };
+                let mut out = format!("{method} {origin_path} {version}\r\n");
+                for h in &raw_headers {
+                    let lower = h.to_ascii_lowercase();
+                    if lower.starts_with("proxy-authorization:")
+                        || lower.starts_with("proxy-connection:")
+                    {
+                        continue;
+                    }
+                    out.push_str(h);
+                    out.push_str("\r\n");
+                }
+                out.push_str("\r\n");
+                s.write_all(out.as_bytes()).map_err(|e| e.to_string())?;
+                s
+            }
+        },
     };
 
     if !leftover.is_empty() {
@@ -1665,5 +1749,49 @@ mod tests {
 
         h1.join().unwrap();
         h2.join().unwrap();
+    }
+
+    #[test]
+    fn test_profile_relay_direct_passthrough_forwards_http() {
+        let origin = TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin_port = origin.local_addr().unwrap().port();
+        let unused = TcpListener::bind("127.0.0.1:0").unwrap();
+        let dead_port = unused.local_addr().unwrap().port();
+        drop(unused);
+
+        let origin_handle = thread::spawn(move || {
+            let (mut conn, _) = origin.accept().unwrap();
+            let (head, _) = read_http_head(&mut conn).unwrap();
+            let head_str = String::from_utf8_lossy(&head);
+            assert!(head_str.starts_with("GET /ping HTTP/1.1"));
+            assert!(!head_str.to_ascii_lowercase().contains("proxy-authorization:"));
+            conn.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nPONG")
+                .unwrap();
+        });
+
+        let relay = ProxyRelayManager::new();
+        let dummy = parse_proxy_line(&format!("127.0.0.1:{dead_port}:u:p")).unwrap();
+        let relay_port = relay
+            .ensure_profile_relay("standard::ProfileDirectTest", &dummy)
+            .unwrap();
+        relay.set_profile_relay_direct_if_running("standard::ProfileDirectTest");
+
+        let mut client = TcpStream::connect(("127.0.0.1", relay_port)).unwrap();
+        let req = format!(
+            "GET http://127.0.0.1:{origin_port}/ping HTTP/1.1\r\nHost: 127.0.0.1:{origin_port}\r\nProxy-Connection: keep-alive\r\n\r\n"
+        );
+        client.write_all(req.as_bytes()).unwrap();
+        let (resp_head, mut rest) = read_http_head(&mut client).unwrap();
+        assert_eq!(parse_http_status_code(&resp_head), Some(200));
+        while rest.len() < 4 {
+            let mut buf = [0u8; 16];
+            let n = client.read(&mut buf).unwrap();
+            if n == 0 {
+                break;
+            }
+            rest.extend_from_slice(&buf[..n]);
+        }
+        assert_eq!(&rest[..4], b"PONG");
+        origin_handle.join().unwrap();
     }
 }

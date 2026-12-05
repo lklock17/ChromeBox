@@ -62,6 +62,8 @@ const state = {
   userDataDir: "",
   chromeError: null,
   avatars: new Map(),
+  openStandard: new Set(),
+  openCustom: new Set(),
   expandedAccounts: new Set(),
   activeFilter: "all",
   search: "",
@@ -320,7 +322,7 @@ async function loadDashboard(showNotify = false) {
     state.autoLoginJobs = data.autoLoginJobs || [];
     state.proxyConfig = { ...state.proxyConfig, ...(data.proxyConfig || {}) };
     state.activeRelays = data.activeRelays || 0;
-    state.appVersion = data.appVersion || state.appVersion || "1.3.0";
+    state.appVersion = data.appVersion || state.appVersion || "1.3.1";
     state.extensionDir = data.extensionDir || "";
     state.settings = data.settings || state.settings;
     state.chromeExe = data.chromeExe || "";
@@ -350,16 +352,65 @@ async function loadDashboard(showNotify = false) {
     }
 
     loadMissingAvatars();
+    refreshOpenProfiles();
   } catch (err) {
     showToast(`Gagal memuat profil: ${err}`, "error");
   }
 }
 
-async function loadMissingAvatars() {
-  const missing = state.profiles
-    .filter((p) => p.hasAvatar && p.avatarFile && !state.avatars.has(p.directory))
-    .map((p) => ({ directory: p.directory, avatarFile: p.avatarFile }));
+function isItemOpen(item) {
+  if (!item) return false;
+  return item.kind === "custom"
+    ? state.openCustom.has(item.directory)
+    : state.openStandard.has(item.directory);
+}
 
+function renderOpenBadgeHtml(isOpen) {
+  return `<span class="open-pill ${isOpen ? "" : "hidden"}" data-open-badge="1" title="Profil sedang terbuka — klik kartu untuk fokus ke jendela yang sudah ada">Open</span>`;
+}
+
+async function refreshOpenProfiles() {
+  try {
+    const snap = await invoke("get_open_chrome_profiles");
+    state.openStandard = new Set(Array.isArray(snap?.standard) ? snap.standard : []);
+    state.openCustom = new Set(Array.isArray(snap?.custom) ? snap.custom : []);
+
+    const cards = el.profileContainer.querySelectorAll("[data-launch-kind][data-launch-dir]");
+    for (const node of cards) {
+      const kind = node.getAttribute("data-launch-kind");
+      const dir = node.getAttribute("data-launch-dir") || "";
+      const isOpen = kind === "custom" ? state.openCustom.has(dir) : state.openStandard.has(dir);
+      node.classList.toggle("is-open", isOpen);
+      const badge = node.querySelector('[data-open-badge="1"]');
+      if (badge) {
+        badge.classList.toggle("hidden", !isOpen);
+      }
+    }
+  } catch {
+    // Abaikan jika gagal polling window terbuka
+  }
+}
+
+async function loadMissingAvatars() {
+  const stdMissing = state.profiles
+    .filter((p) => p.hasAvatar && p.avatarFile && !state.avatars.has(p.directory))
+    .map((p) => ({
+      key: p.directory,
+      directory: p.directory,
+      avatarFile: p.avatarFile,
+      userDataDir: "",
+    }));
+
+  const customMissing = state.customProfiles
+    .filter((cp) => cp.hasAvatar && cp.avatarFile && !state.avatars.has(cp.id))
+    .map((cp) => ({
+      key: cp.id,
+      directory: cp.chromeDirectory || "Default",
+      avatarFile: cp.avatarFile,
+      userDataDir: cp.userDataDir || "",
+    }));
+
+  const missing = [...stdMissing, ...customMissing];
   if (missing.length === 0) return;
 
   try {
@@ -485,7 +536,9 @@ function getProxySourceSummary() {
 
 function renderChromeStatus() {
   const total = state.profiles.length + state.customProfiles.length;
-  const loggedIn = state.profiles.filter((p) => p.authStatus === "logged_in").length;
+  const loggedIn =
+    state.profiles.filter((p) => p.authStatus === "logged_in").length +
+    state.customProfiles.filter((cp) => cp.authStatus === "logged_in").length;
   el.totalSubtitle.textContent = `${total} profil | ${loggedIn} login`;
 
   if (state.chromeError) {
@@ -683,62 +736,88 @@ function buildDisplayItems() {
     }
   }
 
-  const customItems = state.customProfiles.map((cp) => ({
-    kind: "custom",
-    splitAccount: false,
-    id: cp.id,
-    directory: cp.id,
-    targetEmail: "",
-    targetAuthuser: null,
-    displayName: cp.name,
-    rawName: cp.name,
-    subtext: cp.userDataDir,
-    folderLabel: "Custom",
-    accentColor: "#10B981",
-    authStatus: null,
-    agStatus: "",
-    plan: "",
-    detectedPlan: "",
-    accounts: [],
-    parentAccountCount: 0,
-    pinned: cp.pinned,
-    group: cp.group || "",
-    note: cp.note || "",
-    proxyEnabled: Boolean(cp.proxyEnabled),
-    proxyRaw: cp.proxyRaw || "",
-    activeTime: 0,
-    lastLaunched: cp.lastLaunched || 0,
-    launchCount: cp.launchCount || 0,
-    raw: cp,
-  }));
+  const customItems = state.customProfiles.map((cp) => {
+    const accounts = cp.accounts || [];
+    const primaryAcc = accounts[0] || null;
+    const plan = effectivePlanOf(cp);
+    const agStatus = getProfileAggregateAgStatus({
+      directory: cp.id,
+      email: cp.email || "",
+      accounts,
+    });
+    const agAppealed = isProfileAppealed({
+      directory: cp.id,
+      email: cp.email || "",
+      accounts,
+    });
+    const rawNote = cp.note || "";
+    const isAutoProxyNote =
+      rawNote.startsWith("Proxy: ") &&
+      (cp.userDataDir || "").toLowerCase().includes("proxy_profiles");
+    const cleanNote = isAutoProxyNote ? "" : rawNote;
+    const cleanSubtext =
+      cp.chromeName && cp.chromeName !== cp.name ? `${cp.chromeName} (Custom)` : "Custom";
+
+    return {
+      kind: "custom",
+      splitAccount: false,
+      id: cp.id,
+      directory: cp.id,
+      customUserDataDir: cp.userDataDir || "",
+      targetEmail: primaryAcc ? primaryAcc.email : cp.email || "",
+      targetAuthuser:
+        primaryAcc && primaryAcc.sessionIndex !== null && primaryAcc.sessionIndex !== undefined
+          ? primaryAcc.sessionIndex
+          : 0,
+      displayName: cp.name,
+      rawName: cp.chromeName || cp.name,
+      subtext: cleanSubtext,
+      folderLabel: "Custom",
+      accentColor: cp.accentColor || "#10B981",
+      authStatus: cp.authStatus || "logged_out",
+      agStatus,
+      agAppealed,
+      plan,
+      detectedPlan: cp.detectedPlan || "",
+      accounts,
+      parentAccountCount: accounts.length,
+      pinned: cp.pinned,
+      group: cp.group || "",
+      note: cleanNote,
+      proxyEnabled: Boolean(cp.proxyEnabled),
+      proxyRaw: cp.proxyRaw || "",
+      activeTime: cp.activeTime || 0,
+      lastLaunched: cp.lastLaunched || 0,
+      launchCount: cp.launchCount || 0,
+      raw: cp,
+    };
+  });
 
   return { standardItems, customItems };
 }
 
 function renderSidebarCountsAndGroups() {
   const { standardItems, customItems } = buildDisplayItems();
+  const allItems = [...standardItems, ...customItems];
 
-  const allCount = standardItems.length + customItems.length;
-  const pinnedCount =
-    standardItems.filter((p) => p.pinned).length + customItems.filter((p) => p.pinned).length;
-  const recentCount =
-    standardItems.filter((p) => p.launchCount > 0 || p.activeTime > 0).length +
-    customItems.filter((p) => p.launchCount > 0).length;
+  const allCount = allItems.length;
+  const pinnedCount = allItems.filter((p) => p.pinned).length;
+  const recentCount = allItems.filter((p) => p.launchCount > 0 || p.activeTime > 0).length;
 
-  const withProxyCount =
-    standardItems.filter((i) => i.proxyEnabled).length +
-    customItems.filter((i) => i.proxyEnabled).length;
-  const agActiveCount = standardItems.filter((i) => i.agStatus === "active").length;
-  const agSuspendedCount = standardItems.filter((i) => i.agStatus === "suspended").length;
-  const agUncheckedCount = standardItems.filter(
+  const withProxyCount = allItems.filter((i) => i.proxyEnabled).length;
+  const agActiveCount = allItems.filter((i) => i.agStatus === "active").length;
+  const agSuspendedCount = allItems.filter((i) => i.agStatus === "suspended").length;
+  const agUncheckedCount = allItems.filter(
     (i) => i.authStatus === "logged_in" && i.agStatus !== "active" && i.agStatus !== "suspended"
   ).length;
 
-  const loggedInCount = standardItems.filter((i) => i.authStatus === "logged_in").length;
-  const pausedCount = standardItems.filter((i) => i.authStatus === "paused").length;
-  const loggedOutCount = standardItems.filter((i) => i.authStatus === "logged_out").length;
-  const paidPlanCount = standardItems.filter((i) => isPaidPlan(i.plan)).length;
-  const multiCount = state.profiles.filter((p) => (p.accounts || []).length >= 2).length;
+  const loggedInCount = allItems.filter((i) => i.authStatus === "logged_in").length;
+  const pausedCount = allItems.filter((i) => i.authStatus === "paused").length;
+  const loggedOutCount = allItems.filter((i) => i.authStatus === "logged_out").length;
+  const paidPlanCount = allItems.filter((i) => isPaidPlan(i.plan)).length;
+  const multiCount =
+    state.profiles.filter((p) => (p.accounts || []).length >= 2).length +
+    state.customProfiles.filter((cp) => (cp.accounts || []).length >= 2).length;
 
   el.countAll.textContent = String(allCount);
   el.countPinned.textContent = String(pinnedCount);
@@ -813,23 +892,23 @@ function getCombinedItems() {
   } else if (state.activeFilter === "with_proxy") {
     list = list.filter((i) => i.proxyEnabled);
   } else if (state.activeFilter === "ag_active") {
-    list = standardItems.filter((i) => i.agStatus === "active");
+    list = list.filter((i) => i.agStatus === "active");
   } else if (state.activeFilter === "ag_suspended") {
-    list = standardItems.filter((i) => i.agStatus === "suspended");
+    list = list.filter((i) => i.agStatus === "suspended");
   } else if (state.activeFilter === "ag_unchecked") {
-    list = standardItems.filter(
+    list = list.filter(
       (i) => i.authStatus === "logged_in" && i.agStatus !== "active" && i.agStatus !== "suspended"
     );
   } else if (state.activeFilter === "logged_in") {
-    list = standardItems.filter((i) => i.authStatus === "logged_in");
+    list = list.filter((i) => i.authStatus === "logged_in");
   } else if (state.activeFilter === "paused") {
-    list = standardItems.filter((i) => i.authStatus === "paused");
+    list = list.filter((i) => i.authStatus === "paused");
   } else if (state.activeFilter === "logged_out") {
-    list = standardItems.filter((i) => i.authStatus === "logged_out");
+    list = list.filter((i) => i.authStatus === "logged_out");
   } else if (state.activeFilter === "paid_plan") {
-    list = standardItems.filter((i) => isPaidPlan(i.plan));
+    list = list.filter((i) => isPaidPlan(i.plan));
   } else if (state.activeFilter === "multi_account") {
-    list = standardItems.filter((i) => i.parentAccountCount >= 2);
+    list = list.filter((i) => i.parentAccountCount >= 2);
   } else if (state.activeFilter.startsWith("group:")) {
     const g = state.activeFilter.slice(6).toLowerCase();
     list = list.filter((i) => i.group.toLowerCase() === g);
@@ -924,7 +1003,7 @@ function collectTargetsFromItems(items, onlyUnchecked = false) {
   const seen = new Set();
 
   for (const item of items) {
-    if (item.kind !== "standard") continue;
+    const customDir = item.kind === "custom" ? item.customUserDataDir || "" : "";
     // Skip profiles/accounts that are NOT actively logged in (skip BOTH logged_out and paused)
     if (item.splitAccount) {
       if (item.authStatus !== "logged_in" || !item.targetEmail) continue;
@@ -939,6 +1018,7 @@ function collectTargetsFromItems(items, onlyUnchecked = false) {
         rawProfileName: item.rawName || item.displayName,
         email: item.targetEmail,
         authuser: item.targetAuthuser,
+        customUserDataDir: customDir,
       });
     } else {
       if (item.authStatus !== "logged_in") continue;
@@ -959,6 +1039,7 @@ function collectTargetsFromItems(items, onlyUnchecked = false) {
             email: acc.email,
             authuser:
               acc.sessionIndex !== null && acc.sessionIndex !== undefined ? acc.sessionIndex : idx,
+            customUserDataDir: customDir,
           });
         });
       } else if (item.targetEmail && item.targetEmail.trim() !== "") {
@@ -973,6 +1054,7 @@ function collectTargetsFromItems(items, onlyUnchecked = false) {
           rawProfileName: item.rawName || item.displayName,
           email: item.targetEmail,
           authuser: 0,
+          customUserDataDir: customDir,
         });
       }
     }
@@ -1039,8 +1121,8 @@ function renderContextBanner(visibleCount) {
 }
 
 function renderAvatarHtml(item) {
-  const avatarUrl = item.kind === "standard" ? state.avatars.get(item.directory) : null;
-  const attr = item.kind === "standard" ? `data-avatar-dir="${esc(item.directory)}"` : "";
+  const avatarUrl = state.avatars.get(item.directory) || null;
+  const attr = `data-avatar-dir="${esc(item.directory)}"`;
   const inner = avatarUrl
     ? `<img src="${avatarUrl}" alt="" loading="lazy" />`
     : esc(initialsOf(item.displayName));
@@ -1048,7 +1130,7 @@ function renderAvatarHtml(item) {
 }
 
 function renderAgPillHtml(item) {
-  if (item.kind !== "standard" || item.authStatus === "logged_out") return "";
+  if (item.authStatus === "logged_out") return "";
   if (item.agStatus === "active") {
     return `<button class="ag-pill ag-pill-active" data-action="cycle-ag" data-dir="${esc(item.directory)}" data-email="${esc(item.targetEmail)}" data-current="active" title="Antigravity Aktif (klik untuk ubah status manual)">AG Aktif</button>`;
   }
@@ -1063,10 +1145,6 @@ function renderAgPillHtml(item) {
 }
 
 function renderBadgeStripHtml(item) {
-  if (item.kind !== "standard") {
-    return `<div class="badge-strip"><span class="chip chip-custom">Custom Dir</span></div>`;
-  }
-
   const statusPill = `<span class="auth-pill auth-${esc(item.authStatus)}" title="${esc(authTooltip(item))}">${esc(authLabel(item.authStatus))}</span>`;
   const agPill = renderAgPillHtml(item);
   const planPill = item.plan
@@ -1109,6 +1187,11 @@ function renderAccountItemHtml(directory, profileName, acc, idx, showSplitPhysic
     ? `<button class="acct-mini-btn" data-action="split-physical" data-email="${esc(acc.email)}" title="Pisahkan ${esc(acc.email)} ke profil Chrome baru">${ICONS.split}</button>`
     : "";
 
+  const copyBtn =
+    acc.email && acc.email.trim()
+      ? `<button class="acct-copy-btn" data-action="copy-email" data-email="${esc(acc.email)}" title="Salin ${esc(acc.email)}">${ICONS.copy}</button>`
+      : "";
+
   return `
     <div class="account-item ${isOut ? "acct-item-out" : ""} ${agClass}" title="${esc(titleParts.join(" | "))}">
       <span class="acct-dot ${esc(acc.status)}"></span>
@@ -1124,14 +1207,61 @@ function renderAccountItemHtml(directory, profileName, acc, idx, showSplitPhysic
              </span>`
           : ""
       }
+      ${copyBtn}
     </div>
   `;
 }
 
-function renderAccountsBoxHtml(item, maxCollapsed = 3) {
-  if (item.kind !== "standard") {
-    return "";
+async function copyTextToClipboard(text) {
+  const clean = String(text || "").trim();
+  if (!clean) return false;
+  if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+    try {
+      await navigator.clipboard.writeText(clean);
+      return true;
+    } catch {
+      // Fallback below
+    }
   }
+  try {
+    const ta = document.createElement("textarea");
+    ta.value = clean;
+    ta.setAttribute("readonly", "");
+    ta.style.position = "fixed";
+    ta.style.top = "-9999px";
+    ta.style.left = "-9999px";
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = document.execCommand("copy");
+    ta.remove();
+    return ok;
+  } catch {
+    return false;
+  }
+}
+
+async function handleCopyEmail(email, btnEl) {
+  const clean = String(email || "").trim();
+  if (!clean) return;
+  const ok = await copyTextToClipboard(clean);
+  if (!ok) {
+    showToast("Gagal menyalin email ke clipboard", "error");
+    return;
+  }
+  showToast(`Email disalin: ${clean}`, "success");
+  if (btnEl) {
+    btnEl.classList.add("copied");
+    btnEl.innerHTML = ICONS.check;
+    if (btnEl._copyTimer) clearTimeout(btnEl._copyTimer);
+    btnEl._copyTimer = setTimeout(() => {
+      btnEl.classList.remove("copied");
+      btnEl.innerHTML = ICONS.copy;
+      btnEl._copyTimer = null;
+    }, 1200);
+  }
+}
+
+function renderAccountsBoxHtml(item, maxCollapsed = 3) {
   const accounts = item.accounts || [];
   if (accounts.length === 0) {
     return `<div class="accounts-box"><div class="acct-empty">Tidak ada akun Google login</div></div>`;
@@ -1165,7 +1295,7 @@ function renderActionsHtml(item) {
   const pinTitle = item.pinned ? "Lepas dari Favorit" : "Sematkan ke Favorit";
 
   const scanBtn =
-    item.kind === "standard" && item.authStatus === "logged_in"
+    item.authStatus === "logged_in"
       ? `<button class="card-action-btn" data-action="scan-item" data-id="${esc(item.id)}" title="Cek Antigravity akun login ini">${ICONS.radar}</button>`
       : "";
 
@@ -1237,22 +1367,24 @@ function renderProfiles() {
     el.profileContainer.innerHTML = items
       .map((item) => {
         const groupChip = item.group ? `<span class="chip chip-group">${esc(item.group)}</span>` : "";
-        const folderChip = `<span class="chip ${item.kind === "custom" ? "chip-custom" : ""}">${esc(item.folderLabel)}</span>`;
-        const showSplit = item.parentAccountCount >= 2;
+        const folderChip = `<span class="chip">${esc(item.folderLabel)}</span>`;
+        const showSplit = item.kind === "standard" && item.parentAccountCount >= 2;
         const accountsHtml =
-          item.kind === "standard"
-            ? item.accounts.length > 0
-              ? item.accounts
-                  .map((acc, idx) => renderAccountItemHtml(item.directory, item.displayName, acc, idx, showSplit))
-                  .join("")
-              : `<div class="acct-empty">Tidak ada akun Google login</div>`
-            : `<div class="row-email">${esc(item.subtext)}</div>`;
+          item.accounts.length > 0
+            ? item.accounts
+                .map((acc, idx) => renderAccountItemHtml(item.directory, item.displayName, acc, idx, showSplit))
+                .join("")
+            : `<div class="acct-empty">Tidak ada akun Google login</div>`;
+        const isOpen = isItemOpen(item);
 
         return `
-          <div class="profile-row" style="--card-accent:${esc(item.accentColor)}" data-launch-kind="${item.kind}" data-launch-dir="${esc(item.directory)}" data-launch-slot="${item.splitAccount ? esc(item.targetAuthuser ?? "") : ""}" data-launch-email="${item.splitAccount ? esc(item.targetEmail) : ""}">
+          <div class="profile-row ${isOpen ? "is-open" : ""}" style="--card-accent:${esc(item.accentColor)}" data-launch-kind="${item.kind}" data-launch-dir="${esc(item.directory)}" data-launch-slot="${item.splitAccount ? esc(item.targetAuthuser ?? "") : ""}" data-launch-email="${item.splitAccount ? esc(item.targetEmail) : ""}">
             ${renderAvatarHtml(item)}
             <div class="card-titles">
-              <div class="card-name ${agNameClass(item.agStatus)}">${esc(item.displayName)}</div>
+              <div class="row-name-line">
+                <div class="card-name ${agNameClass(item.agStatus)}">${esc(item.displayName)}</div>
+                ${renderOpenBadgeHtml(isOpen)}
+              </div>
               <div style="margin-top:3px;">${renderBadgeStripHtml(item)}</div>
             </div>
             <div class="row-accounts">${accountsHtml}</div>
@@ -1266,17 +1398,19 @@ function renderProfiles() {
     el.profileContainer.innerHTML = items
       .map((item) => {
         const groupChip = item.group ? `<span class="chip chip-group">${esc(item.group)}</span>` : "";
-        const folderChip = `<span class="chip ${item.kind === "custom" ? "chip-custom" : ""}">${esc(item.folderLabel)}</span>`;
+        const folderChip = `<span class="chip">${esc(item.folderLabel)}</span>`;
         const noteHtml = item.note ? `<div class="card-note">${esc(item.note)}</div>` : "";
+        const isOpen = isItemOpen(item);
 
         return `
-          <div class="profile-card" style="--card-accent:${esc(item.accentColor)}" data-launch-kind="${item.kind}" data-launch-dir="${esc(item.directory)}" data-launch-slot="${item.splitAccount ? esc(item.targetAuthuser ?? "") : ""}" data-launch-email="${item.splitAccount ? esc(item.targetEmail) : ""}">
+          <div class="profile-card ${isOpen ? "is-open" : ""}" style="--card-accent:${esc(item.accentColor)}" data-launch-kind="${item.kind}" data-launch-dir="${esc(item.directory)}" data-launch-slot="${item.splitAccount ? esc(item.targetAuthuser ?? "") : ""}" data-launch-email="${item.splitAccount ? esc(item.targetEmail) : ""}">
             <div class="card-head">
               ${renderAvatarHtml(item)}
               <div class="card-titles">
                 <div class="card-name ${agNameClass(item.agStatus)}">${esc(item.displayName)}</div>
                 <div class="card-sub">${esc(item.subtext)}</div>
               </div>
+              ${renderOpenBadgeHtml(isOpen)}
             </div>
             ${renderBadgeStripHtml(item)}
             ${renderAccountsBoxHtml(item, 3)}
@@ -1292,22 +1426,61 @@ function renderProfiles() {
   }
 }
 
-async function launchItem(kind, directory, incognito = false, splitSlot = "", splitEmail = "") {
-  try {
-    if (kind === "custom") {
-      const target = state.customProfiles.find((p) => p.id === directory);
-      await invoke("launch_custom_profile", { id: directory, incognito, urlOverride: null });
-      showToast(`Membuka ${target ? target.name : "Profil Custom"}${incognito ? " (Incognito)" : ""}...`, "success");
-    } else {
-      const target = state.profiles.find((p) => p.directory === directory);
-      let urlOverride = null;
-      if (splitSlot !== "" && Number(splitSlot) > 0) {
-        urlOverride = `https://www.google.com/?authuser=${encodeURIComponent(splitSlot)}`;
-      }
-      await invoke("launch_chrome_profile", { directory, incognito, urlOverride });
-      const label = splitEmail || (target ? target.alias || target.name : directory);
-      showToast(`Membuka ${label}${incognito ? " (Incognito)" : ""}...`, "success");
+async function handleProxyExtensionConflicts(kind, directory, label, conflicts) {
+  if (!Array.isArray(conflicts) || conflicts.length === 0) return;
+  if (kind === "custom") {
+    showToast(
+      `Ekstensi proxy aktif di ${label}: ${conflicts.join(", ")} — matikan di chrome://extensions agar IP proxy ChromeBox tidak tertimpa`,
+      "error"
+    );
+    return;
+  }
+
+  const list = conflicts.map((c) => `• ${c}`).join("\n");
+  const openExt = window.confirm(
+    `Perhatian: Profil "${label}" memiliki ekstensi proxy/VPN yang masih aktif:\n\n${list}\n\n` +
+      `Di Chrome, ekstensi ini menimpa proxy ChromeBox sehingga IP tidak akan berubah.\n\n` +
+      `Klik OK untuk langsung membuka halaman chrome://extensions di profil ini agar Anda bisa mematikannya.`
+  );
+  if (openExt) {
+    try {
+      await invoke("open_chrome_extensions_page", { directory });
+      showToast("Membuka chrome://extensions — matikan ekstensi proxy lalu refresh cek IP", "info");
+    } catch (extErr) {
+      showToast(String(extErr), "error");
     }
+  }
+}
+
+async function launchItem(kind, directory, incognito = false, splitSlot = "", splitEmail = "") {
+  let urlOverride = null;
+  if (kind !== "custom" && splitSlot !== "" && Number(splitSlot) > 0) {
+    urlOverride = `https://www.google.com/?authuser=${encodeURIComponent(splitSlot)}`;
+  }
+  const stdTarget = kind === "custom" ? null : state.profiles.find((p) => p.directory === directory);
+  const customTarget = kind === "custom" ? state.customProfiles.find((p) => p.id === directory) : null;
+  const label =
+    kind === "custom"
+      ? customTarget?.name || "Profil Custom"
+      : splitEmail || stdTarget?.alias || stdTarget?.name || directory;
+
+  try {
+    const res =
+      kind === "custom"
+        ? await invoke("launch_custom_profile", { id: directory, incognito, urlOverride: null })
+        : await invoke("launch_chrome_profile", { directory, incognito, urlOverride });
+
+    const launchAction = typeof res === "string" ? res : res?.action || "launched";
+    const proxyConflicts = Array.isArray(res?.proxyConflicts) ? res.proxyConflicts : [];
+
+    if (launchAction === "focused") {
+      showToast(`Fokus ke ${label} (sudah terbuka)`, "info");
+      refreshOpenProfiles();
+      await handleProxyExtensionConflicts(kind, directory, label, proxyConflicts);
+      return;
+    }
+
+    showToast(`Membuka ${label}${incognito ? " (Incognito)" : ""}...`, "success");
 
     if (state.settings.minimizeOnLaunch) {
       try {
@@ -1318,8 +1491,41 @@ async function launchItem(kind, directory, incognito = false, splitSlot = "", sp
     }
 
     await loadDashboard(false);
+    setTimeout(() => refreshOpenProfiles(), 1000);
+    setTimeout(() => refreshOpenProfiles(), 2500);
+    await handleProxyExtensionConflicts(kind, directory, label, proxyConflicts);
   } catch (err) {
-    showToast(String(err), "error");
+    const msg = String(err);
+    if (kind !== "custom" && msg.includes("PROFILE_LOCKED_IN_CHROME::")) {
+      const ok = window.confirm(
+        `Profil "${directory}" masih aktif di memori/background Chrome (tanpa proxy) sehingga Chrome mengabaikan setting proxy baru.\n\n` +
+          `Klik OK untuk menutup background Chrome secara aman lalu langsung membuka profil ini dengan IP Proxy (semua akun Google tetap login).`
+      );
+      if (ok) {
+        try {
+          showToast("Menutup background Chrome & membuka profil dengan Proxy...", "info");
+          const restartRes = await invoke("restart_chrome_and_launch_profile", {
+            directory,
+            incognito,
+            urlOverride,
+          });
+          const restartConflicts = Array.isArray(restartRes?.proxyConflicts)
+            ? restartRes.proxyConflicts
+            : [];
+          showToast(`Membuka ${directory} dengan IP Proxy aktif!`, "success");
+          await loadDashboard(false);
+          setTimeout(() => refreshOpenProfiles(), 1000);
+          setTimeout(() => refreshOpenProfiles(), 2500);
+          await handleProxyExtensionConflicts(kind, directory, label, restartConflicts);
+        } catch (restartErr) {
+          showToast(String(restartErr), "error");
+        }
+      } else {
+        showToast("Dibatalkan — tutup Chrome (termasuk background) dulu agar IP proxy aktif.", "info");
+      }
+      return;
+    }
+    showToast(msg, "error");
   }
 }
 
@@ -1407,9 +1613,10 @@ function closeModal() {
 
 function openScanModal() {
   const visibleTargets = collectTargetsFromItems(getCombinedItems(), false);
-  const { standardItems } = buildDisplayItems();
-  const allUnchecked = collectTargetsFromItems(standardItems, true);
-  const allLoggedIn = collectTargetsFromItems(standardItems, false);
+  const { standardItems, customItems } = buildDisplayItems();
+  const allItems = [...standardItems, ...customItems];
+  const allUnchecked = collectTargetsFromItems(allItems, true);
+  const allLoggedIn = collectTargetsFromItems(allItems, false);
   const threads = state.settings.scanThreads || 3;
   const autoAppeal = state.settings.autoSubmitAppeal !== false;
 
@@ -1522,6 +1729,19 @@ function openEditStandardModal(directory) {
           <span class="form-hint">Folder Chrome: ${esc(p.directory)}</span>
         </div>
         <div class="form-field">
+          <label>Plan Google (kosongkan = deteksi otomatis Chrome)</label>
+          <input type="text" name="planOverride" list="customPlanPresets" value="${esc(existing?.planOverride || "")}" placeholder="Otomatis: ${esc(existing?.detectedPlan || "Tidak ada")}" />
+          <datalist id="customPlanPresets">
+            <option value="AI Ultra"></option>
+            <option value="AI Pro"></option>
+            <option value="AI Plus"></option>
+            <option value="Google One"></option>
+            <option value="Workspace"></option>
+            <option value="Student Pro"></option>
+            <option value="Free"></option>
+          </datalist>
+        </div>
+        <div class="form-field">
           <label>Grup / Tag</label>
           <input type="text" name="group" list="groupDatalist" value="${esc(p.group)}" placeholder="Contoh: Kerja, Pribadi, Klien A" />
           <datalist id="groupDatalist">${groupOptions}</datalist>
@@ -1613,7 +1833,9 @@ function openEditStandardModal(directory) {
     e.preventDefault();
     e.stopPropagation();
     const action = btn.getAttribute("data-action");
-    if (action === "cycle-ag") {
+    if (action === "copy-email") {
+      await handleCopyEmail(btn.getAttribute("data-email") || "", btn);
+    } else if (action === "cycle-ag") {
       await cycleAgStatusManual(
         btn.getAttribute("data-dir"),
         btn.getAttribute("data-email") || "",
@@ -1754,6 +1976,19 @@ function openCustomProfileModal(existingId = null) {
           <span class="form-hint">Folder akan dibuat otomatis oleh Chrome jika belum ada.</span>
         </div>
         <div class="form-field">
+          <label>Plan Google (kosongkan = deteksi otomatis Chrome)</label>
+          <input type="text" name="planOverride" list="customPlanPresets" value="${esc(existing?.planOverride || "")}" placeholder="Otomatis: ${esc(existing?.detectedPlan || "Tidak ada")}" />
+          <datalist id="customPlanPresets">
+            <option value="AI Ultra"></option>
+            <option value="AI Pro"></option>
+            <option value="AI Plus"></option>
+            <option value="Google One"></option>
+            <option value="Workspace"></option>
+            <option value="Student Pro"></option>
+            <option value="Free"></option>
+          </datalist>
+        </div>
+        <div class="form-field">
           <label>Grup / Tag</label>
           <input type="text" name="group" list="customGroupList" value="${esc(existing?.group || "")}" placeholder="Opsional" />
           <datalist id="customGroupList">${groupOptions}</datalist>
@@ -1815,6 +2050,7 @@ function openCustomProfileModal(existingId = null) {
           extraArgs: String(fd.get("extraArgs") || ""),
           proxyEnabled: fd.get("proxyEnabled") === "on",
           proxyRaw: String(fd.get("proxyRaw") || "").trim(),
+          planOverride: String(fd.get("planOverride") || "").trim(),
           pinned: fd.get("pinned") === "on",
           lastLaunched: existing?.lastLaunched || 0,
           launchCount: existing?.launchCount || 0,
@@ -3108,7 +3344,9 @@ function bindEvents() {
       const kind = actionBtn.getAttribute("data-kind");
       const id = actionBtn.getAttribute("data-id");
 
-      if (action === "toggle-accounts") {
+      if (action === "copy-email") {
+        await handleCopyEmail(actionBtn.getAttribute("data-email") || "", actionBtn);
+      } else if (action === "toggle-accounts") {
         if (state.expandedAccounts.has(id)) {
           state.expandedAccounts.delete(id);
         } else {
@@ -3127,14 +3365,16 @@ function bindEvents() {
         const slotRaw = actionBtn.getAttribute("data-slot");
         const authuser = slotRaw !== null && slotRaw !== "" ? Number(slotRaw) : 0;
         const prof = state.profiles.find((x) => x.directory === directory);
+        const customProf = prof ? null : state.customProfiles.find((x) => x.id === directory);
         await startScanTargets(
           [
             {
               directory,
               profileName,
-              rawProfileName: prof ? prof.name : profileName,
+              rawProfileName: prof ? prof.name : customProf?.chromeName || customProf?.name || profileName,
               email,
               authuser,
+              customUserDataDir: customProf ? customProf.userDataDir || "" : "",
             },
           ],
           state.settings.scanThreads || 3
@@ -3165,10 +3405,12 @@ function bindEvents() {
         }
         try {
           const enabled = await invoke("toggle_profile_proxy", { kind, id });
-          showToast(
-            enabled ? "Proxy profil AKTIF (Hijau)" : "Proxy profil NONAKTIF (Biru)",
-            "success"
-          );
+          const toastMsg = enabled
+            ? kind === "custom"
+              ? "Proxy profil AKTIF (Hijau)"
+              : "Proxy profil AKTIF (Hijau) — jika jendela profil ini sedang terbuka, tutup & buka lagi dari ChromeBox"
+            : "Proxy profil NONAKTIF (Biru) — koneksi kembali ke IP asli";
+          showToast(toastMsg, "success");
           await loadDashboard(false);
         } catch (err) {
           const msg = String(err);
@@ -3292,6 +3534,13 @@ function bindEvents() {
       renderLoginBar();
     }
   }, 1000);
+
+  window.addEventListener("focus", () => refreshOpenProfiles());
+  setInterval(() => {
+    if (!document.hidden) {
+      refreshOpenProfiles();
+    }
+  }, 2500);
 }
 
 hydrateStaticIcons();

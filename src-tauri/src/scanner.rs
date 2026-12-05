@@ -1,4 +1,4 @@
-use crate::chrome::{resolve_chrome_exe, spawn_standard_profile};
+use crate::chrome::{resolve_chrome_exe, spawn_custom_profile, spawn_standard_profile};
 use crate::store::{ag_status_key, AgStatusRecord, StoreState};
 use crate::uia_scanner::spawn_uia_watcher;
 use serde::{Deserialize, Serialize};
@@ -72,6 +72,8 @@ pub struct ScanTarget {
     pub raw_profile_name: String,
     pub email: String,
     pub authuser: Option<u32>,
+    #[serde(default)]
+    pub custom_user_data_dir: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -85,6 +87,7 @@ pub struct ActiveScanJob {
     pub authuser: Option<u32>,
     pub auto_appeal: bool,
     pub started_at: u64,
+    pub custom_user_data_dir: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -431,6 +434,7 @@ impl ScannerState {
                     authuser: target.authuser,
                     auto_appeal: q.auto_appeal,
                     started_at: now_unix_secs(),
+                    custom_user_data_dir: target.custom_user_data_dir,
                 };
                 q.active_jobs.push(job.clone());
                 to_spawn.push(job);
@@ -466,16 +470,25 @@ impl ScannerState {
                     Some(&job.job_id),
                     job.auto_appeal,
                 );
-                if spawn_standard_profile(
-                    &chrome_exe,
-                    &user_data_override,
-                    &job.directory,
-                    false,
-                    "--force-renderer-accessibility",
-                    &url,
-                )
-                .is_err()
-                {
+                let spawn_res = if !job.custom_user_data_dir.trim().is_empty() {
+                    spawn_custom_profile(
+                        &chrome_exe,
+                        &job.custom_user_data_dir,
+                        false,
+                        "--force-renderer-accessibility",
+                        &url,
+                    )
+                } else {
+                    spawn_standard_profile(
+                        &chrome_exe,
+                        &user_data_override,
+                        &job.directory,
+                        false,
+                        "--force-renderer-accessibility",
+                        &url,
+                    )
+                };
+                if spawn_res.is_err() {
                     scanner.resolve_job(
                         Some(&job.job_id),
                         None,

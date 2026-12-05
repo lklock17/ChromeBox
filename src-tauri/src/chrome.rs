@@ -8,9 +8,24 @@ use std::os::windows::fs::MetadataExt;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::thread;
+use std::time::{Duration, Instant};
+use windows::core::{BOOL, GUID};
+use windows::Win32::Foundation::{HWND, LPARAM, PROPERTYKEY, RPC_E_CHANGED_MODE, S_FALSE, S_OK};
+use windows::Win32::System::Com::StructuredStorage::{PropVariantClear, PROPVARIANT};
+use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+use windows::Win32::System::Variant::{VT_BSTR, VT_LPWSTR};
+use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow};
+use windows::Win32::UI::WindowsAndMessaging::{
+    AllowSetForegroundWindow, BringWindowToTop, EnumWindows, GetClassNameW, GetForegroundWindow,
+    GetWindowTextLengthW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible,
+    SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOW,
+};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+const CHROMEBOX_PROXY_BYPASS_LIST: &str = "localhost;127.0.0.1;<local>";
 
 const MAX_AVATAR_BYTES: u64 = 2 * 1024 * 1024;
 
@@ -731,6 +746,81 @@ pub fn read_chrome_profiles(user_data_dir: &Path) -> Result<Vec<RawChromeProfile
     Ok(profiles)
 }
 
+pub fn read_custom_user_data_primary_profile(user_data_dir: &Path) -> Option<RawChromeProfile> {
+    if !user_data_dir.is_dir() {
+        return None;
+    }
+    if let Ok(mut profiles) = read_chrome_profiles(user_data_dir) {
+        if !profiles.is_empty() {
+            if let Some(pos) = profiles
+                .iter()
+                .position(|p| p.directory.eq_ignore_ascii_case("default"))
+            {
+                return Some(profiles.swap_remove(pos));
+            }
+            return profiles.into_iter().next();
+        }
+    }
+
+    let def_dir = user_data_dir.join("Default");
+    if !def_dir.is_dir() {
+        return None;
+    }
+    let prefs = read_profile_preferences(&def_dir);
+    let primary_pref = prefs.pref_accounts.first();
+    let email = primary_pref
+        .map(|a| a.email.clone())
+        .unwrap_or_default();
+    let gaia_name = primary_pref
+        .map(|a| a.full_name.clone())
+        .unwrap_or_default();
+    let gaia_id = primary_pref
+        .map(|a| a.gaia_id.clone())
+        .unwrap_or_default();
+    let hosted_domain = primary_pref
+        .map(|a| a.hosted_domain.clone())
+        .unwrap_or_default();
+
+    let (accounts, auth_status) =
+        build_accounts_and_auth_status(&gaia_id, &email, &gaia_name, &hosted_domain, &prefs);
+    let effective_email = if !email.is_empty() {
+        email
+    } else {
+        accounts.first().map(|a| a.email.clone()).unwrap_or_default()
+    };
+    let ai_tier = prefs.pref_ai_tier.unwrap_or(0);
+    let any_hd = !hosted_domain.is_empty() || accounts.iter().any(|a| !a.hosted_domain.is_empty());
+    let has_logged_account = auth_status == "logged_in" || auth_status == "paused";
+    let detected_plan = map_ai_tier_to_plan(ai_tier, any_hd, &hosted_domain, has_logged_account);
+
+    let avatar_file = if def_dir.join("Google Profile Picture.png").is_file() {
+        "Google Profile Picture.png".to_string()
+    } else {
+        String::new()
+    };
+    let has_avatar = !avatar_file.is_empty();
+
+    Some(RawChromeProfile {
+        directory: "Default".to_string(),
+        name: "Default".to_string(),
+        gaia_name,
+        email: effective_email,
+        hosted_domain,
+        is_managed: any_hd,
+        is_ephemeral: false,
+        active_time: 0.0,
+        accent_color: fallback_accent_color("Default"),
+        avatar_file,
+        has_avatar,
+        auth_status,
+        signin_pending: prefs.signin_pending || prefs.cached_auth_error,
+        sync_paused: prefs.sync_paused,
+        ai_subscription_tier: ai_tier,
+        detected_plan,
+        accounts,
+    })
+}
+
 fn detect_image_mime(bytes: &[u8]) -> &'static str {
     if bytes.len() >= 8 && bytes.starts_with(&[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]) {
         "image/png"
@@ -743,26 +833,33 @@ fn detect_image_mime(bytes: &[u8]) -> &'static str {
     }
 }
 
+pub fn load_avatar_from_dir(
+    user_data_dir: &Path,
+    profile_dir: &str,
+    avatar_file: &str,
+) -> Option<String> {
+    if avatar_file.is_empty() || profile_dir.is_empty() {
+        return None;
+    }
+    let path = user_data_dir.join(profile_dir).join(avatar_file);
+    let meta = fs::metadata(&path).ok()?;
+    if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_AVATAR_BYTES {
+        return None;
+    }
+    let bytes = fs::read(&path).ok()?;
+    let mime = detect_image_mime(&bytes);
+    let encoded = STANDARD.encode(&bytes);
+    Some(format!("data:{mime};base64,{encoded}"))
+}
+
 pub fn load_avatars_batch(
     user_data_dir: &Path,
     targets: Vec<(String, String)>,
 ) -> HashMap<String, String> {
     let mut map = HashMap::with_capacity(targets.len());
     for (dir, file_name) in targets {
-        if file_name.is_empty() {
-            continue;
-        }
-        let path = user_data_dir.join(&dir).join(&file_name);
-        let Ok(meta) = fs::metadata(&path) else {
-            continue;
-        };
-        if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_AVATAR_BYTES {
-            continue;
-        }
-        if let Ok(bytes) = fs::read(&path) {
-            let mime = detect_image_mime(&bytes);
-            let encoded = STANDARD.encode(&bytes);
-            map.insert(dir, format!("data:{mime};base64,{encoded}"));
+        if let Some(data_url) = load_avatar_from_dir(user_data_dir, &dir, &file_name) {
+            map.insert(dir, data_url);
         }
     }
     map
@@ -1052,185 +1149,568 @@ fn is_valid_profile_dir_name(directory: &str) -> Result<String, String> {
     Ok(dir_clean.to_string())
 }
 
-fn shadow_session_folder_name(profile_dir: &str) -> String {
-    let mut slug: String = profile_dir
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .take(36)
-        .collect();
-    if slug.is_empty() {
-        slug = "profile".to_string();
-    }
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for b in profile_dir.as_bytes() {
-        hash ^= *b as u64;
-        hash = hash.wrapping_mul(0x0100_0000_01b3);
-    }
-    format!("{slug}_{:08x}", (hash & 0xFFFF_FFFF) as u32)
-}
-
-pub fn filter_local_state_for_shadow_profile(json: &mut Value, profile_dir: &str) {
-    let Some(root) = json.as_object_mut() else {
-        return;
-    };
-    let profile_entry = root
-        .entry("profile")
-        .or_insert_with(|| Value::Object(serde_json::Map::new()));
-    if !profile_entry.is_object() {
-        *profile_entry = Value::Object(serde_json::Map::new());
-    }
-    let profile_obj = profile_entry.as_object_mut().expect("object checked");
-
-    let kept_info = profile_obj
-        .get("info_cache")
-        .and_then(Value::as_object)
-        .and_then(|cache| cache.get(profile_dir).cloned());
-
-    let mut new_cache = serde_json::Map::new();
-    if let Some(info) = kept_info {
-        new_cache.insert(profile_dir.to_string(), info);
-    }
-    profile_obj.insert("info_cache".to_string(), Value::Object(new_cache));
-    profile_obj.insert(
-        "profiles_order".to_string(),
-        Value::Array(vec![Value::String(profile_dir.to_string())]),
-    );
-    profile_obj.insert(
-        "last_active_profiles".to_string(),
-        Value::Array(vec![Value::String(profile_dir.to_string())]),
-    );
-    profile_obj.insert(
-        "last_used".to_string(),
-        Value::String(profile_dir.to_string()),
-    );
-}
-
 fn is_reparse_point(path: &Path) -> bool {
     fs::symlink_metadata(path)
         .map(|m| (m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0)
         .unwrap_or(false)
 }
 
-pub fn prepare_shadow_proxy_user_data_dir(
-    shadow_root: &Path,
-    real_user_data_dir: &Path,
-    profile_dir: &str,
-) -> Result<PathBuf, String> {
-    let dir_clean = is_valid_profile_dir_name(profile_dir)?;
-    let shadow_dir = shadow_root.join(shadow_session_folder_name(&dir_clean));
-    fs::create_dir_all(&shadow_dir)
-        .map_err(|e| format!("Gagal membuat folder sesi shadow proxy: {e}"))?;
-
-    let real_profile_path = real_user_data_dir.join(&dir_clean);
-    if !real_profile_path.exists() {
-        fs::create_dir_all(&real_profile_path)
-            .map_err(|e| format!("Gagal membuat folder profil asli '{dir_clean}': {e}"))?;
+fn write_json_atomic(path: &Path, json: &Value) -> Result<(), String> {
+    let serialized = serde_json::to_string(json)
+        .map_err(|e| format!("Gagal serialisasi JSON ({}): {e}", path.display()))?;
+    let tmp_path = path.with_extension("cb.tmp");
+    fs::write(&tmp_path, &serialized)
+        .map_err(|e| format!("Gagal menulis file sementara ({}): {e}", tmp_path.display()))?;
+    if fs::rename(&tmp_path, path).is_err() {
+        let _ = fs::remove_file(&tmp_path);
+        fs::write(path, &serialized)
+            .map_err(|e| format!("Gagal menyimpan file ({}): {e}", path.display()))?;
     }
-
-    let first_run = shadow_dir.join("First Run");
-    if !first_run.exists() {
-        let _ = fs::write(&first_run, b"");
-    }
-
-    let real_local_state = real_user_data_dir.join("Local State");
-    let mut local_state_json = fs::read_to_string(&real_local_state)
-        .ok()
-        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-        .unwrap_or_else(|| Value::Object(serde_json::Map::new()));
-    filter_local_state_for_shadow_profile(&mut local_state_json, &dir_clean);
-
-    let shadow_local_state = shadow_dir.join("Local State");
-    let serialized = serde_json::to_string(&local_state_json)
-        .map_err(|e| format!("Gagal serialisasi shadow Local State: {e}"))?;
-    let tmp_state = shadow_dir.join("Local State.cb.tmp");
-    fs::write(&tmp_state, &serialized)
-        .map_err(|e| format!("Gagal menulis shadow Local State sementara: {e}"))?;
-    if fs::rename(&tmp_state, &shadow_local_state).is_err() {
-        let _ = fs::remove_file(&tmp_state);
-        fs::write(&shadow_local_state, &serialized)
-            .map_err(|e| format!("Gagal menyimpan shadow Local State: {e}"))?;
-    }
-
-    let link_path = shadow_dir.join(&dir_clean);
-    let mut need_create_junction = true;
-    if fs::symlink_metadata(&link_path).is_ok() {
-        if is_reparse_point(&link_path) {
-            if let (Ok(canon_link), Ok(canon_real)) = (
-                fs::canonicalize(&link_path),
-                fs::canonicalize(&real_profile_path),
-            ) {
-                if canon_link == canon_real {
-                    need_create_junction = false;
-                }
-            }
-            if need_create_junction {
-                fs::remove_dir(&link_path).map_err(|e| {
-                    format!("Gagal memperbarui tautan profil proxy '{dir_clean}': {e}")
-                })?;
-            }
-        } else {
-            return Err(format!(
-                "Folder shadow '{dir_clean}' bukan junction — dibatalkan demi keamanan data profil."
-            ));
-        }
-    }
-
-    if need_create_junction {
-        let link_str = link_path.to_string_lossy().to_string();
-        let target_str = real_profile_path.to_string_lossy().to_string();
-        let out = Command::new("cmd.exe")
-            .creation_flags(CREATE_NO_WINDOW)
-            .args(["/C", "mklink", "/J", &link_str, &target_str])
-            .output()
-            .map_err(|e| format!("Gagal menjalankan mklink /J untuk isolasi proxy: {e}"))?;
-        if !out.status.success() || !link_path.exists() {
-            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-            let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            return Err(format!(
-                "Gagal membuat junction proxy untuk '{dir_clean}': {stderr} {stdout}"
-            ));
-        }
-    }
-
-    Ok(shadow_dir)
+    Ok(())
 }
 
-pub fn cleanup_shadow_proxy_dir(shadow_root: &Path, profile_dir: &str) {
-    let Ok(dir_clean) = is_valid_profile_dir_name(profile_dir) else {
+/// Tulis konfigurasi proxy lokal ChromeBox langsung ke `Preferences` profil
+/// agar tetap memakai default `--user-data-dir` (aman untuk App-Bound Encryption v20).
+pub fn set_profile_preferences_proxy(
+    user_data_dir: &Path,
+    profile_dir: &str,
+    local_port: u16,
+) -> Result<(), String> {
+    let dir_clean = is_valid_profile_dir_name(profile_dir)?;
+    let profile_path = user_data_dir.join(&dir_clean);
+    if !profile_path.exists() {
+        fs::create_dir_all(&profile_path)
+            .map_err(|e| format!("Gagal membuat folder profil '{dir_clean}': {e}"))?;
+    }
+
+    let pref_path = profile_path.join("Preferences");
+    let mut json = if pref_path.is_file() {
+        let raw = fs::read_to_string(&pref_path)
+            .map_err(|e| format!("Gagal membaca Preferences profil '{dir_clean}': {e}"))?;
+        serde_json::from_str::<Value>(&raw)
+            .map_err(|e| format!("Format Preferences profil '{dir_clean}' tidak valid: {e}"))?
+    } else {
+        Value::Object(serde_json::Map::new())
+    };
+
+    let Some(root) = json.as_object_mut() else {
+        return Err(format!(
+            "Struktur root Preferences profil '{dir_clean}' bukan objek JSON."
+        ));
+    };
+
+    root.insert(
+        "proxy".to_string(),
+        serde_json::json!({
+            "mode": "fixed_servers",
+            "server": format!("http://127.0.0.1:{local_port}"),
+            "bypass_list": CHROMEBOX_PROXY_BYPASS_LIST
+        }),
+    );
+
+    write_json_atomic(&pref_path, &json)
+}
+
+fn is_chromebox_local_proxy_entry(proxy_val: Option<&Value>) -> bool {
+    let Some(obj) = proxy_val.and_then(Value::as_object) else {
+        return false;
+    };
+    let Some(server) = obj.get("server").and_then(Value::as_str) else {
+        return false;
+    };
+    let s = server.trim();
+    s.starts_with("http://127.0.0.1:") || s.starts_with("127.0.0.1:")
+}
+
+/// Hapus blok `"proxy"` dari `Preferences` hanya jika berasal dari relay lokal ChromeBox (`127.0.0.1:*`).
+pub fn clear_profile_preferences_proxy(
+    user_data_dir: &Path,
+    profile_dir: &str,
+) -> Result<bool, String> {
+    let dir_clean = is_valid_profile_dir_name(profile_dir)?;
+    let pref_path = user_data_dir.join(&dir_clean).join("Preferences");
+    if !pref_path.is_file() {
+        return Ok(false);
+    }
+
+    let raw = fs::read_to_string(&pref_path)
+        .map_err(|e| format!("Gagal membaca Preferences profil '{dir_clean}': {e}"))?;
+    let mut json: Value = serde_json::from_str(&raw)
+        .map_err(|e| format!("Format Preferences profil '{dir_clean}' tidak valid: {e}"))?;
+
+    let Some(root) = json.as_object_mut() else {
+        return Ok(false);
+    };
+    if !is_chromebox_local_proxy_entry(root.get("proxy")) {
+        return Ok(false);
+    }
+
+    root.remove("proxy");
+    write_json_atomic(&pref_path, &json)?;
+    Ok(true)
+}
+
+/// Bersihkan sisa konfigurasi relay lokal ChromeBox di seluruh folder profil standar
+/// agar tidak ada port mati (`127.0.0.1:<port>`) saat ChromeBox ditutup atau dimulai ulang.
+pub fn clear_all_chromebox_profile_proxies(user_data_dir: &Path) {
+    let Ok(entries) = fs::read_dir(user_data_dir) else {
         return;
     };
-    let shadow_dir = shadow_root.join(shadow_session_folder_name(&dir_clean));
-    if !shadow_dir.is_dir() {
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() || !path.join("Preferences").is_file() {
+            continue;
+        }
+        if let Some(name) = entry.file_name().to_str() {
+            let _ = clear_profile_preferences_proxy(user_data_dir, name);
+        }
+    }
+}
+
+/// Hapus aman sisa folder `shadow_proxy_sessions` dari versi lama.
+/// Memutuskan junction NTFS dengan `fs::remove_dir` terlebih dahulu agar profil asli tetap utuh.
+pub fn cleanup_all_shadow_proxy_dirs(shadow_root: &Path) {
+    if !shadow_root.is_dir() {
         return;
     }
 
-    // CRITICAL SAFETY: Unlink any Windows directory junction via fs::remove_dir
-    // BEFORE removing any files/folders inside shadow_dir so the real profile is untouched.
-    if let Ok(entries) = fs::read_dir(&shadow_dir) {
-        for entry in entries.flatten() {
-            let p = entry.path();
-            if is_reparse_point(&p) {
-                if fs::remove_dir(&p).is_err() {
-                    return;
+    if let Ok(subs) = fs::read_dir(shadow_root) {
+        for sub_entry in subs.flatten() {
+            let sub = sub_entry.path();
+            if is_reparse_point(&sub) {
+                let _ = fs::remove_dir(&sub);
+                continue;
+            }
+            if !sub.is_dir() {
+                let _ = fs::remove_file(&sub);
+                continue;
+            }
+
+            if let Ok(items) = fs::read_dir(&sub) {
+                for item in items.flatten() {
+                    let p = item.path();
+                    if is_reparse_point(&p) && fs::remove_dir(&p).is_err() {
+                        break;
+                    }
                 }
+            }
+
+            let still_has_reparse = fs::read_dir(&sub)
+                .ok()
+                .map(|it| it.flatten().any(|e| is_reparse_point(&e.path())))
+                .unwrap_or(true);
+            if !still_has_reparse {
+                let _ = fs::remove_dir_all(&sub);
             }
         }
     }
 
-    let still_has_reparse = fs::read_dir(&shadow_dir)
-        .ok()
-        .map(|it| it.flatten().any(|e| is_reparse_point(&e.path())))
-        .unwrap_or(true);
-    if still_has_reparse {
-        return;
+    if fs::read_dir(shadow_root)
+        .map(|mut it| it.next().is_none())
+        .unwrap_or(false)
+    {
+        let _ = fs::remove_dir(shadow_root);
     }
-    let _ = fs::remove_dir_all(&shadow_dir);
+}
+
+/// Cek apakah profil Chrome sedang di-load di memori Chrome (ditandai file `Network/Cookies` terkunci).
+pub fn is_profile_loaded_in_chrome(user_data_dir: &Path, profile_dir: &str) -> bool {
+    let Ok(dir_clean) = is_valid_profile_dir_name(profile_dir) else {
+        return false;
+    };
+    let cookies_path = user_data_dir
+        .join(&dir_clean)
+        .join("Network")
+        .join("Cookies");
+    if !cookies_path.is_file() {
+        return false;
+    }
+    match fs::OpenOptions::new().read(true).open(&cookies_path) {
+        Ok(_) => false,
+        Err(e) => {
+            e.kind() == std::io::ErrorKind::PermissionDenied || e.raw_os_error() == Some(32)
+        }
+    }
+}
+
+/// Tutup proses Chrome (termasuk mode background) dengan aman sampai file profil tidak lagi terkunci.
+pub fn close_chrome_until_profile_unlocked(
+    user_data_dir: &Path,
+    profile_dir: &str,
+) -> Result<(), String> {
+    if !is_profile_loaded_in_chrome(user_data_dir, profile_dir) {
+        return Ok(());
+    }
+
+    let _ = Command::new("taskkill")
+        .creation_flags(CREATE_NO_WINDOW)
+        .args(["/IM", "chrome.exe"])
+        .output();
+
+    let graceful_deadline = Instant::now() + Duration::from_millis(2500);
+    while Instant::now() < graceful_deadline {
+        if !is_profile_loaded_in_chrome(user_data_dir, profile_dir) {
+            return Ok(());
+        }
+        thread::sleep(Duration::from_millis(200));
+    }
+
+    let _ = Command::new("taskkill")
+        .creation_flags(CREATE_NO_WINDOW)
+        .args(["/F", "/IM", "chrome.exe"])
+        .output();
+
+    let force_deadline = Instant::now() + Duration::from_millis(3000);
+    while Instant::now() < force_deadline {
+        if !is_profile_loaded_in_chrome(user_data_dir, profile_dir) {
+            return Ok(());
+        }
+        thread::sleep(Duration::from_millis(150));
+    }
+
+    Err(format!(
+        "Chrome masih mengunci profil '{profile_dir}'. Tutup Chrome lewat Task Manager lalu coba lagi."
+    ))
+}
+
+/* ---------------- Active Window Detection & Focus via AUMID ---------------- */
+
+const PKEY_APP_USER_MODEL_ID: PROPERTYKEY = PROPERTYKEY {
+    fmtid: GUID::from_u128(0x9F4C2855_9F79_4B39_A8D0_E1D42DE1D5F3),
+    pid: 5,
+};
+
+struct ChromeWindowInfo {
+    hwnd: isize,
+    aumid: String,
+}
+
+fn sanitize_aumid_segment(raw: &str) -> String {
+    raw.chars().filter(|c| c.is_ascii_alphanumeric()).collect()
+}
+
+fn aumid_matches_custom_udd(aumid: &str, custom_udd_dir: &str) -> bool {
+    let trimmed = custom_udd_dir.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let udd_slug = Path::new(trimmed)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .map(sanitize_aumid_segment)
+        .unwrap_or_default();
+    if udd_slug.is_empty() {
+        return false;
+    }
+    let parts: Vec<&str> = aumid.split('.').collect();
+    if parts.len() < 2 || !parts[0].to_ascii_lowercase().starts_with("chrome") {
+        return false;
+    }
+    parts[1..]
+        .iter()
+        .any(|seg| seg.eq_ignore_ascii_case(&udd_slug))
+}
+
+fn aumid_matches_standard_profile(
+    aumid: &str,
+    real_udd: &Path,
+    profile_dir: &str,
+    custom_udds: &[String],
+) -> bool {
+    if custom_udds
+        .iter()
+        .any(|c| aumid_matches_custom_udd(aumid, c))
+    {
+        return false;
+    }
+
+    let parts: Vec<&str> = aumid.split('.').collect();
+    if parts.is_empty() || !parts[0].to_ascii_lowercase().starts_with("chrome") {
+        return false;
+    }
+
+    let udd_slug = real_udd
+        .file_name()
+        .and_then(|s| s.to_str())
+        .map(sanitize_aumid_segment)
+        .unwrap_or_default();
+    let prof_slug = sanitize_aumid_segment(profile_dir);
+    if prof_slug.is_empty() {
+        return false;
+    }
+
+    if profile_dir.eq_ignore_ascii_case("Default") {
+        if parts.len() == 1 {
+            return true;
+        }
+        if parts.len() == 2 {
+            return parts[1].eq_ignore_ascii_case("Default")
+                || (!udd_slug.is_empty() && parts[1].eq_ignore_ascii_case(&udd_slug));
+        }
+        return parts[parts.len() - 1].eq_ignore_ascii_case("Default")
+            && !udd_slug.is_empty()
+            && parts[parts.len() - 2].eq_ignore_ascii_case(&udd_slug);
+    }
+
+    parts.len() >= 2 && parts[parts.len() - 1].eq_ignore_ascii_case(&prof_slug)
+}
+
+struct ComGuard(bool);
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe { CoUninitialize() };
+        }
+    }
+}
+
+unsafe extern "system" fn enum_chrome_windows_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    if !IsWindowVisible(hwnd).as_bool() {
+        return BOOL(1);
+    }
+    let mut cls_buf = [0u16; 128];
+    let cls_len = GetClassNameW(hwnd, &mut cls_buf);
+    if cls_len <= 0 {
+        return BOOL(1);
+    }
+    let cls_name = String::from_utf16_lossy(&cls_buf[..cls_len as usize]);
+    if cls_name != "Chrome_WidgetWin_1" {
+        return BOOL(1);
+    }
+    if GetWindowTextLengthW(hwnd) <= 0 {
+        return BOOL(1);
+    }
+
+    let Ok(store) = SHGetPropertyStoreForWindow::<IPropertyStore>(hwnd) else {
+        return BOOL(1);
+    };
+    let Ok(mut pv): windows::core::Result<PROPVARIANT> = store.GetValue(&PKEY_APP_USER_MODEL_ID)
+    else {
+        return BOOL(1);
+    };
+    let aumid = {
+        let vt = pv.Anonymous.Anonymous.vt;
+        if vt == VT_LPWSTR {
+            let pwsz = pv.Anonymous.Anonymous.Anonymous.pwszVal;
+            if pwsz.is_null() {
+                String::new()
+            } else {
+                pwsz.to_string().unwrap_or_default().trim().to_string()
+            }
+        } else if vt == VT_BSTR {
+            pv.Anonymous
+                .Anonymous
+                .Anonymous
+                .bstrVal
+                .to_string()
+                .trim()
+                .to_string()
+        } else {
+            String::new()
+        }
+    };
+    let _ = PropVariantClear(&mut pv);
+    if !aumid.is_empty() {
+        let out = &mut *(lparam.0 as *mut Vec<ChromeWindowInfo>);
+        out.push(ChromeWindowInfo {
+            hwnd: hwnd.0 as isize,
+            aumid,
+        });
+    }
+    BOOL(1)
+}
+
+fn list_visible_chrome_windows() -> Vec<ChromeWindowInfo> {
+    let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+    let should_uninit = hr == S_OK || hr == S_FALSE;
+    if !should_uninit && hr != RPC_E_CHANGED_MODE {
+        return Vec::new();
+    }
+    let _com = ComGuard(should_uninit);
+
+    let mut windows = Vec::new();
+    let ptr = (&mut windows as *mut Vec<ChromeWindowInfo>) as isize;
+    unsafe {
+        let _ = EnumWindows(Some(enum_chrome_windows_proc), LPARAM(ptr));
+    }
+    windows
+}
+
+fn focus_hwnd(hwnd_raw: isize) -> bool {
+    let hwnd = HWND(hwnd_raw as *mut std::ffi::c_void);
+    unsafe {
+        if !IsWindow(Some(hwnd)).as_bool() {
+            return false;
+        }
+        if IsIconic(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        } else {
+            let _ = ShowWindow(hwnd, SW_SHOW);
+        }
+
+        let mut pid = 0u32;
+        let target_tid = GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid != 0 {
+            let _ = AllowSetForegroundWindow(pid);
+        }
+
+        let _ = BringWindowToTop(hwnd);
+        if SetForegroundWindow(hwnd).as_bool() {
+            return true;
+        }
+
+        let fg = GetForegroundWindow();
+        let fg_tid = if !fg.0.is_null() {
+            GetWindowThreadProcessId(fg, None)
+        } else {
+            0
+        };
+        let cur_tid = GetCurrentThreadId();
+        let attached_fg = fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(cur_tid, fg_tid, true).as_bool();
+        let attached_target =
+            target_tid != 0 && target_tid != cur_tid && AttachThreadInput(cur_tid, target_tid, true).as_bool();
+
+        let _ = BringWindowToTop(hwnd);
+        let _ = SetForegroundWindow(hwnd);
+
+        if attached_target {
+            let _ = AttachThreadInput(cur_tid, target_tid, false);
+        }
+        if attached_fg {
+            let _ = AttachThreadInput(cur_tid, fg_tid, false);
+        }
+        true
+    }
+}
+
+pub fn find_open_chrome_profiles(
+    real_udd: &Path,
+    standard_dirs: &[String],
+    custom_profiles: &[(String, String)],
+) -> (Vec<String>, Vec<String>) {
+    let windows = list_visible_chrome_windows();
+    if windows.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+
+    let custom_udds: Vec<String> = custom_profiles.iter().map(|(_, u)| u.clone()).collect();
+    let mut open_std = Vec::new();
+    let mut seen_std = HashSet::new();
+    let mut open_custom = Vec::new();
+    let mut seen_custom = HashSet::new();
+
+    for win in &windows {
+        for (id, udd) in custom_profiles {
+            if aumid_matches_custom_udd(&win.aumid, udd) && seen_custom.insert(id.clone()) {
+                open_custom.push(id.clone());
+            }
+        }
+        for dir in standard_dirs {
+            if aumid_matches_standard_profile(&win.aumid, real_udd, dir, &custom_udds)
+                && seen_std.insert(dir.clone())
+            {
+                open_std.push(dir.clone());
+            }
+        }
+    }
+
+    (open_std, open_custom)
+}
+
+pub fn focus_existing_standard_profile(
+    real_udd: &Path,
+    profile_dir: &str,
+    custom_udds: &[String],
+) -> bool {
+    let windows = list_visible_chrome_windows();
+    for win in windows {
+        if aumid_matches_standard_profile(&win.aumid, real_udd, profile_dir, custom_udds) {
+            return focus_hwnd(win.hwnd);
+        }
+    }
+    false
+}
+
+pub fn focus_existing_custom_profile(custom_udd_dir: &str) -> bool {
+    let windows = list_visible_chrome_windows();
+    for win in windows {
+        if aumid_matches_custom_udd(&win.aumid, custom_udd_dir) {
+            return focus_hwnd(win.hwnd);
+        }
+    }
+    false
+}
+
+fn is_extension_disabled(entry: &Value) -> bool {
+    if entry.get("state").and_then(Value::as_i64) == Some(0) {
+        return true;
+    }
+    match entry.get("disable_reasons") {
+        Some(Value::Array(arr)) if !arr.is_empty() => true,
+        Some(Value::Number(n)) if n.as_i64().unwrap_or(0) != 0 => true,
+        _ => false,
+    }
+}
+
+/// Deteksi ekstensi Chrome yang masih aktif mengontrol `proxy` (prioritas lebih tinggi dari `Preferences`),
+/// seperti Proxy Switcher & VPN yang bisa menimpa proxy ChromeBox.
+pub fn detect_conflicting_proxy_extensions(user_data_dir: &Path, profile_dir: &str) -> Vec<String> {
+    let Ok(dir_clean) = is_valid_profile_dir_name(profile_dir) else {
+        return Vec::new();
+    };
+    let prof_path = user_data_dir.join(&dir_clean);
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+
+    for file_name in ["Secure Preferences", "Preferences"] {
+        let fp = prof_path.join(file_name);
+        let Ok(raw) = fs::read_to_string(&fp) else {
+            continue;
+        };
+        let Ok(json) = serde_json::from_str::<Value>(&raw) else {
+            continue;
+        };
+        let Some(settings) = json.pointer("/extensions/settings").and_then(Value::as_object) else {
+            continue;
+        };
+
+        for (ext_id, entry) in settings {
+            if seen.contains(ext_id) {
+                continue;
+            }
+            let Some(proxy_obj) = entry.pointer("/preferences/proxy").and_then(Value::as_object) else {
+                continue;
+            };
+            let has_path = entry
+                .get("path")
+                .and_then(Value::as_str)
+                .map(|s| !s.trim().is_empty())
+                .unwrap_or(false);
+            if !has_path || is_extension_disabled(entry) {
+                continue;
+            }
+            seen.insert(ext_id.clone());
+
+            let raw_name = entry
+                .pointer("/manifest/name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            let display_name = if raw_name.is_empty() || raw_name.starts_with("__MSG_") {
+                ext_id.as_str()
+            } else {
+                raw_name
+            };
+            let mode = proxy_obj
+                .get("mode")
+                .and_then(Value::as_str)
+                .unwrap_or("custom");
+            out.push(format!("{display_name} ({mode})"));
+        }
+    }
+
+    out.sort();
+    out
 }
 
 #[cfg(test)]
@@ -1422,54 +1902,168 @@ mod tests {
     }
 
     #[test]
-    fn test_filter_local_state_for_shadow_profile_preserves_os_crypt_and_isolates_profile() {
-        let mut json: Value = serde_json::json!({
-            "os_crypt": {
-                "encrypted_key": "RFBBUElfREVNTw==",
-                "app_bound_encrypted_key": "QVBQX0JPVU5EX0RFTU8=",
-                "audit_enabled": true
-            },
-            "profile": {
-                "info_cache": {
-                    "Default": { "name": "Utama" },
-                    "Profile 176": { "name": "Target Proxy", "user_name": "demo@gmail.com" }
-                },
-                "profiles_order": ["Default", "Profile 176"],
-                "last_active_profiles": ["Default", "Profile 176"],
-                "last_used": "Default"
+    fn test_profile_preferences_proxy_set_and_clear_preserves_other_keys() {
+        let base = std::env::temp_dir().join(format!("cb_test_pref_proxy_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let prof = base.join("Profile 176");
+        fs::create_dir_all(&prof).unwrap();
+        fs::write(
+            prof.join("Preferences"),
+            r#"{"account_info":[{"email":"demo@gmail.com"}],"gaia_cookie":{"last_list_accounts_binary_data":"abc"}}"#,
+        )
+        .unwrap();
+
+        set_profile_preferences_proxy(&base, "Profile 176", 45678).unwrap();
+        let after_set: Value =
+            serde_json::from_str(&fs::read_to_string(prof.join("Preferences")).unwrap()).unwrap();
+        assert_eq!(after_set.pointer("/proxy/mode"), Some(&Value::String("fixed_servers".into())));
+        assert_eq!(
+            after_set.pointer("/proxy/server"),
+            Some(&Value::String("http://127.0.0.1:45678".into()))
+        );
+        assert_eq!(
+            after_set.pointer("/account_info/0/email"),
+            Some(&Value::String("demo@gmail.com".into()))
+        );
+
+        assert!(clear_profile_preferences_proxy(&base, "Profile 176").unwrap());
+        let after_clear: Value =
+            serde_json::from_str(&fs::read_to_string(prof.join("Preferences")).unwrap()).unwrap();
+        assert!(after_clear.get("proxy").is_none());
+        assert_eq!(
+            after_clear.pointer("/gaia_cookie/last_list_accounts_binary_data"),
+            Some(&Value::String("abc".into()))
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_clear_profile_preferences_proxy_ignores_external_proxy() {
+        let base = std::env::temp_dir().join(format!("cb_test_ext_proxy_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let prof = base.join("Profile 99");
+        fs::create_dir_all(&prof).unwrap();
+        fs::write(
+            prof.join("Preferences"),
+            r#"{"proxy":{"mode":"fixed_servers","server":"http://10.0.0.5:8080"}}"#,
+        )
+        .unwrap();
+
+        assert!(!clear_profile_preferences_proxy(&base, "Profile 99").unwrap());
+        let parsed: Value =
+            serde_json::from_str(&fs::read_to_string(prof.join("Preferences")).unwrap()).unwrap();
+        assert_eq!(
+            parsed.pointer("/proxy/server"),
+            Some(&Value::String("http://10.0.0.5:8080".into()))
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_is_profile_loaded_in_chrome_unlocked() {
+        let base = std::env::temp_dir().join(format!("cb_test_unlocked_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let net = base.join("Profile 155").join("Network");
+        fs::create_dir_all(&net).unwrap();
+        fs::write(net.join("Cookies"), b"SQLite format 3\0").unwrap();
+
+        assert!(!is_profile_loaded_in_chrome(&base, "Profile 155"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_aumid_matching_standard_and_custom_profiles() {
+        let real_udd = Path::new(r"C:\Users\demo\AppData\Local\Google\Chrome\User Data");
+        let customs = vec![r"C:\Users\demo\AppData\Roaming\cb_def_aumid_61mudky7".to_string()];
+
+        assert!(aumid_matches_standard_profile("Chrome", real_udd, "Default", &customs));
+        assert!(aumid_matches_standard_profile(
+            "Chrome.UserData.Default",
+            real_udd,
+            "Default",
+            &customs
+        ));
+        assert!(aumid_matches_standard_profile(
+            "Chrome.UserData.Profile155",
+            real_udd,
+            "Profile 155",
+            &customs
+        ));
+        assert!(aumid_matches_standard_profile(
+            "Chrome.Profile155",
+            real_udd,
+            "Profile 155",
+            &customs
+        ));
+        assert!(!aumid_matches_standard_profile(
+            "Chrome.UserData.Profile155",
+            real_udd,
+            "Profile 15",
+            &customs
+        ));
+
+        assert!(aumid_matches_custom_udd(
+            "Chrome.cbdefaumid61mudky7.Default",
+            &customs[0]
+        ));
+        assert!(!aumid_matches_standard_profile(
+            "Chrome.cbdefaumid61mudky7.Default",
+            real_udd,
+            "Default",
+            &customs
+        ));
+    }
+
+    #[test]
+    fn test_detect_conflicting_proxy_extensions() {
+        let base = std::env::temp_dir().join(format!("cb_test_ext_conflict_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let prof = base.join("Profile 130");
+        fs::create_dir_all(&prof).unwrap();
+
+        let sec_prefs = serde_json::json!({
+            "extensions": {
+                "settings": {
+                    "ext_enabled": {
+                        "path": "ext_enabled\\1.0_0",
+                        "disable_reasons": [],
+                        "manifest": { "name": "Proxy Switcher and Manager" },
+                        "preferences": { "proxy": { "mode": "direct" } }
+                    },
+                    "ext_disabled_reason": {
+                        "path": "ext_disabled\\1.0_0",
+                        "disable_reasons": [1],
+                        "manifest": { "name": "Disabled VPN" },
+                        "preferences": { "proxy": { "mode": "fixed_servers" } }
+                    },
+                    "ext_disabled_state": {
+                        "path": "ext_state\\1.0_0",
+                        "state": 0,
+                        "disable_reasons": [],
+                        "manifest": { "name": "Off State VPN" },
+                        "preferences": { "proxy": { "mode": "pac_script" } }
+                    },
+                    "ext_normal": {
+                        "path": "ext_normal\\1.0_0",
+                        "disable_reasons": [],
+                        "manifest": { "name": "Normal Extension" },
+                        "preferences": {}
+                    }
+                }
             }
         });
+        fs::write(
+            prof.join("Secure Preferences"),
+            serde_json::to_string(&sec_prefs).unwrap(),
+        )
+        .unwrap();
 
-        filter_local_state_for_shadow_profile(&mut json, "Profile 176");
+        let found = detect_conflicting_proxy_extensions(&base, "Profile 130");
+        assert_eq!(found, vec!["Proxy Switcher and Manager (direct)".to_string()]);
 
-        assert_eq!(
-            json.pointer("/os_crypt/encrypted_key"),
-            Some(&Value::String("RFBBUElfREVNTw==".to_string()))
-        );
-        assert_eq!(
-            json.pointer("/os_crypt/app_bound_encrypted_key"),
-            Some(&Value::String("QVBQX0JPVU5EX0RFTU8=".to_string()))
-        );
-        assert_eq!(
-            json.pointer("/os_crypt/audit_enabled"),
-            Some(&Value::Bool(true))
-        );
-
-        let cache = json.pointer("/profile/info_cache").unwrap().as_object().unwrap();
-        assert_eq!(cache.len(), 1);
-        assert!(cache.contains_key("Profile 176"));
-        assert!(!cache.contains_key("Default"));
-        assert_eq!(
-            json.pointer("/profile/profiles_order"),
-            Some(&serde_json::json!(["Profile 176"]))
-        );
-        assert_eq!(
-            json.pointer("/profile/last_active_profiles"),
-            Some(&serde_json::json!(["Profile 176"]))
-        );
-        assert_eq!(
-            json.pointer("/profile/last_used"),
-            Some(&serde_json::json!("Profile 176"))
-        );
+        let _ = fs::remove_dir_all(&base);
     }
 }

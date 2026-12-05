@@ -90,6 +90,8 @@ pub struct CustomProfile {
     #[serde(default)]
     pub proxy_raw: String,
     #[serde(default)]
+    pub plan_override: String,
+    #[serde(default)]
     pub pinned: bool,
     #[serde(default)]
     pub last_launched: u64,
