@@ -62,6 +62,10 @@ pub struct ProfileMeta {
     #[serde(default)]
     pub plan_override: String,
     #[serde(default)]
+    pub proxy_enabled: bool,
+    #[serde(default)]
+    pub proxy_raw: String,
+    #[serde(default)]
     pub last_launched: u64,
     #[serde(default)]
     pub launch_count: u32,
@@ -82,11 +86,73 @@ pub struct CustomProfile {
     #[serde(default)]
     pub extra_args: String,
     #[serde(default)]
+    pub proxy_enabled: bool,
+    #[serde(default)]
+    pub proxy_raw: String,
+    #[serde(default)]
     pub pinned: bool,
     #[serde(default)]
     pub last_launched: u64,
     #[serde(default)]
     pub launch_count: u32,
+}
+
+fn default_proxy_source() -> String {
+    "list".to_string()
+}
+
+fn default_flashproxy_protocol() -> String {
+    "http".to_string()
+}
+
+fn default_flashproxy_session() -> String {
+    "rotating".to_string()
+}
+
+fn default_flashproxy_sticky_minutes() -> u32 {
+    30
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProxyConfig {
+    #[serde(default = "default_proxy_source")]
+    pub source: String,
+    #[serde(default)]
+    pub default_enabled: bool,
+    #[serde(default)]
+    pub pool: Vec<String>,
+    #[serde(default)]
+    pub next_index: usize,
+    #[serde(default)]
+    pub flashproxy_api_key: String,
+    #[serde(default)]
+    pub flashproxy_plan_id: String,
+    #[serde(default)]
+    pub flashproxy_country: String,
+    #[serde(default = "default_flashproxy_protocol")]
+    pub flashproxy_protocol: String,
+    #[serde(default = "default_flashproxy_session")]
+    pub flashproxy_session: String,
+    #[serde(default = "default_flashproxy_sticky_minutes")]
+    pub flashproxy_sticky_minutes: u32,
+}
+
+impl Default for ProxyConfig {
+    fn default() -> Self {
+        Self {
+            source: default_proxy_source(),
+            default_enabled: false,
+            pool: Vec::new(),
+            next_index: 0,
+            flashproxy_api_key: String::new(),
+            flashproxy_plan_id: String::new(),
+            flashproxy_country: String::new(),
+            flashproxy_protocol: default_flashproxy_protocol(),
+            flashproxy_session: default_flashproxy_session(),
+            flashproxy_sticky_minutes: default_flashproxy_sticky_minutes(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -144,6 +210,8 @@ pub struct PanelState {
     pub custom_profiles: Vec<CustomProfile>,
     #[serde(default)]
     pub ag_statuses: HashMap<String, AgStatusRecord>,
+    #[serde(default)]
+    pub proxy_config: ProxyConfig,
 }
 
 pub struct StoreState {
@@ -152,6 +220,19 @@ pub struct StoreState {
 }
 
 impl StoreState {
+    pub fn proxy_profiles_root(&self) -> PathBuf {
+        self.path
+            .parent()
+            .unwrap_or_else(|| std::path::Path::new("."))
+            .join("proxy_profiles")
+    }
+
+    pub fn shadow_proxy_root(&self) -> PathBuf {
+        self.path
+            .parent()
+            .unwrap_or_else(|| std::path::Path::new("."))
+            .join("shadow_proxy_sessions")
+    }
     pub fn init(app: &AppHandle) -> Self {
         let base_dir = app
             .path()

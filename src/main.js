@@ -23,6 +23,23 @@ const state = {
     manualFound: 0,
   },
   autoLoginJobs: [],
+  proxyConfig: {
+    source: "list",
+    defaultEnabled: false,
+    pool: [],
+    nextIndex: 0,
+    flashproxyApiKey: "",
+    flashproxyPlanId: "",
+    flashproxyCountry: "",
+    flashproxyProtocol: "http",
+    flashproxySession: "rotating",
+    flashproxyStickyMinutes: 30,
+  },
+  activeRelays: 0,
+  fpCache: {
+    overview: null,
+    locationsByPlan: {},
+  },
   appVersion: "",
   updateInfo: null,
   updateDismissed: false,
@@ -64,6 +81,7 @@ const el = {
   countPinned: document.getElementById("countPinned"),
   countRecent: document.getElementById("countRecent"),
   countCustom: document.getElementById("countCustom"),
+  countWithProxy: document.getElementById("countWithProxy"),
   countAgActive: document.getElementById("countAgActive"),
   countAgSuspended: document.getElementById("countAgSuspended"),
   countAgUnchecked: document.getElementById("countAgUnchecked"),
@@ -300,7 +318,9 @@ async function loadDashboard(showNotify = false) {
     state.agStatuses = data.agStatuses || {};
     state.scanner = data.scanner || state.scanner;
     state.autoLoginJobs = data.autoLoginJobs || [];
-    state.appVersion = data.appVersion || state.appVersion || "1.1.0";
+    state.proxyConfig = { ...state.proxyConfig, ...(data.proxyConfig || {}) };
+    state.activeRelays = data.activeRelays || 0;
+    state.appVersion = data.appVersion || state.appVersion || "1.3.0";
     state.extensionDir = data.extensionDir || "";
     state.settings = data.settings || state.settings;
     state.chromeExe = data.chromeExe || "";
@@ -379,6 +399,88 @@ function syncSplitModeButton() {
   el.btnSplitMode.title = on
     ? "Mode Pisah per Akun AKTIF (klik untuk kembali ke mode profil)"
     : "Pisahkan profil multi-akun menjadi kartu terpisah per akun";
+}
+
+function maskProxyPreview(raw) {
+  const s = String(raw || "").trim();
+  if (!s) return "";
+  let scheme = "http";
+  let rem = s;
+  const schemeIdx = rem.indexOf("://");
+  if (schemeIdx !== -1) {
+    scheme = rem.slice(0, schemeIdx).toLowerCase();
+    rem = rem.slice(schemeIdx + 3).replace(/\/+$/, "");
+  }
+
+  let hostPort = "";
+  let user = "";
+  const atIdx = rem.lastIndexOf("@");
+  if (atIdx !== -1) {
+    const left = rem.slice(0, atIdx);
+    const right = rem.slice(atIdx + 1);
+    if (/:\d+$/.test(right)) {
+      hostPort = right;
+      user = left.split(":")[0] || "";
+    } else {
+      hostPort = left;
+      user = right.split(":")[0] || "";
+    }
+  } else {
+    const bracketMatch = rem.match(/^(\[[^\]]+\]:\d+)(?::([^:]+):.*)?$/);
+    if (bracketMatch) {
+      hostPort = bracketMatch[1];
+      user = bracketMatch[2] || "";
+    } else {
+      const parts = rem.split(":");
+      if (parts.length >= 2) {
+        hostPort = `${parts[0]}:${parts[1]}`;
+        if (parts.length >= 4) {
+          user = parts[2] || "";
+        }
+      } else {
+        hostPort = rem;
+      }
+    }
+  }
+
+  let countryTag = "";
+  const cMatch = user.match(/[-_]country[-_]([A-Za-z]{2,3})/i);
+  if (cMatch) {
+    countryTag = ` (${cMatch[1].toUpperCase()})`;
+  }
+  const protoTag = scheme.startsWith("socks") ? " [SOCKS5]" : "";
+  return `${hostPort}${countryTag}${protoTag}`;
+}
+
+function getNextPoolProxyPreview() {
+  const pool = state.proxyConfig?.pool || [];
+  if (pool.length === 0) return "";
+  const idx = (state.proxyConfig.nextIndex || 0) % pool.length;
+  return pool[idx] || pool[0] || "";
+}
+
+function isProxyConfigured() {
+  const cfg = state.proxyConfig || {};
+  if (cfg.source === "flashproxy_api") {
+    return Boolean((cfg.flashproxyApiKey || "").trim() && (cfg.flashproxyPlanId || "").trim());
+  }
+  return (cfg.pool || []).length > 0;
+}
+
+function getProxySourceSummary() {
+  const cfg = state.proxyConfig || {};
+  if (cfg.source === "flashproxy_api") {
+    if (!cfg.flashproxyApiKey || !cfg.flashproxyPlanId) {
+      return "FlashProxy API belum diatur di Pengaturan";
+    }
+    const cc = cfg.flashproxyCountry ? cfg.flashproxyCountry : "Any";
+    const proto = (cfg.flashproxyProtocol || "http").toUpperCase();
+    return `Auto-generate FlashProxy API (${proto} • ${cc})`;
+  }
+  const len = (cfg.pool || []).length;
+  if (len === 0) return "Daftar Proxy di Pengaturan masih kosong";
+  const next = getNextPoolProxyPreview();
+  return `Otomatis dari Daftar Proxy (${len} tersedia${next ? ` • berikutnya ${maskProxyPreview(next)}` : ""})`;
 }
 
 function renderChromeStatus() {
@@ -535,6 +637,8 @@ function buildDisplayItems() {
           pinned: p.pinned,
           group: p.group || "",
           note: p.note || "",
+          proxyEnabled: Boolean(p.proxyEnabled),
+          proxyRaw: p.proxyRaw || "",
           activeTime: p.activeTime || 0,
           lastLaunched: p.lastLaunched || 0,
           launchCount: p.launchCount || 0,
@@ -569,6 +673,8 @@ function buildDisplayItems() {
         pinned: p.pinned,
         group: p.group || "",
         note: p.note || "",
+        proxyEnabled: Boolean(p.proxyEnabled),
+        proxyRaw: p.proxyRaw || "",
         activeTime: p.activeTime || 0,
         lastLaunched: p.lastLaunched || 0,
         launchCount: p.launchCount || 0,
@@ -598,6 +704,8 @@ function buildDisplayItems() {
     pinned: cp.pinned,
     group: cp.group || "",
     note: cp.note || "",
+    proxyEnabled: Boolean(cp.proxyEnabled),
+    proxyRaw: cp.proxyRaw || "",
     activeTime: 0,
     lastLaunched: cp.lastLaunched || 0,
     launchCount: cp.launchCount || 0,
@@ -617,6 +725,9 @@ function renderSidebarCountsAndGroups() {
     standardItems.filter((p) => p.launchCount > 0 || p.activeTime > 0).length +
     customItems.filter((p) => p.launchCount > 0).length;
 
+  const withProxyCount =
+    standardItems.filter((i) => i.proxyEnabled).length +
+    customItems.filter((i) => i.proxyEnabled).length;
   const agActiveCount = standardItems.filter((i) => i.agStatus === "active").length;
   const agSuspendedCount = standardItems.filter((i) => i.agStatus === "suspended").length;
   const agUncheckedCount = standardItems.filter(
@@ -633,6 +744,7 @@ function renderSidebarCountsAndGroups() {
   el.countPinned.textContent = String(pinnedCount);
   el.countRecent.textContent = String(recentCount);
   el.countCustom.textContent = String(customItems.length);
+  if (el.countWithProxy) el.countWithProxy.textContent = String(withProxyCount);
   el.countAgActive.textContent = String(agActiveCount);
   el.countAgSuspended.textContent = String(agSuspendedCount);
   el.countAgUnchecked.textContent = String(agUncheckedCount);
@@ -698,6 +810,8 @@ function getCombinedItems() {
     list = list.filter((i) => i.launchCount > 0 || i.activeTime > 0);
   } else if (state.activeFilter === "custom") {
     list = customItems;
+  } else if (state.activeFilter === "with_proxy") {
+    list = list.filter((i) => i.proxyEnabled);
   } else if (state.activeFilter === "ag_active") {
     list = standardItems.filter((i) => i.agStatus === "active");
   } else if (state.activeFilter === "ag_suspended") {
@@ -732,6 +846,7 @@ function getCombinedItems() {
         .join(" ");
       const statusText = item.authStatus ? `${item.authStatus} ${authLabel(item.authStatus)}` : "custom";
       const agText = `${item.agStatus} ${agLabel(item.agStatus)} ${item.agStatus === "active" ? "hidup" : ""}`;
+      const proxyText = item.proxyEnabled ? `proxy aktif ${maskProxyPreview(item.proxyRaw)}` : "";
       const hay = [
         item.displayName,
         item.rawName,
@@ -742,6 +857,7 @@ function getCombinedItems() {
         item.plan,
         statusText,
         agText,
+        proxyText,
         accountText,
       ]
         .join(" ")
@@ -1065,8 +1181,15 @@ function renderActionsHtml(item) {
       ? `<button class="card-action-btn danger" data-action="delete-standard" data-id="${esc(item.directory)}" title="Hapus profil Chrome ini">${ICONS.trash}</button>`
       : "";
 
+  const proxyBtn = `<button class="card-action-btn ${item.proxyEnabled ? "proxy-on" : "proxy-off"}" data-action="toggle-proxy" data-kind="${item.kind}" data-id="${esc(item.directory)}" title="${
+    item.proxyEnabled
+      ? `Proxy HIJAU (Aktif${item.proxyRaw ? `: ${maskProxyPreview(item.proxyRaw)}` : ""}) — klik untuk matikan`
+      : "Proxy BIRU (Nonaktif) — klik untuk aktifkan"
+  }">${ICONS.globe}</button>`;
+
   return `
     <div class="card-actions">
+      ${proxyBtn}
       ${scanBtn}
       ${splitBtn}
       <button class="card-action-btn ${pinClass}" data-action="pin" data-kind="${item.kind}" data-id="${esc(item.directory)}" title="${pinTitle}">${pinIcon}</button>
@@ -1269,6 +1392,7 @@ async function openFolder(kind, id) {
 
 /* Modals */
 function openModal(html) {
+  el.modalDialog.classList.remove("modal-dialog-wide");
   el.modalDialog.innerHTML = html;
   el.modalBackdrop.classList.remove("hidden");
   const firstInput = el.modalDialog.querySelector("input, textarea, select");
@@ -1277,6 +1401,7 @@ function openModal(html) {
 
 function closeModal() {
   el.modalBackdrop.classList.add("hidden");
+  el.modalDialog.classList.remove("modal-dialog-wide");
   el.modalDialog.innerHTML = "";
 }
 
@@ -1411,7 +1536,23 @@ function openEditStandardModal(directory) {
         </div>
         <div class="form-field">
           <label>Argumen CLI Chrome Tambahan (opsional)</label>
-          <input type="text" name="extraArgs" value="${esc(p.extraArgs)}" placeholder='--proxy-server="http://127.0.0.1:8080"' />
+          <input type="text" name="extraArgs" value="${esc(p.extraArgs)}" placeholder='--lang=id' />
+        </div>
+        <div class="proxy-inline-card">
+          <div class="proxy-inline-head">
+            <label class="checkbox-row" style="margin:0;">
+              <input type="checkbox" name="proxyEnabled" id="stdProxyEnabled" ${p.proxyEnabled ? "checked" : ""} />
+              <span>Aktifkan Proxy Profil Ini</span>
+            </label>
+            <div style="display:flex;gap:6px;">
+              <button type="button" class="mini-pill-btn gray" id="btnStdPickPoolProxy">Ambil / Generate</button>
+              <button type="button" class="mini-pill-btn green" id="btnStdTestProxy">Tes Proxy</button>
+            </div>
+          </div>
+          <div class="form-field" style="margin-top:8px;">
+            <input type="text" name="proxyRaw" id="stdProxyRaw" value="${esc(p.proxyRaw || "")}" placeholder="Kosongkan = pakai pool, atau host:port:user:pass / socks5://..." />
+            <span class="form-hint" id="stdProxyTestResult">${p.proxyRaw ? `Preview: ${esc(maskProxyPreview(p.proxyRaw))}` : "Mendukung host:port:user:pass, user:pass@host:port, http://, socks5://"}</span>
+          </div>
         </div>
         <label class="checkbox-row">
           <input type="checkbox" name="pinned" ${p.pinned ? "checked" : ""} />
@@ -1442,6 +1583,8 @@ function openEditStandardModal(directory) {
   document.getElementById("btnModalDeleteProfile")?.addEventListener("click", () => {
     openDeleteProfileConfirmModal(directory);
   });
+
+  bindProfileProxyTestButtons("stdProxyEnabled", "stdProxyRaw", "stdProxyTestResult", "btnStdPickPoolProxy", "btnStdTestProxy");
 
   el.modalDialog.querySelectorAll("[data-modal-ag]").forEach((btn) => {
     btn.addEventListener("click", async () => {
@@ -1518,6 +1661,8 @@ function openEditStandardModal(directory) {
           startupUrl: String(fd.get("startupUrl") || ""),
           extraArgs: String(fd.get("extraArgs") || ""),
           planOverride: String(fd.get("planOverride") || ""),
+          proxyEnabled: fd.get("proxyEnabled") === "on",
+          proxyRaw: String(fd.get("proxyRaw") || "").trim(),
           pinned: fd.get("pinned") === "on",
         },
       });
@@ -1623,7 +1768,23 @@ function openCustomProfileModal(existingId = null) {
         </div>
         <div class="form-field">
           <label>Argumen CLI Tambahan (opsional)</label>
-          <input type="text" name="extraArgs" value="${esc(existing?.extraArgs || "")}" placeholder='--proxy-server="socks5://127.0.0.1:1080"' />
+          <input type="text" name="extraArgs" value="${esc(existing?.extraArgs || "")}" placeholder='--lang=id' />
+        </div>
+        <div class="proxy-inline-card">
+          <div class="proxy-inline-head">
+            <label class="checkbox-row" style="margin:0;">
+              <input type="checkbox" name="proxyEnabled" id="customProxyEnabled" ${existing?.proxyEnabled ? "checked" : ""} />
+              <span>Aktifkan Proxy Profil Ini</span>
+            </label>
+            <div style="display:flex;gap:6px;">
+              <button type="button" class="mini-pill-btn gray" id="btnCustomPickPoolProxy">Ambil / Generate</button>
+              <button type="button" class="mini-pill-btn green" id="btnCustomTestProxy">Tes Proxy</button>
+            </div>
+          </div>
+          <div class="form-field" style="margin-top:8px;">
+            <input type="text" name="proxyRaw" id="customProxyRaw" value="${esc(existing?.proxyRaw || "")}" placeholder="Kosongkan = pakai pool, atau host:port:user:pass / socks5://..." />
+            <span class="form-hint" id="customProxyTestResult">${existing?.proxyRaw ? `Preview: ${esc(maskProxyPreview(existing.proxyRaw))}` : "Mendukung host:port:user:pass, user:pass@host:port, http://, socks5://"}</span>
+          </div>
         </div>
         <label class="checkbox-row">
           <input type="checkbox" name="pinned" ${existing?.pinned ? "checked" : ""} />
@@ -1636,6 +1797,8 @@ function openCustomProfileModal(existingId = null) {
       </div>
     </form>
   `);
+
+  bindProfileProxyTestButtons("customProxyEnabled", "customProxyRaw", "customProxyTestResult", "btnCustomPickPoolProxy", "btnCustomTestProxy");
 
   document.getElementById("formCustomProfile").addEventListener("submit", async (e) => {
     e.preventDefault();
@@ -1650,6 +1813,8 @@ function openCustomProfileModal(existingId = null) {
           note: String(fd.get("note") || ""),
           startupUrl: String(fd.get("startupUrl") || ""),
           extraArgs: String(fd.get("extraArgs") || ""),
+          proxyEnabled: fd.get("proxyEnabled") === "on",
+          proxyRaw: String(fd.get("proxyRaw") || "").trim(),
           pinned: fd.get("pinned") === "on",
           lastLaunched: existing?.lastLaunched || 0,
           launchCount: existing?.launchCount || 0,
@@ -1762,7 +1927,131 @@ function detectAccountInputPreview(raw) {
   };
 }
 
+function bindProfileProxyTestButtons(enabledId, rawId, resultId, pickBtnId, testBtnId) {
+  const chkEl = document.getElementById(enabledId);
+  const rawEl = document.getElementById(rawId);
+  const resEl = document.getElementById(resultId);
+  const pickBtn = document.getElementById(pickBtnId);
+  const testBtn = document.getElementById(testBtnId);
+
+  rawEl?.addEventListener("input", () => {
+    const val = rawEl.value.trim();
+    if (!resEl) return;
+    resEl.style.color = "";
+    resEl.textContent = val
+      ? `Preview: ${maskProxyPreview(val)}`
+      : "Mendukung host:port:user:pass, user:pass@host:port, http://, socks5://";
+  });
+
+  pickBtn?.addEventListener("click", async () => {
+    const cfg = state.proxyConfig || {};
+    if (cfg.source === "flashproxy_api") {
+      if (!cfg.flashproxyApiKey || !cfg.flashproxyPlanId) {
+        showToast("Atur API Key & Plan FlashProxy di Pengaturan → Proxy terlebih dahulu", "error");
+        return;
+      }
+      pickBtn.disabled = true;
+      const prev = pickBtn.textContent;
+      pickBtn.textContent = "Generating...";
+      try {
+        const format = cfg.flashproxyProtocol === "socks5" ? "url" : "hostport";
+        let proxies = [];
+        try {
+          proxies = await invoke("flashproxy_generate", {
+            apiKey: cfg.flashproxyApiKey,
+            planId: cfg.flashproxyPlanId,
+            count: 1,
+            country: cfg.flashproxyCountry || "",
+            session: cfg.flashproxySession || "rotating",
+            stickyMinutes: cfg.flashproxyStickyMinutes || 30,
+            protocol: cfg.flashproxyProtocol || "http",
+            format,
+          });
+        } catch (genErr) {
+          proxies = await invoke("flashproxy_fixed_ips", {
+            apiKey: cfg.flashproxyApiKey,
+            planId: cfg.flashproxyPlanId,
+            protocol: cfg.flashproxyProtocol || "http",
+            limit: 1,
+          }).catch(() => {
+            throw genErr;
+          });
+        }
+        if (proxies && proxies.length > 0 && rawEl) {
+          rawEl.value = proxies[0];
+          rawEl.dispatchEvent(new Event("input"));
+          if (chkEl) chkEl.checked = true;
+          showToast("Proxy baru berhasil di-generate dari FlashProxy API", "success");
+        }
+      } catch (err) {
+        showToast(String(err), "error");
+      } finally {
+        pickBtn.disabled = false;
+        pickBtn.textContent = prev;
+      }
+      return;
+    }
+
+    const pool = cfg.pool || [];
+    if (pool.length === 0) {
+      showToast("Daftar proxy di Pengaturan masih kosong.", "error");
+      return;
+    }
+    const idx = (cfg.nextIndex || 0) % pool.length;
+    const chosen = pool[idx];
+    state.proxyConfig.nextIndex = (idx + 1) % pool.length;
+    if (rawEl) {
+      rawEl.value = chosen;
+      rawEl.dispatchEvent(new Event("input"));
+    }
+    if (chkEl) chkEl.checked = true;
+  });
+
+  testBtn?.addEventListener("click", async () => {
+    const raw = (rawEl?.value || "").trim() || getNextPoolProxyPreview();
+    if (!raw) {
+      showToast("Masukkan alamat proxy terlebih dahulu atau isi daftar pool", "error");
+      return;
+    }
+    testBtn.disabled = true;
+    const prevText = testBtn.textContent;
+    testBtn.textContent = "Mengetes...";
+    if (resEl) {
+      resEl.style.color = "#93c5fd";
+      resEl.textContent = "Menghubungi proxy & mengecek IP keluar...";
+    }
+    try {
+      const r = await invoke("test_proxy", { proxyRaw: raw });
+      if (r.ok) {
+        const loc = [r.city, r.country || r.countryCode].filter(Boolean).join(", ");
+        const isp = r.isp ? ` • ${r.isp}` : "";
+        if (resEl) {
+          resEl.style.color = "#4ade80";
+          resEl.textContent = `OK: IP ${r.ip}${loc ? ` (${loc})` : ""}${isp} • ${r.latencyMs}ms`;
+        }
+      } else {
+        if (resEl) {
+          resEl.style.color = "#fca5a5";
+          resEl.textContent = `Gagal: ${r.error || "Tidak terhubung"}`;
+        }
+      }
+    } catch (err) {
+      if (resEl) {
+        resEl.style.color = "#fca5a5";
+        resEl.textContent = `Error: ${err}`;
+      }
+    } finally {
+      testBtn.disabled = false;
+      testBtn.textContent = prevText;
+    }
+  });
+}
+
 function openNewChromeProfileModal() {
+  const configured = isProxyConfigured();
+  const defaultUseProxy = Boolean(state.proxyConfig?.defaultEnabled && configured);
+  const sourceSummary = getProxySourceSummary();
+
   openModal(`
     <div class="modal-header">
       <h2>Buat Profil Chrome Baru</h2>
@@ -1788,12 +2077,34 @@ function openNewChromeProfileModal() {
         <div class="form-field">
           <label>Nama Folder Profil (opsional)</label>
           <input type="text" name="folderName" id="newProfileFolderInput" placeholder="Kosongkan untuk otomatis (Profile N berikutnya)" />
-          <span class="form-hint">Chrome akan langsung terbuka dengan profil baru.</span>
+        </div>
+        <div class="proxy-inline-card">
+          <div class="proxy-inline-head">
+            <label class="checkbox-row" style="margin:0;">
+              <input type="checkbox" id="newProfileUseProxy" ${defaultUseProxy ? "checked" : ""} />
+              <span>Gunakan Proxy (terisolasi per profil)</span>
+            </label>
+            <button type="button" class="mini-pill-btn gray" id="btnNewProfileOpenSettingsProxy">Atur di Pengaturan</button>
+          </div>
+          <div id="newProfileProxyBody" class="${defaultUseProxy ? "" : "hidden"}" style="margin-top:8px;display:flex;flex-direction:column;gap:8px;">
+            <div class="mode-preview-pill mode-email" style="margin-top:0;">${esc(sourceSummary)}</div>
+            <input
+              type="text"
+              id="newProfileProxyOverride"
+              autocomplete="off"
+              spellcheck="false"
+              placeholder="Opsional: isi proxy manual untuk profil ini saja, atau kosongkan = pakai Pengaturan"
+            />
+            <span class="form-hint">Jika memakai FlashProxy API di Pengaturan, proxy akan otomatis di-generate saat profil dibuat.</span>
+          </div>
         </div>
       </div>
-      <div class="modal-footer">
-        <button type="button" class="btn-secondary" data-close-modal>Batal</button>
-        <button type="submit" id="btnSubmitNewProfile" class="btn-primary">Buat dan Buka Chrome</button>
+      <div class="modal-footer modal-footer-split">
+        <button type="button" id="btnCreateGmailProfile" class="btn-gmail" title="Buat profil baru dan langsung buka halaman daftar Gmail">${ICONS.mailPlus}<span>Create Gmail</span></button>
+        <div style="display:flex;gap:8px;">
+          <button type="button" class="btn-secondary" data-close-modal>Batal</button>
+          <button type="submit" id="btnSubmitNewProfile" class="btn-primary">Buat dan Buka Chrome</button>
+        </div>
       </div>
     </form>
   `);
@@ -1802,6 +2113,20 @@ function openNewChromeProfileModal() {
   const folderInput = document.getElementById("newProfileFolderInput");
   const modeHint = document.getElementById("newProfileModeHint");
   const submitBtn = document.getElementById("btnSubmitNewProfile");
+  const useProxyChk = document.getElementById("newProfileUseProxy");
+  const proxyBody = document.getElementById("newProfileProxyBody");
+  const proxyOverrideInput = document.getElementById("newProfileProxyOverride");
+  const createGmailBtn = document.getElementById("btnCreateGmailProfile");
+
+  const syncProxySection = () => {
+    proxyBody.classList.toggle("hidden", !Boolean(useProxyChk.checked));
+  };
+  useProxyChk.addEventListener("change", syncProxySection);
+  syncProxySection();
+
+  document.getElementById("btnNewProfileOpenSettingsProxy")?.addEventListener("click", () => {
+    openSettingsModal("proxy");
+  });
 
   const updatePreview = () => {
     const rawAcc = accInput.value.trim();
@@ -1817,71 +2142,267 @@ function openNewChromeProfileModal() {
   accInput.addEventListener("input", updatePreview);
   folderInput.addEventListener("input", updatePreview);
 
-  document.getElementById("formNewChromeProfile").addEventListener("submit", async (e) => {
-    e.preventDefault();
-    const fd = new FormData(e.target);
-    const folderName = String(fd.get("folderName") || "").trim();
-    const accountInput = String(fd.get("accountInput") || "").trim();
+  const submitNewProfile = async (createGmail = false) => {
+    const folderName = folderInput.value.trim();
+    const accountInput = accInput.value.trim();
+    const useProxy = Boolean(useProxyChk.checked);
+    const proxyOverride = useProxy ? proxyOverrideInput.value.trim() : "";
+
+    if (useProxy && !proxyOverride && !isProxyConfigured()) {
+      const msg =
+        state.proxyConfig?.source === "flashproxy_api"
+          ? "API Key & Plan FlashProxy belum diatur di Pengaturan → Proxy"
+          : "Daftar proxy di Pengaturan masih kosong. Isi daftar proxy atau pilih FlashProxy API.";
+      showToast(msg, "error");
+      openSettingsModal("proxy");
+      return;
+    }
+
+    submitBtn.disabled = true;
+    createGmailBtn.disabled = true;
+    if (useProxy && !proxyOverride && state.proxyConfig?.source === "flashproxy_api") {
+      showToast("Meng-generate proxy dari FlashProxy API...", "info");
+    }
     try {
       const res = await invoke("create_new_chrome_profile", {
         folderName: folderName || null,
-        accountInput: accountInput || null,
+        accountInput: createGmail ? null : accountInput || null,
+        useProxy,
+        proxyOverride: proxyOverride || null,
+        createGmail,
       });
       closeModal();
-      if (res && res.mode === "auto_login") {
-        showToast(`Profil "${res.directory}" dibuat — memulai auto-login Gmail (${res.email})...`, "success");
+      const proxySuffix = res?.proxyLabel ? ` [Proxy: ${res.proxyLabel}]` : "";
+      if (res && res.mode === "create_gmail") {
+        showToast(`Profil "${res.directory}" dibuka ke halaman Daftar Gmail${proxySuffix}`, "success");
+        await loadDashboard(false);
+      } else if (res && res.mode === "auto_login") {
+        showToast(`Profil "${res.directory}" dibuat — memulai auto-login Gmail (${res.email})${proxySuffix}...`, "success");
         await loadDashboard(false);
       } else if (res && res.mode === "email_only") {
-        showToast(`Profil "${res.directory}" (${res.email}) dibuka di Chrome tanpa auto-login`, "success");
-        setTimeout(() => loadDashboard(false), 2000);
+        showToast(`Profil "${res.directory}" (${res.email}) dibuka di Chrome${proxySuffix}`, "success");
+        setTimeout(() => loadDashboard(false), 1800);
       } else {
         const dir = typeof res === "string" ? res : res?.directory || "";
-        showToast(`Profil "${dir}" dibuka di Chrome`, "success");
-        setTimeout(() => loadDashboard(false), 2000);
+        showToast(`Profil "${dir}" dibuka di Chrome${proxySuffix}`, "success");
+        setTimeout(() => loadDashboard(false), 1800);
       }
     } catch (err) {
+      submitBtn.disabled = false;
+      createGmailBtn.disabled = false;
       showToast(String(err), "error");
     }
+  };
+
+  createGmailBtn.addEventListener("click", () => submitNewProfile(true));
+  document.getElementById("formNewChromeProfile").addEventListener("submit", (e) => {
+    e.preventDefault();
+    submitNewProfile(false);
   });
 }
 
-function openSettingsModal() {
+function openSettingsModal(initialTab = "general") {
+  let activeTab = initialTab === "proxy" ? "proxy" : "general";
+  const cfg = state.proxyConfig || {};
+  let activeSource = cfg.source === "flashproxy_api" ? "flashproxy_api" : "list";
+  const initialPoolText = (cfg.pool || []).join("\n");
+  const initialPoolCount = (cfg.pool || []).length;
+  let currentOverview = state.fpCache?.overview || null;
+
+  const formatBytesGb = (bytes) => {
+    if (!bytes || bytes <= 0) return "0 GB";
+    return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+  };
+
+  const renderFpOverviewHtml = () => {
+    if (!currentOverview) return "";
+    const plans = currentOverview.plans || [];
+    return `<div class="fp-stats-row">
+      <span>Saldo: <strong style="color:#4ade80;">$${Number(currentOverview.balanceUsd || 0).toFixed(2)} ${esc(currentOverview.currency || "USD")}</strong></span>
+      <span>Plan aktif: <strong>${plans.length}</strong></span>
+      ${currentOverview.permissions?.length ? `<span>Izin: <code>${esc(currentOverview.permissions.join(", "))}</code></span>` : ""}
+    </div>`;
+  };
+
+  const renderPlanOptionsHtml = (selectedPlanId) => {
+    const plans = currentOverview?.plans || [];
+    if (plans.length > 0) {
+      return plans
+        .map((pl) => {
+          const usage = pl.maxBytes > 0 ? ` (${formatBytesGb(pl.usedBytes)} / ${formatBytesGb(pl.maxBytes)})` : "";
+          return `<option value="${esc(pl.planId)}" ${pl.planId === selectedPlanId ? "selected" : ""}>${esc(pl.name || pl.product)} — ${esc(pl.planId)}${esc(usage)}</option>`;
+        })
+        .join("");
+    }
+    return `<option value="${esc(selectedPlanId || "")}">${selectedPlanId ? esc(selectedPlanId) : "-- Klik Hubungkan untuk memuat plan --"}</option>`;
+  };
+
+  const renderCountryControlHtml = (selectedPlanId, selectedCountry) => {
+    const locObj = selectedPlanId ? state.fpCache.locationsByPlan[selectedPlanId] : null;
+    const countries = locObj?.countries || [];
+    if (countries.length > 0) {
+      return `<select id="fpCountryInput" class="select-control" style="width:100%;height:34px;">
+        <option value="">Any Country (Semua)</option>
+        ${countries
+          .map((c) => `<option value="${esc(c.code)}" ${selectedCountry === c.code ? "selected" : ""}>${esc(c.code)} — ${esc(c.name)}</option>`)
+          .join("")}
+      </select>`;
+    }
+    return `<input type="text" id="fpCountryInput" value="${esc(selectedCountry || "")}" placeholder="Kosong = Any, atau ID / US / SG" />`;
+  };
+
+  const selectedPlanInit = cfg.flashproxyPlanId || currentOverview?.plans?.[0]?.planId || "";
+
   openModal(`
     <div class="modal-header">
       <h2>Pengaturan ChromeBox</h2>
       <button class="icon-btn-sm" data-close-modal>${ICONS.close}</button>
     </div>
+    <div class="modal-tabs">
+      <button type="button" class="modal-tab-btn ${activeTab === "general" ? "active" : ""}" data-settings-tab="general">
+        ${ICONS.settings}<span>Umum</span>
+      </button>
+      <button type="button" class="modal-tab-btn ${activeTab === "proxy" ? "active" : ""}" data-settings-tab="proxy">
+        ${ICONS.globe}<span>Proxy &amp; API</span>
+      </button>
+    </div>
     <form id="formSettings">
       <div class="modal-body">
-        <label class="checkbox-row">
-          <input type="checkbox" name="minimizeOnLaunch" ${state.settings.minimizeOnLaunch ? "checked" : ""} />
-          <span>Minimize panel otomatis setelah klik buka profil</span>
-        </label>
-        <label class="checkbox-row">
-          <input type="checkbox" name="splitMultiAccounts" ${state.settings.splitMultiAccounts ? "checked" : ""} />
-          <span>Mode Pisah per Akun (tampilkan 1 kartu per akun Google pada profil multi-akun)</span>
-        </label>
-        <label class="checkbox-row">
-          <input type="checkbox" name="autoSubmitAppeal" ${state.settings.autoSubmitAppeal !== false ? "checked" : ""} />
-          <span>Auto centang ToS &amp; klik Submit Appeal saat scan menemukan akun suspend</span>
-        </label>
-        <label class="checkbox-row">
-          <input type="checkbox" name="autoCheckUpdates" ${state.settings.autoCheckUpdates !== false ? "checked" : ""} />
-          <span>Cek pembaruan otomatis dari GitHub saat ChromeBox dibuka</span>
-        </label>
-        <div class="form-field">
-          <label>Default Thread Scan Antigravity (1 - 5)</label>
-          <input type="text" name="scanThreads" value="${esc(state.settings.scanThreads || 3)}" />
+        <div id="settingsTabGeneral" class="${activeTab === "general" ? "" : "hidden"}" style="display:flex;flex-direction:column;gap:12px;">
+          <label class="checkbox-row">
+            <input type="checkbox" name="minimizeOnLaunch" ${state.settings.minimizeOnLaunch ? "checked" : ""} />
+            <span>Minimize panel otomatis setelah klik buka profil</span>
+          </label>
+          <label class="checkbox-row">
+            <input type="checkbox" name="splitMultiAccounts" ${state.settings.splitMultiAccounts ? "checked" : ""} />
+            <span>Mode Pisah per Akun (tampilkan 1 kartu per akun Google pada profil multi-akun)</span>
+          </label>
+          <label class="checkbox-row">
+            <input type="checkbox" name="autoSubmitAppeal" ${state.settings.autoSubmitAppeal !== false ? "checked" : ""} />
+            <span>Auto centang ToS &amp; klik Submit Appeal saat scan menemukan akun suspend</span>
+          </label>
+          <label class="checkbox-row">
+            <input type="checkbox" name="autoCheckUpdates" ${state.settings.autoCheckUpdates !== false ? "checked" : ""} />
+            <span>Cek pembaruan otomatis dari GitHub saat ChromeBox dibuka</span>
+          </label>
+          <div class="form-field">
+            <label>Default Thread Scan Antigravity (1 - 5)</label>
+            <input type="text" name="scanThreads" value="${esc(state.settings.scanThreads || 3)}" />
+          </div>
+          <div class="form-field">
+            <label>Path chrome.exe (opsional, kosongkan = deteksi otomatis)</label>
+            <input type="text" name="chromeExeOverride" value="${esc(state.settings.chromeExeOverride)}" placeholder="${esc(state.chromeExe || "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe")}" />
+            <span class="form-hint">Terdeteksi: ${esc(state.chromeExe || "Tidak ditemukan")}</span>
+          </div>
+          <div class="form-field">
+            <label>Folder User Data Chrome (opsional, kosongkan = bawaan Windows)</label>
+            <input type="text" name="userDataDirOverride" value="${esc(state.settings.userDataDirOverride)}" placeholder="${esc(state.userDataDir || "%LOCALAPPDATA%\\Google\\Chrome\\User Data")}" />
+            <span class="form-hint">Terdeteksi: ${esc(state.userDataDir || "Tidak ditemukan")}</span>
+          </div>
         </div>
-        <div class="form-field">
-          <label>Path chrome.exe (opsional, kosongkan = deteksi otomatis)</label>
-          <input type="text" name="chromeExeOverride" value="${esc(state.settings.chromeExeOverride)}" placeholder="${esc(state.chromeExe || "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe")}" />
-          <span class="form-hint">Terdeteksi: ${esc(state.chromeExe || "Tidak ditemukan")}</span>
-        </div>
-        <div class="form-field">
-          <label>Folder User Data Chrome (opsional, kosongkan = bawaan Windows)</label>
-          <input type="text" name="userDataDirOverride" value="${esc(state.settings.userDataDirOverride)}" placeholder="${esc(state.userDataDir || "%LOCALAPPDATA%\\Google\\Chrome\\User Data")}" />
-          <span class="form-hint">Terdeteksi: ${esc(state.userDataDir || "Tidak ditemukan")}</span>
+
+        <div id="settingsTabProxy" class="${activeTab === "proxy" ? "" : "hidden"}" style="display:flex;flex-direction:column;gap:12px;">
+          <div class="form-field">
+            <label>Sumber Proxy saat ikon dunia diklik / buat profil pakai proxy</label>
+            <div class="proxy-source-cards">
+              <label class="proxy-source-card ${activeSource === "list" ? "selected" : ""}">
+                <input type="radio" name="proxySourceMode" value="list" ${activeSource === "list" ? "checked" : ""} />
+                <div>
+                  <strong>Daftar Proxy (List)</strong>
+                  <div class="form-hint">Ambil bergiliran dari daftar proxy manual</div>
+                </div>
+              </label>
+              <label class="proxy-source-card ${activeSource === "flashproxy_api" ? "selected" : ""}">
+                <input type="radio" name="proxySourceMode" value="flashproxy_api" ${activeSource === "flashproxy_api" ? "checked" : ""} />
+                <div>
+                  <strong>FlashProxy API (Auto-Generate)</strong>
+                  <div class="form-hint">Generate otomatis via API saat ikon dunia dinyalakan</div>
+                </div>
+              </label>
+            </div>
+          </div>
+
+          <div id="proxySourceListPanel" class="${activeSource === "list" ? "" : "hidden"}" style="display:flex;flex-direction:column;gap:8px;">
+            <div class="form-field">
+              <div style="display:flex;justify-content:space-between;align-items:center;">
+                <label>Daftar Proxy List (<span id="proxyLineCountLbl">${initialPoolCount}</span> baris)</label>
+                <div style="display:flex;gap:6px;">
+                  <button type="button" class="mini-pill-btn gray" id="btnPoolDedupe">Hapus Duplikat</button>
+                  <button type="button" class="mini-pill-btn gray" id="btnPoolClear">Kosongkan</button>
+                  <button type="button" class="mini-pill-btn green" id="btnTestPoolProxy">Tes Baris #1</button>
+                </div>
+              </div>
+              <textarea
+                id="proxyPoolTextarea"
+                class="proxy-textarea"
+                rows="6"
+                spellcheck="false"
+                placeholder="Paste 1 proxy per baris dalam format apa saja:&#10;host:port:username:password&#10;username:password@host:port&#10;http://user:pass@host:port&#10;socks5://user:pass@host:port&#10;host:port"
+              >${esc(initialPoolText)}</textarea>
+              <span class="form-hint">Mendukung semua format (<code>host:port:user:pass</code>, <code>user:pass@host:port</code>, <code>http://</code>, <code>https://</code>, <code>socks5://</code>, <code>host:port</code>).</span>
+            </div>
+            <div id="proxyPoolTestBox" class="proxy-test-box hidden"></div>
+          </div>
+
+          <div id="proxySourceApiPanel" class="${activeSource === "flashproxy_api" ? "" : "hidden"}" style="display:flex;flex-direction:column;gap:10px;">
+            <div class="form-field">
+              <label>FlashProxy API Key (<code>fpk_live_...</code>)</label>
+              <div style="display:flex;gap:6px;">
+                <input
+                  type="password"
+                  id="fpApiKeyInput"
+                  value="${esc(cfg.flashproxyApiKey || "")}"
+                  autocomplete="off"
+                  spellcheck="false"
+                  placeholder="fpk_live_..."
+                  style="flex:1;"
+                />
+                <button type="button" class="btn-secondary" id="btnFpToggleKey">Lihat</button>
+                <button type="button" class="btn-primary" id="btnFpConnect">Hubungkan</button>
+              </div>
+              <span class="form-hint">Saat ikon dunia (Biru → Hijau) diklik pada kartu profil, ChromeBox otomatis memanggil API untuk generate 1 proxy baru.</span>
+            </div>
+
+            <div id="fpOverviewBox" class="fp-overview-box ${currentOverview ? "" : "hidden"}">${renderFpOverviewHtml()}</div>
+
+            <div class="flashproxy-grid">
+              <div class="form-field">
+                <label>Plan Aktif</label>
+                <select id="fpPlanSelect" class="select-control" style="width:100%;height:34px;">${renderPlanOptionsHtml(selectedPlanInit)}</select>
+              </div>
+              <div class="form-field">
+                <label>Negara (Country)</label>
+                <div id="fpCountryWrap">${renderCountryControlHtml(selectedPlanInit, cfg.flashproxyCountry || "")}</div>
+              </div>
+              <div class="form-field">
+                <label>Protokol</label>
+                <select id="fpProtocolSelect" class="select-control" style="width:100%;height:34px;">
+                  <option value="http" ${cfg.flashproxyProtocol !== "socks5" ? "selected" : ""}>HTTP</option>
+                  <option value="socks5" ${cfg.flashproxyProtocol === "socks5" ? "selected" : ""}>SOCKS5</option>
+                </select>
+              </div>
+              <div class="form-field">
+                <label>Tipe Session</label>
+                <select id="fpSessionSelect" class="select-control" style="width:100%;height:34px;">
+                  <option value="rotating" ${cfg.flashproxySession !== "sticky" ? "selected" : ""}>Rotating</option>
+                  <option value="sticky" ${cfg.flashproxySession === "sticky" ? "selected" : ""}>Sticky</option>
+                </select>
+              </div>
+              <div class="form-field">
+                <label>Durasi Sticky (menit)</label>
+                <input type="text" id="fpStickyMinInput" value="${esc(cfg.flashproxyStickyMinutes || 30)}" ${cfg.flashproxySession === "sticky" ? "" : "disabled"} />
+              </div>
+              <div class="form-field" style="justify-content:flex-end;">
+                <button type="button" class="btn-secondary" id="btnFpTestAutoGen" style="height:34px;">${ICONS.zap}<span>Tes Generate &amp; Cek IP</span></button>
+              </div>
+            </div>
+            <div id="fpApiTestBox" class="proxy-test-box hidden"></div>
+          </div>
+
+          <label class="checkbox-row">
+            <input type="checkbox" id="proxyDefaultEnabledChk" ${cfg.defaultEnabled ? "checked" : ""} />
+            <span>Otomatis centang "Gunakan Proxy" saat membuat profil baru</span>
+          </label>
         </div>
       </div>
       <div class="modal-footer modal-footer-split">
@@ -1894,6 +2415,251 @@ function openSettingsModal() {
     </form>
   `);
 
+  const syncModalWidth = () => {
+    el.modalDialog.classList.toggle("modal-dialog-wide", activeTab === "proxy");
+  };
+  syncModalWidth();
+
+  const tabGeneralEl = document.getElementById("settingsTabGeneral");
+  const tabProxyEl = document.getElementById("settingsTabProxy");
+  document.querySelectorAll("[data-settings-tab]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      activeTab = btn.getAttribute("data-settings-tab");
+      document.querySelectorAll("[data-settings-tab]").forEach((b) => {
+        b.classList.toggle("active", b.getAttribute("data-settings-tab") === activeTab);
+      });
+      tabGeneralEl.classList.toggle("hidden", activeTab !== "general");
+      tabProxyEl.classList.toggle("hidden", activeTab !== "proxy");
+      syncModalWidth();
+    });
+  });
+
+  const listPanel = document.getElementById("proxySourceListPanel");
+  const apiPanel = document.getElementById("proxySourceApiPanel");
+  document.querySelectorAll('input[name="proxySourceMode"]').forEach((radio) => {
+    radio.addEventListener("change", () => {
+      activeSource = radio.value === "flashproxy_api" ? "flashproxy_api" : "list";
+      document.querySelectorAll(".proxy-source-card").forEach((c) => {
+        const inp = c.querySelector("input");
+        c.classList.toggle("selected", Boolean(inp?.checked));
+      });
+      listPanel.classList.toggle("hidden", activeSource !== "list");
+      apiPanel.classList.toggle("hidden", activeSource !== "flashproxy_api");
+    });
+  });
+
+  const poolTextarea = document.getElementById("proxyPoolTextarea");
+  const lineCountLbl = document.getElementById("proxyLineCountLbl");
+  poolTextarea?.addEventListener("input", () => {
+    const cnt = poolTextarea.value
+      .split(/\r?\n/)
+      .map((s) => s.trim())
+      .filter((s) => s && !s.startsWith("#")).length;
+    if (lineCountLbl) lineCountLbl.textContent = String(cnt);
+  });
+
+  document.getElementById("btnPoolDedupe")?.addEventListener("click", () => {
+    const seen = new Set();
+    const lines = (poolTextarea?.value || "")
+      .split(/\r?\n/)
+      .map((s) => s.trim())
+      .filter((s) => s && !s.startsWith("#"))
+      .filter((s) => {
+        if (seen.has(s)) return false;
+        seen.add(s);
+        return true;
+      });
+    if (poolTextarea) {
+      poolTextarea.value = lines.join("\n");
+      poolTextarea.dispatchEvent(new Event("input"));
+    }
+    showToast(`Daftar dirapikan (${lines.length} proxy unik)`, "success");
+  });
+
+  document.getElementById("btnPoolClear")?.addEventListener("click", () => {
+    if (poolTextarea) {
+      poolTextarea.value = "";
+      poolTextarea.dispatchEvent(new Event("input"));
+    }
+  });
+
+  document.getElementById("btnTestPoolProxy")?.addEventListener("click", async () => {
+    const lines = (poolTextarea?.value || "")
+      .split(/\r?\n/)
+      .map((s) => s.trim())
+      .filter((s) => s && !s.startsWith("#"));
+    if (lines.length === 0) {
+      showToast("Isi minimal 1 baris proxy terlebih dahulu untuk dites", "error");
+      return;
+    }
+    const btn = document.getElementById("btnTestPoolProxy");
+    const box = document.getElementById("proxyPoolTestBox");
+    btn.disabled = true;
+    btn.textContent = "Mengetes...";
+    box.className = "proxy-test-box";
+    box.textContent = `Menguji ${maskProxyPreview(lines[0])}...`;
+    try {
+      const res = await invoke("test_proxy", { proxyRaw: lines[0] });
+      if (res.ok) {
+        const loc = [res.city, res.country || res.countryCode].filter(Boolean).join(", ");
+        box.className = "proxy-test-box ok";
+        box.innerHTML = `<strong>Terhubung!</strong> ${esc(res.maskedProxy)} → IP <code>${esc(res.ip)}</code>${loc ? ` (${esc(loc)})` : ""}${res.isp ? ` • ${esc(res.isp)}` : ""} • <strong>${res.latencyMs}ms</strong>`;
+      } else {
+        box.className = "proxy-test-box err";
+        box.textContent = `Gagal (${res.maskedProxy}): ${res.error || "Tidak terhubung"}`;
+      }
+    } catch (err) {
+      box.className = "proxy-test-box err";
+      box.textContent = `Error: ${err}`;
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "Tes Baris #1";
+    }
+  });
+
+  document.getElementById("btnFpToggleKey")?.addEventListener("click", () => {
+    const inp = document.getElementById("fpApiKeyInput");
+    const btn = document.getElementById("btnFpToggleKey");
+    if (!inp || !btn) return;
+    if (inp.type === "password") {
+      inp.type = "text";
+      btn.textContent = "Sembunyikan";
+    } else {
+      inp.type = "password";
+      btn.textContent = "Lihat";
+    }
+  });
+
+  document.getElementById("fpSessionSelect")?.addEventListener("change", (e) => {
+    const stickyInp = document.getElementById("fpStickyMinInput");
+    if (stickyInp) stickyInp.disabled = e.target.value !== "sticky";
+  });
+
+  const planSelectEl = document.getElementById("fpPlanSelect");
+  const countryWrapEl = document.getElementById("fpCountryWrap");
+  const overviewBoxEl = document.getElementById("fpOverviewBox");
+
+  planSelectEl?.addEventListener("change", async (e) => {
+    const planId = e.target.value.trim();
+    const apiKey = document.getElementById("fpApiKeyInput")?.value.trim() || "";
+    const curCountry = document.getElementById("fpCountryInput")?.value.trim().toUpperCase() || "";
+    if (planId && apiKey && !state.fpCache.locationsByPlan[planId]) {
+      try {
+        const locs = await invoke("flashproxy_locations", { apiKey, planId });
+        state.fpCache.locationsByPlan[planId] = locs;
+      } catch {
+        // Optional
+      }
+    }
+    countryWrapEl.innerHTML = renderCountryControlHtml(planId, curCountry);
+  });
+
+  document.getElementById("btnFpConnect")?.addEventListener("click", async () => {
+    const apiKey = document.getElementById("fpApiKeyInput")?.value.trim() || "";
+    if (!apiKey) {
+      showToast("Masukkan API Key FlashProxy terlebih dahulu", "error");
+      return;
+    }
+    const btn = document.getElementById("btnFpConnect");
+    btn.disabled = true;
+    btn.textContent = "Menghubungkan...";
+    try {
+      const overview = await invoke("flashproxy_overview", { apiKey });
+      currentOverview = overview;
+      state.fpCache.overview = overview;
+      overviewBoxEl.innerHTML = renderFpOverviewHtml();
+      overviewBoxEl.classList.remove("hidden");
+
+      const currentPlan = planSelectEl.value.trim();
+      const chosenPlan =
+        overview.plans?.some((p) => p.planId === currentPlan)
+          ? currentPlan
+          : overview.plans?.[0]?.planId || currentPlan;
+      planSelectEl.innerHTML = renderPlanOptionsHtml(chosenPlan);
+      planSelectEl.value = chosenPlan;
+
+      const curCountry = document.getElementById("fpCountryInput")?.value.trim().toUpperCase() || "";
+      if (chosenPlan) {
+        try {
+          const locs = await invoke("flashproxy_locations", { apiKey, planId: chosenPlan });
+          state.fpCache.locationsByPlan[chosenPlan] = locs;
+        } catch {
+          // Optional
+        }
+      }
+      countryWrapEl.innerHTML = renderCountryControlHtml(chosenPlan, curCountry);
+      showToast(`FlashProxy terhubung! Saldo $${Number(overview.balanceUsd || 0).toFixed(2)}`, "success");
+    } catch (err) {
+      showToast(String(err), "error");
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "Hubungkan";
+    }
+  });
+
+  document.getElementById("btnFpTestAutoGen")?.addEventListener("click", async () => {
+    const apiKey = document.getElementById("fpApiKeyInput")?.value.trim() || "";
+    const planId = planSelectEl?.value.trim() || "";
+    if (!apiKey || !planId) {
+      showToast("Isi API Key & pilih Plan FlashProxy terlebih dahulu", "error");
+      return;
+    }
+    const country = document.getElementById("fpCountryInput")?.value.trim().toUpperCase() || "";
+    const protocol = document.getElementById("fpProtocolSelect")?.value || "http";
+    const session = document.getElementById("fpSessionSelect")?.value || "rotating";
+    const stickyMinutes = Math.max(1, Math.min(120, Number(document.getElementById("fpStickyMinInput")?.value) || 30));
+    const format = protocol === "socks5" ? "url" : "hostport";
+
+    const btn = document.getElementById("btnFpTestAutoGen");
+    const box = document.getElementById("fpApiTestBox");
+    btn.disabled = true;
+    btn.textContent = "Menguji...";
+    box.className = "proxy-test-box";
+    box.textContent = "Meng-generate 1 proxy dari FlashProxy API dan mengetes koneksi...";
+    try {
+      let proxies = [];
+      try {
+        proxies = await invoke("flashproxy_generate", {
+          apiKey,
+          planId,
+          count: 1,
+          country,
+          session,
+          stickyMinutes,
+          protocol,
+          format,
+        });
+      } catch (genErr) {
+        proxies = await invoke("flashproxy_fixed_ips", {
+          apiKey,
+          planId,
+          protocol,
+          limit: 1,
+        }).catch(() => {
+          throw genErr;
+        });
+      }
+      if (!proxies || proxies.length === 0) {
+        throw new Error("FlashProxy API tidak mengembalikan proxy");
+      }
+      const res = await invoke("test_proxy", { proxyRaw: proxies[0] });
+      if (res.ok) {
+        const loc = [res.city, res.country || res.countryCode].filter(Boolean).join(", ");
+        box.className = "proxy-test-box ok";
+        box.innerHTML = `<strong>Auto-Generate OK!</strong> ${esc(res.maskedProxy)} → IP <code>${esc(res.ip)}</code>${loc ? ` (${esc(loc)})` : ""} • <strong>${res.latencyMs}ms</strong>`;
+      } else {
+        box.className = "proxy-test-box err";
+        box.textContent = `Generate OK (${res.maskedProxy}), tapi tes koneksi gagal: ${res.error || "Timeout"}`;
+      }
+    } catch (err) {
+      box.className = "proxy-test-box err";
+      box.textContent = `Gagal: ${err}`;
+    } finally {
+      btn.disabled = false;
+      btn.innerHTML = `${ICONS.zap}<span>Tes Generate &amp; Cek IP</span>`;
+    }
+  });
+
   document.getElementById("btnSettingsCheckUpdate")?.addEventListener("click", async () => {
     await checkForUpdates(true);
   });
@@ -1902,7 +2668,7 @@ function openSettingsModal() {
     e.preventDefault();
     const fd = new FormData(e.target);
     const parsedThreads = Math.min(5, Math.max(1, Number(fd.get("scanThreads")) || 3));
-    const updated = {
+    const updatedSettings = {
       ...state.settings,
       minimizeOnLaunch: fd.get("minimizeOnLaunch") === "on",
       splitMultiAccounts: fd.get("splitMultiAccounts") === "on",
@@ -1912,11 +2678,31 @@ function openSettingsModal() {
       chromeExeOverride: String(fd.get("chromeExeOverride") || "").trim(),
       userDataDirOverride: String(fd.get("userDataDirOverride") || "").trim(),
     };
+
+    const poolLines = (poolTextarea?.value || "")
+      .split(/\r?\n/)
+      .map((s) => s.trim())
+      .filter((s) => s && !s.startsWith("#"));
+    const updatedProxyConfig = {
+      ...state.proxyConfig,
+      source: activeSource,
+      defaultEnabled: Boolean(document.getElementById("proxyDefaultEnabledChk")?.checked),
+      pool: poolLines,
+      flashproxyApiKey: document.getElementById("fpApiKeyInput")?.value.trim() || "",
+      flashproxyPlanId: planSelectEl?.value.trim() || "",
+      flashproxyCountry: document.getElementById("fpCountryInput")?.value.trim().toUpperCase() || "",
+      flashproxyProtocol: document.getElementById("fpProtocolSelect")?.value || "http",
+      flashproxySession: document.getElementById("fpSessionSelect")?.value || "rotating",
+      flashproxyStickyMinutes: Math.max(1, Math.min(120, Number(document.getElementById("fpStickyMinInput")?.value) || 30)),
+    };
+
     try {
-      await invoke("update_settings", { settings: updated });
+      const savedProxy = await invoke("save_proxy_config", { config: updatedProxyConfig });
+      await invoke("update_settings", { settings: updatedSettings });
+      state.proxyConfig = { ...state.proxyConfig, ...savedProxy };
       state.avatars.clear();
       closeModal();
-      showToast("Pengaturan disimpan", "success");
+      showToast("Pengaturan ChromeBox & Proxy disimpan", "success");
       await loadDashboard(false);
     } catch (err) {
       showToast(String(err), "error");
@@ -2184,7 +2970,7 @@ function bindEvents() {
 
   el.btnAddGroup.addEventListener("click", openAddGroupModal);
   el.btnNewProfile.addEventListener("click", openNewChromeProfileModal);
-  el.btnSettings.addEventListener("click", openSettingsModal);
+  el.btnSettings.addEventListener("click", () => openSettingsModal("general"));
   el.btnCheckUpdate?.addEventListener("click", () => {
     if (state.updateInfo && state.updateInfo.hasUpdate) {
       openUpdateModal(state.updateInfo);
@@ -2368,6 +3154,37 @@ function bindEvents() {
         } catch (err) {
           showToast(String(err), "error");
         }
+      } else if (action === "toggle-proxy") {
+        if (actionBtn.classList.contains("proxy-loading")) return;
+        const wasOn = actionBtn.classList.contains("proxy-on");
+        const useApi = !wasOn && state.proxyConfig?.source === "flashproxy_api";
+        actionBtn.classList.add("proxy-loading");
+        actionBtn.disabled = true;
+        if (useApi) {
+          showToast("Meng-generate proxy dari FlashProxy API...", "info");
+        }
+        try {
+          const enabled = await invoke("toggle_profile_proxy", { kind, id });
+          showToast(
+            enabled ? "Proxy profil AKTIF (Hijau)" : "Proxy profil NONAKTIF (Biru)",
+            "success"
+          );
+          await loadDashboard(false);
+        } catch (err) {
+          const msg = String(err);
+          if (msg.includes("PROXY_API_NOT_CONFIGURED")) {
+            showToast("Atur API Key & Plan FlashProxy di Pengaturan → Proxy terlebih dahulu", "error");
+            openSettingsModal("proxy");
+          } else if (msg.includes("PROXY_POOL_EMPTY")) {
+            showToast("Daftar proxy di Pengaturan masih kosong — isi daftar proxy atau pilih FlashProxy API", "error");
+            openSettingsModal("proxy");
+          } else {
+            showToast(msg, "error");
+          }
+        } finally {
+          actionBtn.classList.remove("proxy-loading");
+          actionBtn.disabled = false;
+        }
       } else if (action === "pin") {
         await togglePin(kind, id);
       } else if (action === "incognito") {
@@ -2384,7 +3201,11 @@ function bindEvents() {
         openDeleteProfileConfirmModal(id);
       } else if (action === "delete-custom") {
         try {
-          await invoke("delete_custom_profile", { id });
+          const targetCp = state.customProfiles.find((p) => p.id === id);
+          const deleteFolder = Boolean(
+            targetCp?.userDataDir?.toLowerCase().includes("proxy_profiles")
+          );
+          await invoke("delete_custom_profile", { id, deleteFolder });
           showToast("Profil custom dihapus");
           await loadDashboard(false);
         } catch (err) {

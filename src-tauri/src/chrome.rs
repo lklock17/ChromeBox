@@ -4,8 +4,13 @@ use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs;
+use std::os::windows::fs::MetadataExt;
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
 
 const MAX_AVATAR_BYTES: u64 = 2 * 1024 * 1024;
 
@@ -1032,6 +1037,202 @@ pub fn delete_chrome_profile_on_disk(user_data_dir: &Path, directory: &str) -> R
     Ok(())
 }
 
+fn is_valid_profile_dir_name(directory: &str) -> Result<String, String> {
+    let dir_clean = directory.trim();
+    if dir_clean.is_empty() {
+        return Err("Nama folder profil tidak boleh kosong.".to_string());
+    }
+    if dir_clean.contains("..")
+        || dir_clean.contains('/')
+        || dir_clean.contains('\\')
+        || dir_clean.contains(':')
+    {
+        return Err("Nama folder profil tidak valid.".to_string());
+    }
+    Ok(dir_clean.to_string())
+}
+
+fn shadow_session_folder_name(profile_dir: &str) -> String {
+    let mut slug: String = profile_dir
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(36)
+        .collect();
+    if slug.is_empty() {
+        slug = "profile".to_string();
+    }
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in profile_dir.as_bytes() {
+        hash ^= *b as u64;
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    format!("{slug}_{:08x}", (hash & 0xFFFF_FFFF) as u32)
+}
+
+pub fn filter_local_state_for_shadow_profile(json: &mut Value, profile_dir: &str) {
+    let Some(root) = json.as_object_mut() else {
+        return;
+    };
+    let profile_entry = root
+        .entry("profile")
+        .or_insert_with(|| Value::Object(serde_json::Map::new()));
+    if !profile_entry.is_object() {
+        *profile_entry = Value::Object(serde_json::Map::new());
+    }
+    let profile_obj = profile_entry.as_object_mut().expect("object checked");
+
+    let kept_info = profile_obj
+        .get("info_cache")
+        .and_then(Value::as_object)
+        .and_then(|cache| cache.get(profile_dir).cloned());
+
+    let mut new_cache = serde_json::Map::new();
+    if let Some(info) = kept_info {
+        new_cache.insert(profile_dir.to_string(), info);
+    }
+    profile_obj.insert("info_cache".to_string(), Value::Object(new_cache));
+    profile_obj.insert(
+        "profiles_order".to_string(),
+        Value::Array(vec![Value::String(profile_dir.to_string())]),
+    );
+    profile_obj.insert(
+        "last_active_profiles".to_string(),
+        Value::Array(vec![Value::String(profile_dir.to_string())]),
+    );
+    profile_obj.insert(
+        "last_used".to_string(),
+        Value::String(profile_dir.to_string()),
+    );
+}
+
+fn is_reparse_point(path: &Path) -> bool {
+    fs::symlink_metadata(path)
+        .map(|m| (m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0)
+        .unwrap_or(false)
+}
+
+pub fn prepare_shadow_proxy_user_data_dir(
+    shadow_root: &Path,
+    real_user_data_dir: &Path,
+    profile_dir: &str,
+) -> Result<PathBuf, String> {
+    let dir_clean = is_valid_profile_dir_name(profile_dir)?;
+    let shadow_dir = shadow_root.join(shadow_session_folder_name(&dir_clean));
+    fs::create_dir_all(&shadow_dir)
+        .map_err(|e| format!("Gagal membuat folder sesi shadow proxy: {e}"))?;
+
+    let real_profile_path = real_user_data_dir.join(&dir_clean);
+    if !real_profile_path.exists() {
+        fs::create_dir_all(&real_profile_path)
+            .map_err(|e| format!("Gagal membuat folder profil asli '{dir_clean}': {e}"))?;
+    }
+
+    let first_run = shadow_dir.join("First Run");
+    if !first_run.exists() {
+        let _ = fs::write(&first_run, b"");
+    }
+
+    let real_local_state = real_user_data_dir.join("Local State");
+    let mut local_state_json = fs::read_to_string(&real_local_state)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .unwrap_or_else(|| Value::Object(serde_json::Map::new()));
+    filter_local_state_for_shadow_profile(&mut local_state_json, &dir_clean);
+
+    let shadow_local_state = shadow_dir.join("Local State");
+    let serialized = serde_json::to_string(&local_state_json)
+        .map_err(|e| format!("Gagal serialisasi shadow Local State: {e}"))?;
+    let tmp_state = shadow_dir.join("Local State.cb.tmp");
+    fs::write(&tmp_state, &serialized)
+        .map_err(|e| format!("Gagal menulis shadow Local State sementara: {e}"))?;
+    if fs::rename(&tmp_state, &shadow_local_state).is_err() {
+        let _ = fs::remove_file(&tmp_state);
+        fs::write(&shadow_local_state, &serialized)
+            .map_err(|e| format!("Gagal menyimpan shadow Local State: {e}"))?;
+    }
+
+    let link_path = shadow_dir.join(&dir_clean);
+    let mut need_create_junction = true;
+    if fs::symlink_metadata(&link_path).is_ok() {
+        if is_reparse_point(&link_path) {
+            if let (Ok(canon_link), Ok(canon_real)) = (
+                fs::canonicalize(&link_path),
+                fs::canonicalize(&real_profile_path),
+            ) {
+                if canon_link == canon_real {
+                    need_create_junction = false;
+                }
+            }
+            if need_create_junction {
+                fs::remove_dir(&link_path).map_err(|e| {
+                    format!("Gagal memperbarui tautan profil proxy '{dir_clean}': {e}")
+                })?;
+            }
+        } else {
+            return Err(format!(
+                "Folder shadow '{dir_clean}' bukan junction — dibatalkan demi keamanan data profil."
+            ));
+        }
+    }
+
+    if need_create_junction {
+        let link_str = link_path.to_string_lossy().to_string();
+        let target_str = real_profile_path.to_string_lossy().to_string();
+        let out = Command::new("cmd.exe")
+            .creation_flags(CREATE_NO_WINDOW)
+            .args(["/C", "mklink", "/J", &link_str, &target_str])
+            .output()
+            .map_err(|e| format!("Gagal menjalankan mklink /J untuk isolasi proxy: {e}"))?;
+        if !out.status.success() || !link_path.exists() {
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            return Err(format!(
+                "Gagal membuat junction proxy untuk '{dir_clean}': {stderr} {stdout}"
+            ));
+        }
+    }
+
+    Ok(shadow_dir)
+}
+
+pub fn cleanup_shadow_proxy_dir(shadow_root: &Path, profile_dir: &str) {
+    let Ok(dir_clean) = is_valid_profile_dir_name(profile_dir) else {
+        return;
+    };
+    let shadow_dir = shadow_root.join(shadow_session_folder_name(&dir_clean));
+    if !shadow_dir.is_dir() {
+        return;
+    }
+
+    // CRITICAL SAFETY: Unlink any Windows directory junction via fs::remove_dir
+    // BEFORE removing any files/folders inside shadow_dir so the real profile is untouched.
+    if let Ok(entries) = fs::read_dir(&shadow_dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if is_reparse_point(&p) {
+                if fs::remove_dir(&p).is_err() {
+                    return;
+                }
+            }
+        }
+    }
+
+    let still_has_reparse = fs::read_dir(&shadow_dir)
+        .ok()
+        .map(|it| it.flatten().any(|e| is_reparse_point(&e.path())))
+        .unwrap_or(true);
+    if still_has_reparse {
+        return;
+    }
+    let _ = fs::remove_dir_all(&shadow_dir);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1218,5 +1419,57 @@ mod tests {
         assert_eq!(profiles[0].name, "Aktif");
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_filter_local_state_for_shadow_profile_preserves_os_crypt_and_isolates_profile() {
+        let mut json: Value = serde_json::json!({
+            "os_crypt": {
+                "encrypted_key": "RFBBUElfREVNTw==",
+                "app_bound_encrypted_key": "QVBQX0JPVU5EX0RFTU8=",
+                "audit_enabled": true
+            },
+            "profile": {
+                "info_cache": {
+                    "Default": { "name": "Utama" },
+                    "Profile 176": { "name": "Target Proxy", "user_name": "demo@gmail.com" }
+                },
+                "profiles_order": ["Default", "Profile 176"],
+                "last_active_profiles": ["Default", "Profile 176"],
+                "last_used": "Default"
+            }
+        });
+
+        filter_local_state_for_shadow_profile(&mut json, "Profile 176");
+
+        assert_eq!(
+            json.pointer("/os_crypt/encrypted_key"),
+            Some(&Value::String("RFBBUElfREVNTw==".to_string()))
+        );
+        assert_eq!(
+            json.pointer("/os_crypt/app_bound_encrypted_key"),
+            Some(&Value::String("QVBQX0JPVU5EX0RFTU8=".to_string()))
+        );
+        assert_eq!(
+            json.pointer("/os_crypt/audit_enabled"),
+            Some(&Value::Bool(true))
+        );
+
+        let cache = json.pointer("/profile/info_cache").unwrap().as_object().unwrap();
+        assert_eq!(cache.len(), 1);
+        assert!(cache.contains_key("Profile 176"));
+        assert!(!cache.contains_key("Default"));
+        assert_eq!(
+            json.pointer("/profile/profiles_order"),
+            Some(&serde_json::json!(["Profile 176"]))
+        );
+        assert_eq!(
+            json.pointer("/profile/last_active_profiles"),
+            Some(&serde_json::json!(["Profile 176"]))
+        );
+        assert_eq!(
+            json.pointer("/profile/last_used"),
+            Some(&serde_json::json!("Profile 176"))
+        );
     }
 }

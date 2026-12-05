@@ -11,8 +11,8 @@ Panel desktop Windows berbasis **Tauri v2** (Rust + Vanilla JS) untuk mengelola,
 
 Unduh installer versi terbaru langsung dari halaman **[GitHub Releases](https://github.com/lklock17/ChromeBox/releases/latest)**:
 
-- **`ChromeBox_1.2.0_x64-setup.exe`** *(NSIS Installer — disarankan untuk sebagian besar pengguna)*
-- **`ChromeBox_1.2.0_x64_en-US.msi`** *(MSI Installer)*
+- **`ChromeBox_1.3.0_x64-setup.exe`** *(NSIS Installer — disarankan untuk sebagian besar pengguna)*
+- **`ChromeBox_1.3.0_x64_en-US.msi`** *(MSI Installer)*
 
 ### Persyaratan Sistem
 - **OS**: Windows 10 / Windows 11 (64-bit / x64)
@@ -29,10 +29,15 @@ Unduh installer versi terbaru langsung dari halaman **[GitHub Releases](https://
 - **Status Akun & Deteksi Plan Google**:
   - Status autentikasi per profil dan per akun: **Login**, **Paused**, dan **Logout**.
   - Deteksi otomatis **Plan Google** (`AI Pro`, `AI Ultra`, `AI Plus`, `Workspace`, `Free`) dari `ai_subscription_tier` / `hosted_domain`, plus override manual di modal Edit.
-- **Buat Profil Baru (3 Mode: Kosong, Email Saja, & Full Auto-Login Gmail + TOTP 2FA)**:
+- **Buat Profil Baru (4 Mode: Kosong, Email Saja, Auto-Login Gmail + TOTP 2FA, & Create Gmail + Proxy)**:
   - **Kosong**: membuat folder profil baru (`Profile N` atau nama kustom) dan langsung membuka Chrome.
   - **Email Saja**: cukup isi alamat email (mis. `nama@gmail.com`) untuk menyimpan label profil tanpa menjalankan auto-login.
   - **Auto-Login Gmail + TOTP**: masukkan format `email|password|totp_secret` (atau `email|password`, mendukung juga pemisah `----`). ChromeBox otomatis membuka Chrome baru ke halaman login Gmail, mengisi email, password, memilih opsi **Google Authenticator**, menghasilkan kode TOTP 6 digit (RFC 6238), serta melewati prompt pemulihan/alamat hingga masuk inbox Gmail via Windows UI Automation.
+  - **Create Gmail & Centang Gunakan Proxy**: tombol **Create Gmail** membuka profil baru langsung ke halaman pendaftaran Gmail resmi, lengkap dengan opsi centang **Gunakan Proxy** agar langsung berjalan terisolasi dengan IP proxy.
+- **Proxy Per-Profil + Auto-Generate FlashProxy API (Hijau = Aktif / Biru = Nonaktif)**:
+  - Pengaturan proxy disimpan di menu **Pengaturan → Proxy & API**: pilih **Daftar Proxy (List)** berbagai format (`host:port:user:pass`, `user:pass@host:port`, `http://`, `https://`, `socks5://`, `host:port`) atau **FlashProxy API** (`flash.io/docs/api`) untuk auto-generate proxy otomatis saat ikon dunia diaktifkan.
+  - **Ikon Dunia di Setiap Kartu**: klik ikon dunia untuk mengaktifkan (**Hijau**) atau mematikan (**Biru**) proxy pada profil tersebut, dilengkapi **Tes Proxy** (cek IP keluar, lokasi, ISP, latensi).
+  - **Local Proxy Relay + Isolasi Otomatis**: autentikasi proxy (`username:password`) ditangani otomatis tanpa popup login di Chrome, dan profil standar yang proxy-nya **Hijau** otomatis dijalankan di proses terisolasi sehingga IP tetap berubah walau jendela Chrome lain sedang terbuka.
 - **Hapus Profil Chrome**: tombol hapus pada setiap kartu profil (kecuali `Default`) beserta modal konfirmasi; menghapus folder profil secara permanen sekaligus membersihkan entri di `Local State`.
 - **Multi-Akun & Mode Pisah per Akun**:
   - Menampilkan semua akun Google di dalam 1 profil (2–5+ akun) lengkap dengan slot `/u/0`, `/u/1`, `/u/2`.
@@ -49,7 +54,7 @@ Unduh installer versi terbaru langsung dari halaman **[GitHub Releases](https://
 ## Cara Penggunaan
 
 ### 1. Instalasi & Menjalankan ChromeBox
-1. Jalankan `ChromeBox_1.2.0_x64-setup.exe` dan ikuti proses instalasi sampai selesai.
+1. Jalankan `ChromeBox_1.3.0_x64-setup.exe` dan ikuti proses instalasi sampai selesai.
 2. Buka **ChromeBox** dari Start Menu atau shortcut Desktop.
 3. Pada tampilan utama, ChromeBox otomatis menampilkan seluruh profil Google Chrome yang terdeteksi beserta email, plan, dan status login-nya.
 
@@ -59,16 +64,27 @@ Unduh installer versi terbaru langsung dari halaman **[GitHub Releases](https://
 - **Filter Sidebar & Mode Ikon**: gunakan menu di panel kiri (*Semua Profil*, *Favorit*, *Sering Dipakai*, *AG Aktif*, *AG Suspend*, *AG Belum Dicek*, *Login Aktif*, *Paused*, *Logout*, *Punya Plan*, *Multi-Akun*). Klik tombol panel di pojok kiri atas titlebar untuk menciutkan sidebar menjadi mode ikon saja (arahkan kursor untuk melihat tooltip nama & jumlah).
 - **Pisah Akun**: klik tombol **Pisah Akun** di toolbar atas jika 1 profil berisi beberapa akun Google dan Anda ingin melihatnya sebagai kartu terpisah.
 - **Aksi Cepat pada Kartu**:
+  - Ikon **Dunia**: toggle proxy per profil (**Hijau = Proxy Aktif**, **Biru = Proxy Nonaktif**; jika memilih mode FlashProxy API di Pengaturan, klik ikon dunia otomatis men-generate proxy baru).
   - Ikon **Bintang**: sematkan ke *Favorit*.
   - Ikon **Incognito**: buka profil di mode penyamaran.
   - Ikon **Folder**: buka folder profil di Windows Explorer.
-  - Ikon **Pensil**: edit alias, grup, catatan, plan manual, URL startup, dan argumen CLI Chrome.
+  - Ikon **Pensil**: edit alias, grup, catatan, plan manual, pengaturan proxy profil, URL startup, dan argumen CLI Chrome.
   - Klik tombol **Refresh (`F5`)** jika Anda baru saja login/mengubah sesuatu di Chrome agar status diperbarui.
 
-### 3. Membuat Profil Chrome Baru (+ Auto-Login Gmail & TOTP)
+### 3. Mengatur Proxy Per-Profil & FlashProxy API
+1. Buka **Pengaturan** (ikon roda gigi di kiri bawah) → pilih tab **Proxy & API**.
+2. Pilih sumber proxy sesuai kebutuhan:
+   - **Daftar Proxy (List)**: paste daftar proxy multi-baris format bebas (`host:port:user:pass`, `user:pass@host:port`, `http://...`, `socks5://...`, `host:port`), lalu klik **Tes Baris #1** bila ingin memeriksa IP keluar.
+   - **FlashProxy API (Auto-Generate)**: masukkan API Key (`fpk_live_...` dengan izin `usage` & `proxies`), klik **Hubungkan**, pilih **Plan**, **Negara**, **Protokol**, dan **Session** (`rotating` / `sticky`).
+3. Klik **Simpan Pengaturan**.
+4. Pada kartu profil mana pun, klik **ikon dunia** hingga berwarna **Hijau** (atau **Biru** untuk mematikan). Pastikan profil yang sama sedang tidak terbuka di jendela Chrome biasa sebelum membukanya agar sesi terisolasi memakai IP proxy.
+
+### 4. Membuat Profil Chrome Baru (+ Create Gmail & Auto-Login TOTP)
 1. Klik tombol **+ Profil Baru** di kiri bawah sidebar.
-2. Pada kolom **Email atau Akun Auto-Login (opsional)**, pilih salah satu format berikut (indikator mode di bawah kolom akan otomatis menyesuaikan):
-   - **Profil Kosong**: biarkan kosong → klik **Buat dan Buka Chrome**.
+2. Centang **Gunakan Proxy** bila ingin profil baru langsung memakai proxy (dari Daftar Proxy atau auto-generate FlashProxy API).
+3. Pilih aksi sesuai kebutuhan:
+   - **Create Gmail**: klik tombol **Create Gmail** untuk langsung membuat profil baru dan membuka halaman pendaftaran akun Gmail resmi.
+   - **Profil Kosong**: biarkan kolom email kosong → klik **Buat dan Buka Chrome**.
    - **Simpan Email Saja (Tanpa Auto-Login)**: isi email saja, contoh:
      ```text
      nama.akun@gmail.com
@@ -81,29 +97,29 @@ Unduh installer versi terbaru langsung dari halaman **[GitHub Releases](https://
      email@gmail.com----password----recovery@gmail.com----TOTP_SECRET
      ```
      Lalu klik **Buat Profil & Auto-Login**.
-3. **Pantau Progres**: banner status di bagian atas panel akan menampilkan langkah auto-login secara live (*Mengisi email...*, *Mengisi password...*, *Memilih metode Google Authenticator...*, *Memasukkan kode TOTP...*, hingga *Berhasil login ke Gmail*).
+4. **Pantau Progres**: banner status di bagian atas panel akan menampilkan langkah auto-login secara live (*Mengisi email...*, *Mengisi password...*, *Memilih metode Google Authenticator...*, *Memasukkan kode TOTP...*, hingga *Berhasil login ke Gmail*).
    - Jika Google memunculkan **CAPTCHA** atau **verifikasi HP/QR**, status akan berubah menjadi **Butuh Aksi** (*waiting_manual*). Selesaikan verifikasi secara manual di jendela Chrome yang terbuka; auto-login akan otomatis melanjutkan begitu tantangan selesai.
    - Anda dapat menekan **Stop** pada banner kapan saja untuk menghentikan proses auto-login.
 
-### 4. Menghapus Profil Chrome
+### 5. Menghapus Profil Chrome
 1. **Tutup terlebih dahulu** jendela Chrome yang sedang memakai profil tersebut agar file profil tidak terkunci oleh Windows.
 2. Klik ikon **Tempat Sampah** di pojok kanan kartu profil (atau buka modal **Edit** lalu klik **Hapus Profil**).
 3. Pada dialog konfirmasi, periksa folder dan akun lalu klik **Hapus Permanen**.
    - Folder profil akan dihapus dari disk dan entrinya dibersihkan dari `Local State` Chrome.
    - *Catatan: profil `Default` dilindungi dan tidak dapat dihapus.*
 
-### 5. Scan Status Antigravity (`Scan AG`)
+### 6. Scan Status Antigravity (`Scan AG`)
 1. Klik tombol **Scan AG** di toolbar atas.
 2. Pilih cakupan akun (*Belum dicek*, *Yang tampil di layar*, atau *Semua akun login*), jumlah thread paralel (`1`–`5`, default `3`), dan centang opsi auto-submit appeal bila diperlukan.
 3. Klik **Mulai Scan**. ChromeBox akan memproses antrean secara paralel dan memperbarui badge **AG Aktif (Hijau)** / **AG Suspend (Merah)** otomatis.
 4. Anda bisa menghentikan scan atau menandai hasil job aktif secara manual lewat tombol **Aktif / Suspend / Lewati** pada bar progres.
 
-### 6. Mengelola Grup, Profil Custom & Pengaturan
+### 7. Mengelola Grup, Profil Custom & Pengaturan
 - **Grup / Tag**: klik ikon **+** di bagian *Grup / Tag* pada sidebar untuk membuat grup baru, lalu atur grup tiap profil melalui modal **Edit**. Klik nama grup di sidebar lalu tekan **Buka Semua di Grup** untuk meluncurkan seluruh profil dalam grup sekaligus.
 - **Profil Custom**: buka menu **Profil Custom** di sidebar untuk menambahkan folder `--user-data-dir` terpisah (mis. Chrome portable).
-- **Pengaturan**: klik ikon **Roda Gigi** di kiri bawah untuk mengatur *Minimize saat buka profil*, *Cek pembaruan otomatis*, default thread scan, path `chrome.exe` kustom, atau folder `User Data` kustom.
+- **Pengaturan**: klik ikon **Roda Gigi** di kiri bawah untuk mengatur *Minimize saat buka profil*, *Cek pembaruan otomatis*, *Proxy & FlashProxy API*, default thread scan, path `chrome.exe` kustom, atau folder `User Data` kustom.
 
-### 7. Cek & Install Update (Auto / Manual)
+### 8. Cek & Install Update (Auto / Manual)
 - **Auto Update**: secara default ChromeBox mengecek versi terbaru di GitHub Releases setiap kali dibuka. Jika ada versi lebih baru, banner **Update Tersedia** akan muncul di bagian atas.
 - **Manual Update**: klik tombol **Cek Update** di kiri bawah sidebar (atau **Cek Update Sekarang** di menu Pengaturan).
 - Pada jendela update, klik **Download & Install Otomatis** untuk mengunduh dan menjalankan installer versi terbaru secara otomatis (atau klik **Buka Halaman Release** untuk mengunduh manual).

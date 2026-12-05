@@ -1,4 +1,4 @@
-use crate::chrome::spawn_standard_profile;
+use crate::chrome::{spawn_custom_profile, spawn_standard_profile};
 use crate::scanner::percent_encode_query;
 use serde::Serialize;
 use std::collections::HashSet;
@@ -405,6 +405,8 @@ impl AutoLoginState {
         user_data_override: String,
         directory: String,
         creds: AutoLoginCredentials,
+        is_custom_dir: bool,
+        extra_launch_args: String,
     ) -> Result<AutoLoginJobSnapshot, String> {
         let seq = LOGIN_JOB_SEQ.fetch_add(1, Ordering::Relaxed);
         let job_id = format!("login-{seq}");
@@ -436,7 +438,16 @@ impl AutoLoginState {
 
         let mgr = Arc::clone(self);
         thread::spawn(move || {
-            run_auto_login_worker(mgr, job_id, chrome_exe, user_data_override, directory, creds);
+            run_auto_login_worker(
+                mgr,
+                job_id,
+                chrome_exe,
+                user_data_override,
+                directory,
+                creds,
+                is_custom_dir,
+                extra_launch_args,
+            );
         });
 
         Ok(job)
@@ -460,6 +471,7 @@ impl OwnedVariant {
         })
     }
 
+    #[allow(dead_code)]
     fn from_str(val: &str) -> Self {
         Self(VARIANT {
             Anonymous: VARIANT_0 {
@@ -1198,6 +1210,8 @@ fn run_auto_login_worker(
     user_data_override: String,
     directory: String,
     creds: AutoLoginCredentials,
+    is_custom_dir: bool,
+    extra_launch_args: String,
 ) {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
@@ -1226,14 +1240,25 @@ fn run_auto_login_worker(
             .map(|(h, _)| h)
             .collect();
 
-        let spawn_res = spawn_standard_profile(
-            &chrome_exe,
-            &user_data_override,
-            &directory,
-            false,
-            "--new-window --force-renderer-accessibility --no-first-run --no-default-browser-check --disable-signin-promo",
-            &login_url,
-        );
+        let base_flags = "--new-window --force-renderer-accessibility --no-first-run --no-default-browser-check --disable-signin-promo";
+        let combined_flags = if extra_launch_args.trim().is_empty() {
+            base_flags.to_string()
+        } else {
+            format!("{base_flags} {}", extra_launch_args.trim())
+        };
+
+        let spawn_res = if is_custom_dir {
+            spawn_custom_profile(&chrome_exe, &directory, false, &combined_flags, &login_url)
+        } else {
+            spawn_standard_profile(
+                &chrome_exe,
+                &user_data_override,
+                &directory,
+                false,
+                &combined_flags,
+                &login_url,
+            )
+        };
         if let Err(err) = spawn_res {
             mgr.update_job(&job_id, "failed", err);
             return;
