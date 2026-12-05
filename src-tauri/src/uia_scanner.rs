@@ -1,16 +1,26 @@
-use crate::scanner::{ActiveScanJob, ScannerState};
+use crate::scanner::ScannerState;
+#[cfg(windows)]
+use crate::scanner::ActiveScanJob;
+#[cfg(windows)]
 use std::collections::HashMap;
+#[cfg(windows)]
 use std::mem::ManuallyDrop;
 use std::sync::Arc;
+#[cfg(windows)]
 use std::thread;
+#[cfg(windows)]
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+#[cfg(windows)]
 use windows::core::BSTR;
+#[cfg(windows)]
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
 };
+#[cfg(windows)]
 use windows::Win32::System::Variant::{
     VariantClear, VARIANT, VARIANT_0, VARIANT_0_0, VARIANT_0_0_0, VT_BSTR, VT_I4,
 };
+#[cfg(windows)]
 use windows::Win32::UI::Accessibility::{
     CUIAutomation, IUIAutomation, IUIAutomationCondition, IUIAutomationElement,
     IUIAutomationInvokePattern, IUIAutomationSelectionItemPattern, IUIAutomationTogglePattern,
@@ -22,8 +32,10 @@ use windows::Win32::UI::Accessibility::{
     UIA_WindowPatternId,
 };
 
+#[cfg(windows)]
 const UIA_CLOSE_BEFORE_TIMEOUT_SECS: u64 = 22;
 
+#[cfg(windows)]
 fn now_unix_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -31,8 +43,10 @@ fn now_unix_secs() -> u64 {
         .unwrap_or(0)
 }
 
+#[cfg(windows)]
 struct OwnedVariant(VARIANT);
 
+#[cfg(windows)]
 impl OwnedVariant {
     fn from_i32(val: i32) -> Self {
         Self(VARIANT {
@@ -77,6 +91,7 @@ impl Drop for OwnedVariant {
     }
 }
 
+#[cfg(windows)]
 struct UiaConditions {
     chrome_win: IUIAutomationCondition,
     edit: IUIAutomationCondition,
@@ -211,7 +226,11 @@ fn percent_decode_simple(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-unsafe fn read_window_url(
+#[cfg(windows)]
+mod win_uia_engine {
+    use super::*;
+
+    pub(super) unsafe fn read_window_url(
     win: &IUIAutomationElement,
     doc: Option<&IUIAutomationElement>,
     conds: &UiaConditions,
@@ -858,6 +877,15 @@ pub fn spawn_uia_watcher(scanner: Arc<ScannerState>) {
         }
     });
 }
+}
+
+#[cfg(windows)]
+pub fn spawn_uia_watcher(scanner: Arc<ScannerState>) {
+    win_uia_engine::spawn_uia_watcher(scanner);
+}
+
+#[cfg(not(windows))]
+pub fn spawn_uia_watcher(_scanner: Arc<ScannerState>) {}
 
 #[cfg(test)]
 mod tests {

@@ -4,26 +4,38 @@ use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs;
+#[cfg(windows)]
 use std::os::windows::fs::MetadataExt;
+#[cfg(windows)]
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::thread;
 use std::time::{Duration, Instant};
+#[cfg(windows)]
 use windows::core::{BOOL, GUID};
+#[cfg(windows)]
 use windows::Win32::Foundation::{HWND, LPARAM, PROPERTYKEY, RPC_E_CHANGED_MODE, S_FALSE, S_OK};
+#[cfg(windows)]
 use windows::Win32::System::Com::StructuredStorage::{PropVariantClear, PROPVARIANT};
+#[cfg(windows)]
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+#[cfg(windows)]
 use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+#[cfg(windows)]
 use windows::Win32::System::Variant::{VT_BSTR, VT_LPWSTR};
+#[cfg(windows)]
 use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow};
+#[cfg(windows)]
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, BringWindowToTop, EnumWindows, GetClassNameW, GetForegroundWindow,
     GetWindowTextLengthW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible,
     SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOW,
 };
 
+#[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+#[cfg(windows)]
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
 const CHROMEBOX_PROXY_BYPASS_LIST: &str = "localhost;127.0.0.1;<local>";
 
@@ -102,24 +114,60 @@ pub fn resolve_chrome_exe(override_path: &str) -> Result<PathBuf, String> {
         if p.is_file() {
             return Ok(p);
         }
-        return Err(format!("Path chrome.exe custom tidak ditemukan: {trimmed}"));
+        return Err(format!("Path executable Chrome custom tidak ditemukan: {trimmed}"));
     }
 
-    let mut candidates = vec![
-        PathBuf::from(r"C:\Program Files\Google\Chrome\Application\chrome.exe"),
-        PathBuf::from(r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe"),
-    ];
-    if let Ok(local_app_data) = env::var("LOCALAPPDATA") {
-        candidates.push(PathBuf::from(local_app_data).join(r"Google\Chrome\Application\chrome.exe"));
+    #[cfg(windows)]
+    {
+        let mut candidates = vec![
+            PathBuf::from(r"C:\Program Files\Google\Chrome\Application\chrome.exe"),
+            PathBuf::from(r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe"),
+        ];
+        if let Ok(local_app_data) = env::var("LOCALAPPDATA") {
+            candidates
+                .push(PathBuf::from(local_app_data).join(r"Google\Chrome\Application\chrome.exe"));
+        }
+
+        return candidates
+            .into_iter()
+            .find(|p| p.is_file())
+            .ok_or_else(|| {
+                "chrome.exe tidak ditemukan di lokasi standar. Atur path manual di Pengaturan."
+                    .to_string()
+            });
     }
 
-    candidates
-        .into_iter()
-        .find(|p| p.is_file())
-        .ok_or_else(|| {
-            "chrome.exe tidak ditemukan di lokasi standar. Atur path manual di Pengaturan."
-                .to_string()
-        })
+    #[cfg(not(windows))]
+    {
+        let mut candidates = vec![
+            PathBuf::from("/usr/bin/google-chrome-stable"),
+            PathBuf::from("/usr/bin/google-chrome"),
+            PathBuf::from("/usr/bin/chromium"),
+            PathBuf::from("/usr/bin/chromium-browser"),
+            PathBuf::from("/snap/bin/chromium"),
+            PathBuf::from("/var/lib/flatpak/exports/bin/com.google.Chrome"),
+        ];
+        if let Ok(path_var) = env::var("PATH") {
+            for dir in env::split_paths(&path_var) {
+                for bin in [
+                    "google-chrome-stable",
+                    "google-chrome",
+                    "chromium",
+                    "chromium-browser",
+                ] {
+                    candidates.push(dir.join(bin));
+                }
+            }
+        }
+
+        candidates
+            .into_iter()
+            .find(|p| p.is_file())
+            .ok_or_else(|| {
+                "Google Chrome / Chromium tidak ditemukan di Linux. Atur path binary manual di Pengaturan."
+                    .to_string()
+            })
+    }
 }
 
 pub fn resolve_user_data_dir(override_path: &str) -> Result<PathBuf, String> {
@@ -132,16 +180,45 @@ pub fn resolve_user_data_dir(override_path: &str) -> Result<PathBuf, String> {
         return Err(format!("Folder User Data custom tidak ditemukan: {trimmed}"));
     }
 
-    let local_app_data = env::var("LOCALAPPDATA")
-        .map_err(|_| "Variabel lingkungan LOCALAPPDATA tidak tersedia".to_string())?;
-    let default_dir = PathBuf::from(local_app_data).join(r"Google\Chrome\User Data");
-    if default_dir.is_dir() {
-        Ok(default_dir)
-    } else {
-        Err(format!(
-            "Folder User Data Chrome tidak ditemukan di {}",
-            default_dir.display()
-        ))
+    #[cfg(windows)]
+    {
+        let local_app_data = env::var("LOCALAPPDATA")
+            .map_err(|_| "Variabel lingkungan LOCALAPPDATA tidak tersedia".to_string())?;
+        let default_dir = PathBuf::from(local_app_data).join(r"Google\Chrome\User Data");
+        return if default_dir.is_dir() {
+            Ok(default_dir)
+        } else {
+            Err(format!(
+                "Folder User Data Chrome tidak ditemukan di {}",
+                default_dir.display()
+            ))
+        };
+    }
+
+    #[cfg(not(windows))]
+    {
+        let mut candidates = Vec::new();
+        if let Ok(xdg) = env::var("XDG_CONFIG_HOME") {
+            let x = xdg.trim();
+            if !x.is_empty() {
+                candidates.push(PathBuf::from(x).join("google-chrome"));
+                candidates.push(PathBuf::from(x).join("chromium"));
+            }
+        }
+        if let Ok(home) = env::var("HOME") {
+            let h = PathBuf::from(home);
+            candidates.push(h.join(".config/google-chrome"));
+            candidates.push(h.join(".config/chromium"));
+            candidates.push(h.join("snap/chromium/common/chromium"));
+        }
+
+        candidates
+            .into_iter()
+            .find(|p| p.is_dir())
+            .ok_or_else(|| {
+                "Folder User Data Chrome/Chromium tidak ditemukan (mis. ~/.config/google-chrome). Atur manual di Pengaturan."
+                    .to_string()
+            })
     }
 }
 
@@ -1000,10 +1077,20 @@ pub fn open_in_explorer(path: &Path) -> Result<(), String> {
     if !path.exists() {
         return Err(format!("Folder tidak ditemukan: {}", path.display()));
     }
-    Command::new("explorer.exe")
-        .arg(path)
-        .spawn()
-        .map_err(|e| format!("Gagal membuka Windows Explorer: {e}"))?;
+    #[cfg(windows)]
+    {
+        Command::new("explorer.exe")
+            .arg(path)
+            .spawn()
+            .map_err(|e| format!("Gagal membuka Windows Explorer: {e}"))?;
+    }
+    #[cfg(not(windows))]
+    {
+        Command::new("xdg-open")
+            .arg(path)
+            .spawn()
+            .map_err(|e| format!("Gagal membuka File Manager (xdg-open): {e}"))?;
+    }
     Ok(())
 }
 
@@ -1150,9 +1237,18 @@ fn is_valid_profile_dir_name(directory: &str) -> Result<String, String> {
 }
 
 fn is_reparse_point(path: &Path) -> bool {
-    fs::symlink_metadata(path)
-        .map(|m| (m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0)
-        .unwrap_or(false)
+    #[cfg(windows)]
+    {
+        fs::symlink_metadata(path)
+            .map(|m| (m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0)
+            .unwrap_or(false)
+    }
+    #[cfg(not(windows))]
+    {
+        fs::symlink_metadata(path)
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(false)
+    }
 }
 
 fn write_json_atomic(path: &Path, json: &Value) -> Result<(), String> {
@@ -1313,23 +1409,90 @@ pub fn cleanup_all_shadow_proxy_dirs(shadow_root: &Path) {
     }
 }
 
-/// Cek apakah profil Chrome sedang di-load di memori Chrome (ditandai file `Network/Cookies` terkunci).
-pub fn is_profile_loaded_in_chrome(user_data_dir: &Path, profile_dir: &str) -> bool {
+#[cfg(not(windows))]
+fn collect_chrome_open_paths() -> HashSet<PathBuf> {
+    let mut open_paths = HashSet::new();
+    let Ok(proc_entries) = fs::read_dir("/proc") else {
+        return open_paths;
+    };
+    for pid_entry in proc_entries.flatten() {
+        let Some(pid_name) = pid_entry.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        if !pid_name.chars().all(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        let proc_dir = pid_entry.path();
+        let Ok(cmdline_bytes) = fs::read(proc_dir.join("cmdline")) else {
+            continue;
+        };
+        let first_arg = cmdline_bytes
+            .split(|&b| b == 0)
+            .next()
+            .map(|s| String::from_utf8_lossy(s).to_ascii_lowercase())
+            .unwrap_or_default();
+        if !first_arg.contains("chrome") && !first_arg.contains("chromium") {
+            continue;
+        }
+        let Ok(fd_entries) = fs::read_dir(proc_dir.join("fd")) else {
+            continue;
+        };
+        for fd_entry in fd_entries.flatten() {
+            if let Ok(target) = fs::read_link(fd_entry.path()) {
+                open_paths.insert(target);
+            }
+        }
+    }
+    open_paths
+}
+
+#[cfg(not(windows))]
+fn profile_cookies_open_in_set(
+    open_paths: &HashSet<PathBuf>,
+    user_data_dir: &Path,
+    profile_dir: &str,
+) -> bool {
     let Ok(dir_clean) = is_valid_profile_dir_name(profile_dir) else {
         return false;
     };
-    let cookies_path = user_data_dir
-        .join(&dir_clean)
-        .join("Network")
-        .join("Cookies");
-    if !cookies_path.is_file() {
-        return false;
-    }
-    match fs::OpenOptions::new().read(true).open(&cookies_path) {
-        Ok(_) => false,
-        Err(e) => {
-            e.kind() == std::io::ErrorKind::PermissionDenied || e.raw_os_error() == Some(32)
+    let prof_dir = user_data_dir.join(&dir_clean);
+    for candidate in [prof_dir.join("Network").join("Cookies"), prof_dir.join("Cookies")] {
+        if !candidate.exists() {
+            continue;
         }
+        let canon = fs::canonicalize(&candidate).unwrap_or(candidate);
+        if open_paths.contains(&canon) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Cek apakah profil Chrome sedang di-load di memori Chrome (ditandai file `Network/Cookies` terkunci / dibuka).
+pub fn is_profile_loaded_in_chrome(user_data_dir: &Path, profile_dir: &str) -> bool {
+    #[cfg(windows)]
+    {
+        let Ok(dir_clean) = is_valid_profile_dir_name(profile_dir) else {
+            return false;
+        };
+        let cookies_path = user_data_dir
+            .join(&dir_clean)
+            .join("Network")
+            .join("Cookies");
+        if !cookies_path.is_file() {
+            return false;
+        }
+        match fs::OpenOptions::new().read(true).open(&cookies_path) {
+            Ok(_) => false,
+            Err(e) => {
+                e.kind() == std::io::ErrorKind::PermissionDenied || e.raw_os_error() == Some(32)
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let open_paths = collect_chrome_open_paths();
+        profile_cookies_open_in_set(&open_paths, user_data_dir, profile_dir)
     }
 }
 
@@ -1342,10 +1505,19 @@ pub fn close_chrome_until_profile_unlocked(
         return Ok(());
     }
 
-    let _ = Command::new("taskkill")
-        .creation_flags(CREATE_NO_WINDOW)
-        .args(["/IM", "chrome.exe"])
-        .output();
+    #[cfg(windows)]
+    {
+        let _ = Command::new("taskkill")
+            .creation_flags(CREATE_NO_WINDOW)
+            .args(["/IM", "chrome.exe"])
+            .output();
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = Command::new("pkill")
+            .args(["-TERM", "-f", "chrome|chromium"])
+            .output();
+    }
 
     let graceful_deadline = Instant::now() + Duration::from_millis(2500);
     while Instant::now() < graceful_deadline {
@@ -1355,10 +1527,19 @@ pub fn close_chrome_until_profile_unlocked(
         thread::sleep(Duration::from_millis(200));
     }
 
-    let _ = Command::new("taskkill")
-        .creation_flags(CREATE_NO_WINDOW)
-        .args(["/F", "/IM", "chrome.exe"])
-        .output();
+    #[cfg(windows)]
+    {
+        let _ = Command::new("taskkill")
+            .creation_flags(CREATE_NO_WINDOW)
+            .args(["/F", "/IM", "chrome.exe"])
+            .output();
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = Command::new("pkill")
+            .args(["-KILL", "-f", "chrome|chromium"])
+            .output();
+    }
 
     let force_deadline = Instant::now() + Duration::from_millis(3000);
     while Instant::now() < force_deadline {
@@ -1369,26 +1550,30 @@ pub fn close_chrome_until_profile_unlocked(
     }
 
     Err(format!(
-        "Chrome masih mengunci profil '{profile_dir}'. Tutup Chrome lewat Task Manager lalu coba lagi."
+        "Chrome masih mengunci profil '{profile_dir}'. Tutup proses Chrome lalu coba lagi."
     ))
 }
 
 /* ---------------- Active Window Detection & Focus via AUMID ---------------- */
 
+#[cfg(windows)]
 const PKEY_APP_USER_MODEL_ID: PROPERTYKEY = PROPERTYKEY {
     fmtid: GUID::from_u128(0x9F4C2855_9F79_4B39_A8D0_E1D42DE1D5F3),
     pid: 5,
 };
 
+#[cfg(windows)]
 struct ChromeWindowInfo {
     hwnd: isize,
     aumid: String,
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 fn sanitize_aumid_segment(raw: &str) -> String {
     raw.chars().filter(|c| c.is_ascii_alphanumeric()).collect()
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 fn aumid_matches_custom_udd(aumid: &str, custom_udd_dir: &str) -> bool {
     let trimmed = custom_udd_dir.trim();
     if trimmed.is_empty() {
@@ -1411,6 +1596,7 @@ fn aumid_matches_custom_udd(aumid: &str, custom_udd_dir: &str) -> bool {
         .any(|seg| seg.eq_ignore_ascii_case(&udd_slug))
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 fn aumid_matches_standard_profile(
     aumid: &str,
     real_udd: &Path,
@@ -1455,7 +1641,9 @@ fn aumid_matches_standard_profile(
     parts.len() >= 2 && parts[parts.len() - 1].eq_ignore_ascii_case(&prof_slug)
 }
 
+#[cfg(windows)]
 struct ComGuard(bool);
+#[cfg(windows)]
 impl Drop for ComGuard {
     fn drop(&mut self) {
         if self.0 {
@@ -1464,6 +1652,7 @@ impl Drop for ComGuard {
     }
 }
 
+#[cfg(windows)]
 unsafe extern "system" fn enum_chrome_windows_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
     if !IsWindowVisible(hwnd).as_bool() {
         return BOOL(1);
@@ -1520,6 +1709,7 @@ unsafe extern "system" fn enum_chrome_windows_proc(hwnd: HWND, lparam: LPARAM) -
     BOOL(1)
 }
 
+#[cfg(windows)]
 fn list_visible_chrome_windows() -> Vec<ChromeWindowInfo> {
     let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
     let should_uninit = hr == S_OK || hr == S_FALSE;
@@ -1536,6 +1726,7 @@ fn list_visible_chrome_windows() -> Vec<ChromeWindowInfo> {
     windows
 }
 
+#[cfg(windows)]
 fn focus_hwnd(hwnd_raw: isize) -> bool {
     let hwnd = HWND(hwnd_raw as *mut std::ffi::c_void);
     unsafe {
@@ -1588,33 +1779,55 @@ pub fn find_open_chrome_profiles(
     standard_dirs: &[String],
     custom_profiles: &[(String, String)],
 ) -> (Vec<String>, Vec<String>) {
-    let windows = list_visible_chrome_windows();
-    if windows.is_empty() {
-        return (Vec::new(), Vec::new());
-    }
+    #[cfg(windows)]
+    {
+        let windows = list_visible_chrome_windows();
+        if windows.is_empty() {
+            return (Vec::new(), Vec::new());
+        }
 
-    let custom_udds: Vec<String> = custom_profiles.iter().map(|(_, u)| u.clone()).collect();
-    let mut open_std = Vec::new();
-    let mut seen_std = HashSet::new();
-    let mut open_custom = Vec::new();
-    let mut seen_custom = HashSet::new();
+        let custom_udds: Vec<String> = custom_profiles.iter().map(|(_, u)| u.clone()).collect();
+        let mut open_std = Vec::new();
+        let mut seen_std = HashSet::new();
+        let mut open_custom = Vec::new();
+        let mut seen_custom = HashSet::new();
 
-    for win in &windows {
-        for (id, udd) in custom_profiles {
-            if aumid_matches_custom_udd(&win.aumid, udd) && seen_custom.insert(id.clone()) {
-                open_custom.push(id.clone());
+        for win in &windows {
+            for (id, udd) in custom_profiles {
+                if aumid_matches_custom_udd(&win.aumid, udd) && seen_custom.insert(id.clone()) {
+                    open_custom.push(id.clone());
+                }
+            }
+            for dir in standard_dirs {
+                if aumid_matches_standard_profile(&win.aumid, real_udd, dir, &custom_udds)
+                    && seen_std.insert(dir.clone())
+                {
+                    open_std.push(dir.clone());
+                }
             }
         }
-        for dir in standard_dirs {
-            if aumid_matches_standard_profile(&win.aumid, real_udd, dir, &custom_udds)
-                && seen_std.insert(dir.clone())
-            {
-                open_std.push(dir.clone());
-            }
-        }
+
+        (open_std, open_custom)
     }
 
-    (open_std, open_custom)
+    #[cfg(not(windows))]
+    {
+        let open_paths = collect_chrome_open_paths();
+        if open_paths.is_empty() {
+            return (Vec::new(), Vec::new());
+        }
+        let open_std = standard_dirs
+            .iter()
+            .filter(|dir| profile_cookies_open_in_set(&open_paths, real_udd, dir))
+            .cloned()
+            .collect();
+        let open_custom = custom_profiles
+            .iter()
+            .filter(|(_, udd)| profile_cookies_open_in_set(&open_paths, Path::new(udd), "Default"))
+            .map(|(id, _)| id.clone())
+            .collect();
+        (open_std, open_custom)
+    }
 }
 
 pub fn focus_existing_standard_profile(
@@ -1622,23 +1835,39 @@ pub fn focus_existing_standard_profile(
     profile_dir: &str,
     custom_udds: &[String],
 ) -> bool {
-    let windows = list_visible_chrome_windows();
-    for win in windows {
-        if aumid_matches_standard_profile(&win.aumid, real_udd, profile_dir, custom_udds) {
-            return focus_hwnd(win.hwnd);
+    #[cfg(windows)]
+    {
+        let windows = list_visible_chrome_windows();
+        for win in windows {
+            if aumid_matches_standard_profile(&win.aumid, real_udd, profile_dir, custom_udds) {
+                return focus_hwnd(win.hwnd);
+            }
         }
+        false
     }
-    false
+    #[cfg(not(windows))]
+    {
+        let _ = (real_udd, profile_dir, custom_udds);
+        false
+    }
 }
 
 pub fn focus_existing_custom_profile(custom_udd_dir: &str) -> bool {
-    let windows = list_visible_chrome_windows();
-    for win in windows {
-        if aumid_matches_custom_udd(&win.aumid, custom_udd_dir) {
-            return focus_hwnd(win.hwnd);
+    #[cfg(windows)]
+    {
+        let windows = list_visible_chrome_windows();
+        for win in windows {
+            if aumid_matches_custom_udd(&win.aumid, custom_udd_dir) {
+                return focus_hwnd(win.hwnd);
+            }
         }
+        false
     }
-    false
+    #[cfg(not(windows))]
+    {
+        let _ = custom_udd_dir;
+        false
+    }
 }
 
 fn is_extension_disabled(entry: &Value) -> bool {

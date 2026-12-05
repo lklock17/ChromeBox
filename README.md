@@ -1,6 +1,6 @@
 # ChromeBox
 
-Panel desktop Windows berbasis **Tauri v2** (Rust + Vanilla JS) untuk mengelola, membuka, membuat, memisahkan, dan memindai banyak profil **Google Chrome** sekaligus dengan cepat.
+Panel desktop lintas platform (**Windows** & **Linux**) berbasis **Tauri v2** (Rust + Vanilla JS) untuk mengelola, membuka, membuat, memisahkan, dan memindai banyak profil **Google Chrome** sekaligus dengan cepat.
 
 - **Developer**: **Devcurl**
 - **Telegram**: [@DevcURL1337](https://t.me/DevcURL1337)
@@ -9,17 +9,23 @@ Panel desktop Windows berbasis **Tauri v2** (Rust + Vanilla JS) untuk mengelola,
 
 ## Download & Instalasi
 
-Unduh installer versi terbaru langsung dari halaman **[GitHub Releases](https://github.com/lklock17/ChromeBox/releases/latest)**:
+Unduh installer versi terbaru langsung dari halaman **[GitHub Releases](https://github.com/lklock17/ChromeBox/releases/latest)** (atau dari tab **Actions** untuk build Linux `.deb` & `.AppImage`):
 
+### Windows (x64)
 - **`ChromeBox_1.3.1_x64-setup.exe`** *(NSIS Installer — disarankan untuk sebagian besar pengguna)*
 - **`ChromeBox_1.3.1_x64_en-US.msi`** *(MSI Installer)*
 
+### Linux (amd64 / x86_64)
+- **`ChromeBox_<versi>_amd64.AppImage`** *(Portable — jalankan langsung dengan `chmod +x` lalu `./ChromeBox_*.AppImage`)*
+- **`ChromeBox_<versi>_amd64.deb`** *(Ubuntu / Debian — install dengan `sudo apt install ./ChromeBox_*.deb`)*
+
 ### Persyaratan Sistem
-- **OS**: Windows 10 / Windows 11 (64-bit / x64)
-- **Browser**: Google Chrome terpasang di Windows
-- **Runtime**: Microsoft Edge WebView2 Runtime (umumnya sudah bawaan Windows 10/11)
+- **Windows**: Windows 10 / Windows 11 (64-bit / x64), Google Chrome, Microsoft Edge WebView2 Runtime.
+- **Linux**: Ubuntu 22.04+ / distro berbasis Debian atau Linux desktop dengan WebKitGTK (`libwebkit2gtk-4.1`), `curl`, dan Google Chrome / Chromium terpasang (`~/.config/google-chrome` atau `~/.config/chromium`).
 
 > **Catatan Windows SmartScreen**: Karena installer belum memiliki sertifikat penandatanganan (*unsigned*), jika muncul peringatan *"Windows protected your PC"*, klik **More info** lalu klik **Run anyway**.
+>
+> **Catatan Fitur Khusus OS**: Di **Linux**, manajemen profil penuh, multi-akun, Proxy Per-Profil + FlashProxy API, Copy Email, Kartu Custom, dan badge status **`Open`** berjalan native; sedangkan otomatisasi *Windows UI Automation (UIA)* pada Scan AG penuh & Auto-Login otomatis hanya aktif di **Windows** (di Linux halaman tetap dibuka agar dapat diselesaikan secara manual).
 
 ---
 
@@ -157,3 +163,5 @@ npm run tauri build
 
 - **Nama**: **Devcurl**
 - **Telegram**: [@DevcURL1337](https://t.me/DevcURL1337)
+
+*(Build otomatis untuk Linux `.deb`/`.AppImage` & Windows `.exe`/`.msi` tersedia lewat [GitHub Actions](.github/workflows/build.yml).)*

@@ -2,21 +2,29 @@ use crate::chrome::{spawn_custom_profile, spawn_standard_profile};
 use crate::scanner::percent_encode_query;
 use serde::Serialize;
 use std::collections::HashSet;
+#[cfg(windows)]
 use std::mem::{size_of, ManuallyDrop};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+#[cfg(windows)]
+use std::time::{Duration, Instant};
+use std::time::{SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter};
+#[cfg(windows)]
 use windows::core::{BOOL, BSTR};
+#[cfg(windows)]
 use windows::Win32::Foundation::{HWND, LPARAM, RECT};
+#[cfg(windows)]
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
 };
+#[cfg(windows)]
 use windows::Win32::System::Variant::{
     VariantClear, VARIANT, VARIANT_0, VARIANT_0_0, VARIANT_0_0_0, VT_BSTR, VT_I4,
 };
+#[cfg(windows)]
 use windows::Win32::UI::Accessibility::{
     CUIAutomation, IUIAutomation, IUIAutomationCondition, IUIAutomationElement,
     IUIAutomationInvokePattern, IUIAutomationLegacyIAccessiblePattern, IUIAutomationValuePattern,
@@ -25,11 +33,13 @@ use windows::Win32::UI::Accessibility::{
     UIA_HyperlinkControlTypeId, UIA_InvokePatternId, UIA_LegacyIAccessiblePatternId,
     UIA_ListItemControlTypeId, UIA_TextControlTypeId, UIA_ValuePatternId,
 };
+#[cfg(windows)]
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_KEYUP,
     KEYEVENTF_UNICODE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEINPUT, VIRTUAL_KEY, VK_BACK,
     VK_CONTROL, VK_RETURN,
 };
+#[cfg(windows)]
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetClassNameW, GetWindowRect, GetWindowTextW, IsWindow, IsWindowVisible,
     SetCursorPos, SetForegroundWindow, ShowWindow, SW_RESTORE,
@@ -47,6 +57,7 @@ fn now_unix_secs() -> u64 {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AutoLoginCredentials {
     pub email: String,
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub password: String,
     pub totp_secret: String,
 }
@@ -302,6 +313,7 @@ pub fn generate_totp_at(secret: &str, unix_secs: u64) -> Option<(String, u64)> {
     Some((format!("{code:06}"), remaining))
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 pub fn generate_totp_now(secret: &str) -> Option<(String, u64)> {
     generate_totp_at(secret, now_unix_secs())
 }
@@ -324,6 +336,7 @@ pub struct AutoLoginState {
     app: AppHandle,
     jobs: Mutex<Vec<AutoLoginJobSnapshot>>,
     cancelled: Mutex<HashSet<String>>,
+    #[cfg_attr(not(windows), allow(dead_code))]
     launch_gate: Mutex<()>,
 }
 
@@ -362,6 +375,7 @@ impl AutoLoginState {
         self.emit_snapshot();
     }
 
+    #[cfg_attr(not(windows), allow(dead_code))]
     fn is_cancelled(&self, job_id: &str) -> bool {
         self.cancelled
             .lock()
@@ -454,7 +468,11 @@ impl AutoLoginState {
     }
 }
 
-struct OwnedVariant(VARIANT);
+#[cfg(windows)]
+mod win_auto_login {
+    use super::*;
+
+    struct OwnedVariant(VARIANT);
 
 impl OwnedVariant {
     fn from_i32(val: i32) -> Self {
@@ -1203,7 +1221,7 @@ fn find_new_chrome_window(existing_hwnds: &HashSet<isize>, timeout: Duration) ->
     first_new.map(|(h, _)| h)
 }
 
-fn run_auto_login_worker(
+pub(super) fn run_auto_login_worker(
     mgr: Arc<AutoLoginState>,
     job_id: String,
     chrome_exe: PathBuf,
@@ -1922,6 +1940,79 @@ fn run_auto_login_worker(
         "failed",
         "Auto-login timeout (180 detik) sebelum masuk Gmail",
     );
+}
+}
+
+#[cfg(windows)]
+fn run_auto_login_worker(
+    mgr: Arc<AutoLoginState>,
+    job_id: String,
+    chrome_exe: PathBuf,
+    user_data_override: String,
+    directory: String,
+    creds: AutoLoginCredentials,
+    is_custom_dir: bool,
+    extra_launch_args: String,
+) {
+    win_auto_login::run_auto_login_worker(
+        mgr,
+        job_id,
+        chrome_exe,
+        user_data_override,
+        directory,
+        creds,
+        is_custom_dir,
+        extra_launch_args,
+    );
+}
+
+#[cfg(not(windows))]
+fn run_auto_login_worker(
+    mgr: Arc<AutoLoginState>,
+    job_id: String,
+    chrome_exe: PathBuf,
+    user_data_override: String,
+    directory: String,
+    creds: AutoLoginCredentials,
+    is_custom_dir: bool,
+    extra_launch_args: String,
+) {
+    let continue_target = format!("https://mail.google.com/mail/?cb_login={job_id}");
+    let mut login_url = format!(
+        "https://accounts.google.com/ServiceLogin?service=mail&passive=true&continue={}",
+        percent_encode_query(&continue_target)
+    );
+    if !creds.email.trim().is_empty() {
+        login_url.push_str(&format!("&Email={}", percent_encode_query(creds.email.trim())));
+    }
+
+    let base_flags = "--new-window --no-first-run --no-default-browser-check --disable-signin-promo";
+    let combined_flags = if extra_launch_args.trim().is_empty() {
+        base_flags.to_string()
+    } else {
+        format!("{base_flags} {}", extra_launch_args.trim())
+    };
+
+    let spawn_res = if is_custom_dir {
+        spawn_custom_profile(&chrome_exe, &directory, false, &combined_flags, &login_url)
+    } else {
+        spawn_standard_profile(
+            &chrome_exe,
+            &user_data_override,
+            &directory,
+            false,
+            &combined_flags,
+            &login_url,
+        )
+    };
+    match spawn_res {
+        Ok(()) => mgr.update_job(
+            &job_id,
+            "waiting_manual",
+            "Chrome dibuka — auto-isi UIA khusus Windows, silakan selesaikan login manual di Chrome",
+        ),
+        Err(err) => mgr.update_job(&job_id, "failed", err),
+    }
 }
 
 #[cfg(test)]

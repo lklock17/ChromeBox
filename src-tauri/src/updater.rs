@@ -1,13 +1,23 @@
 use serde::Serialize;
 use serde_json::Value;
 use std::fs;
+#[cfg(windows)]
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 pub const GITHUB_REPO: &str = "lklock17/ChromeBox";
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
+#[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+fn apply_no_window(cmd: &mut Command) -> &mut Command {
+    #[cfg(windows)]
+    {
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -89,8 +99,8 @@ pub fn parse_github_release_json(
         .unwrap_or("")
         .to_string();
 
-    let mut chosen_exe: Option<(String, String, u64)> = None;
-    let mut chosen_msi: Option<(String, String, u64)> = None;
+    let mut primary_asset: Option<(String, String, u64)> = None;
+    let mut secondary_asset: Option<(String, String, u64)> = None;
 
     if let Some(assets) = json.get("assets").and_then(Value::as_array) {
         for asset in assets {
@@ -109,17 +119,30 @@ pub fn parse_github_release_json(
                 continue;
             }
             let lc = name.to_lowercase();
-            if lc.ends_with("-setup.exe") || lc.ends_with(".exe") {
-                if chosen_exe.is_none() || lc.ends_with("-setup.exe") {
-                    chosen_exe = Some((dl_url.to_string(), name.to_string(), size));
+            #[cfg(windows)]
+            {
+                if lc.ends_with("-setup.exe") || lc.ends_with(".exe") {
+                    if primary_asset.is_none() || lc.ends_with("-setup.exe") {
+                        primary_asset = Some((dl_url.to_string(), name.to_string(), size));
+                    }
+                } else if lc.ends_with(".msi") && secondary_asset.is_none() {
+                    secondary_asset = Some((dl_url.to_string(), name.to_string(), size));
                 }
-            } else if lc.ends_with(".msi") && chosen_msi.is_none() {
-                chosen_msi = Some((dl_url.to_string(), name.to_string(), size));
+            }
+            #[cfg(not(windows))]
+            {
+                if lc.ends_with(".appimage") {
+                    if primary_asset.is_none() {
+                        primary_asset = Some((dl_url.to_string(), name.to_string(), size));
+                    }
+                } else if lc.ends_with(".deb") && secondary_asset.is_none() {
+                    secondary_asset = Some((dl_url.to_string(), name.to_string(), size));
+                }
             }
         }
     }
 
-    let (installer_url, installer_name, installer_size) = match chosen_exe.or(chosen_msi) {
+    let (installer_url, installer_name, installer_size) = match primary_asset.or(secondary_asset) {
         Some((u, n, s)) => (Some(u), Some(n), s),
         None => (None, None, 0),
     };
@@ -138,6 +161,7 @@ pub fn parse_github_release_json(
     })
 }
 
+#[cfg(windows)]
 fn curl_exe_path() -> &'static str {
     let sys_curl = Path::new(r"C:\Windows\System32\curl.exe");
     if sys_curl.is_file() {
@@ -147,22 +171,27 @@ fn curl_exe_path() -> &'static str {
     }
 }
 
+#[cfg(not(windows))]
+fn curl_exe_path() -> &'static str {
+    "curl"
+}
+
 pub fn check_latest_release() -> Result<UpdateCheckResult, String> {
     let api_url = format!("https://api.github.com/repos/{GITHUB_REPO}/releases/latest");
     let ua = format!("ChromeBox/{CURRENT_VERSION}");
 
-    let output = Command::new(curl_exe_path())
-        .creation_flags(CREATE_NO_WINDOW)
-        .args([
-            "-fsSL",
-            "--max-time",
-            "15",
-            "-H",
-            "Accept: application/vnd.github+json",
-            "-H",
-            &format!("User-Agent: {ua}"),
-            &api_url,
-        ])
+    let mut cmd = Command::new(curl_exe_path());
+    apply_no_window(&mut cmd).args([
+        "-fsSL",
+        "--max-time",
+        "15",
+        "-H",
+        "Accept: application/vnd.github+json",
+        "-H",
+        &format!("User-Agent: {ua}"),
+        &api_url,
+    ]);
+    let output = cmd
         .output()
         .map_err(|e| format!("Gagal menjalankan curl untuk cek update: {e}"))?;
 
@@ -198,7 +227,11 @@ pub fn download_installer_to_temp(
         .trim()
         .to_string();
     let lc = file_name.to_lowercase();
-    if file_name.is_empty() || !(lc.ends_with(".exe") || lc.ends_with(".msi")) {
+    #[cfg(windows)]
+    let valid_ext = lc.ends_with(".exe") || lc.ends_with(".msi");
+    #[cfg(not(windows))]
+    let valid_ext = lc.ends_with(".appimage") || lc.ends_with(".deb");
+    if file_name.is_empty() || !valid_ext {
         return Err("Nama file installer tidak valid.".to_string());
     }
 
@@ -210,18 +243,18 @@ pub fn download_installer_to_temp(
 
     let ua = format!("ChromeBox/{CURRENT_VERSION}");
     let dest_str = dest.to_string_lossy().to_string();
-    let output = Command::new(curl_exe_path())
-        .creation_flags(CREATE_NO_WINDOW)
-        .args([
-            "-fSL",
-            "--max-time",
-            "180",
-            "-H",
-            &format!("User-Agent: {ua}"),
-            "-o",
-            &dest_str,
-            url_clean,
-        ])
+    let mut cmd = Command::new(curl_exe_path());
+    apply_no_window(&mut cmd).args([
+        "-fSL",
+        "--max-time",
+        "180",
+        "-H",
+        &format!("User-Agent: {ua}"),
+        "-o",
+        &dest_str,
+        url_clean,
+    ]);
+    let output = cmd
         .output()
         .map_err(|e| format!("Gagal mengunduh installer: {e}"))?;
 
@@ -245,6 +278,7 @@ pub fn download_installer_to_temp(
     Ok(dest)
 }
 
+#[cfg(windows)]
 pub fn launch_installer(path: &Path) -> Result<(), String> {
     if !path.is_file() {
         return Err("File installer tidak ditemukan.".to_string());
@@ -271,16 +305,56 @@ pub fn launch_installer(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(not(windows))]
+pub fn launch_installer(path: &Path) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    if !path.is_file() {
+        return Err("File installer tidak ditemukan.".to_string());
+    }
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_lowercase();
+
+    if ext == "appimage" {
+        if let Ok(meta) = fs::metadata(path) {
+            let mut perms = meta.permissions();
+            perms.set_mode(perms.mode() | 0o755);
+            let _ = fs::set_permissions(path, perms);
+        }
+        Command::new(path)
+            .spawn()
+            .map_err(|e| format!("Gagal menjalankan AppImage: {e}"))?;
+    } else {
+        Command::new("xdg-open")
+            .arg(path)
+            .spawn()
+            .map_err(|e| format!("Gagal membuka paket installer: {e}"))?;
+    }
+    Ok(())
+}
+
 pub fn open_external_url(url: &str) -> Result<(), String> {
     let clean = url.trim();
     if !(clean.starts_with("https://") || clean.starts_with("http://")) {
         return Err("URL tidak valid.".to_string());
     }
-    Command::new("cmd.exe")
-        .creation_flags(CREATE_NO_WINDOW)
-        .args(["/C", "start", "", clean])
-        .spawn()
-        .map_err(|e| format!("Gagal membuka browser: {e}"))?;
+    #[cfg(windows)]
+    {
+        Command::new("cmd.exe")
+            .creation_flags(CREATE_NO_WINDOW)
+            .args(["/C", "start", "", clean])
+            .spawn()
+            .map_err(|e| format!("Gagal membuka browser: {e}"))?;
+    }
+    #[cfg(not(windows))]
+    {
+        Command::new("xdg-open")
+            .arg(clean)
+            .spawn()
+            .map_err(|e| format!("Gagal membuka browser: {e}"))?;
+    }
     Ok(())
 }
 
@@ -316,6 +390,11 @@ mod tests {
                     "name": "ChromeBox_1.1.0_x64-setup.exe",
                     "size": 2200000,
                     "browser_download_url": "https://github.com/lklock17/ChromeBox/releases/download/v1.1.0/ChromeBox_1.1.0_x64-setup.exe"
+                },
+                {
+                    "name": "ChromeBox_1.1.0_amd64.AppImage",
+                    "size": 75000000,
+                    "browser_download_url": "https://github.com/lklock17/ChromeBox/releases/download/v1.1.0/ChromeBox_1.1.0_amd64.AppImage"
                 }
             ]
         }"#;
@@ -324,11 +403,22 @@ mod tests {
         assert!(res.has_update);
         assert_eq!(res.current_version, "1.0.0");
         assert_eq!(res.latest_version, "1.1.0");
-        assert_eq!(
-            res.installer_name.as_deref(),
-            Some("ChromeBox_1.1.0_x64-setup.exe")
-        );
-        assert_eq!(res.installer_size, 2_200_000);
+        #[cfg(windows)]
+        {
+            assert_eq!(
+                res.installer_name.as_deref(),
+                Some("ChromeBox_1.1.0_x64-setup.exe")
+            );
+            assert_eq!(res.installer_size, 2_200_000);
+        }
+        #[cfg(not(windows))]
+        {
+            assert_eq!(
+                res.installer_name.as_deref(),
+                Some("ChromeBox_1.1.0_amd64.AppImage")
+            );
+            assert_eq!(res.installer_size, 75_000_000);
+        }
 
         let same = parse_github_release_json(sample, "1.1.0").expect("should parse release json");
         assert!(!same.has_update);

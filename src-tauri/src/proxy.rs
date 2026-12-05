@@ -4,6 +4,7 @@ use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+#[cfg(windows)]
 use std::os::windows::process::CommandExt;
 use std::path::Path;
 use std::process::Command;
@@ -11,7 +12,16 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
+#[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+fn apply_no_window(cmd: &mut Command) -> &mut Command {
+    #[cfg(windows)]
+    {
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
 const FLASHPROXY_BASE_URL: &str = "https://www.flashproxy.com";
 const MAX_HTTP_HEADER_BYTES: usize = 32 * 1024;
 
@@ -1021,6 +1031,7 @@ fn handle_client_connection(mut client: TcpStream, target_mode: RelayTarget) -> 
 
 /* ---------------- Proxy Tester & FlashProxy API Client ---------------- */
 
+#[cfg(windows)]
 fn curl_exe_path() -> &'static str {
     let sys_curl = Path::new(r"C:\Windows\System32\curl.exe");
     if sys_curl.is_file() {
@@ -1028,6 +1039,11 @@ fn curl_exe_path() -> &'static str {
     } else {
         "curl.exe"
     }
+}
+
+#[cfg(not(windows))]
+fn curl_exe_path() -> &'static str {
+    "curl"
 }
 
 pub fn test_proxy_connection(proxy_raw: &str) -> Result<ProxyTestResult, String> {
@@ -1040,7 +1056,7 @@ pub fn test_proxy_connection(proxy_raw: &str) -> Result<ProxyTestResult, String>
 
     let start = Instant::now();
     let mut cmd = Command::new(curl_exe_path());
-    cmd.creation_flags(CREATE_NO_WINDOW).args([
+    apply_no_window(&mut cmd).args([
         "-sS",
         "--max-time",
         "14",
@@ -1101,7 +1117,7 @@ pub fn test_proxy_connection(proxy_raw: &str) -> Result<ProxyTestResult, String>
 
     // Fallback endpoint: api.ipify.org
     let mut fallback = Command::new(curl_exe_path());
-    fallback.creation_flags(CREATE_NO_WINDOW).args([
+    apply_no_window(&mut fallback).args([
         "-sS",
         "--max-time",
         "12",
@@ -1193,7 +1209,7 @@ fn flashproxy_request(
     let auth_hdr = format!("Authorization: Bearer {key}");
 
     let mut cmd = Command::new(curl_exe_path());
-    cmd.creation_flags(CREATE_NO_WINDOW).args([
+    apply_no_window(&mut cmd).args([
         "-sS",
         "--max-time",
         "20",
