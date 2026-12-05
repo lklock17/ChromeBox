@@ -3,6 +3,7 @@ mod chrome;
 mod scanner;
 mod store;
 mod uia_scanner;
+mod updater;
 
 use auto_login::{
     looks_like_account_input, parse_profile_account_input, AutoLoginJobSnapshot, AutoLoginState,
@@ -64,6 +65,7 @@ pub struct DashboardPayload {
     pub ag_statuses: HashMap<String, AgStatusRecord>,
     pub scanner: ScanQueueSnapshot,
     pub auto_login_jobs: Vec<AutoLoginJobSnapshot>,
+    pub app_version: String,
     pub extension_dir: String,
     pub chrome_exe: String,
     pub user_data_dir: String,
@@ -227,6 +229,7 @@ async fn get_dashboard_data(
             ag_statuses: snapshot.ag_statuses,
             scanner: scan_snap,
             auto_login_jobs: login_snap,
+            app_version: updater::CURRENT_VERSION.to_string(),
             extension_dir: resolve_extension_dir().to_string_lossy().to_string(),
             chrome_exe,
             user_data_dir,
@@ -863,6 +866,38 @@ fn open_profile_folder(
     open_in_explorer(&path)
 }
 
+#[tauri::command]
+async fn check_for_updates() -> Result<updater::UpdateCheckResult, String> {
+    tauri::async_runtime::spawn_blocking(updater::check_latest_release)
+        .await
+        .map_err(|e| format!("Gagal mengecek update: {e}"))?
+}
+
+#[tauri::command]
+async fn download_and_install_update(
+    app: tauri::AppHandle,
+    installer_url: String,
+    installer_name: String,
+) -> Result<(), String> {
+    let path = tauri::async_runtime::spawn_blocking(move || {
+        updater::download_installer_to_temp(&installer_url, &installer_name)
+    })
+    .await
+    .map_err(|e| format!("Gagal mengunduh update: {e}"))??;
+
+    updater::launch_installer(&path)?;
+    thread::spawn(move || {
+        thread::sleep(Duration::from_millis(350));
+        app.exit(0);
+    });
+    Ok(())
+}
+
+#[tauri::command]
+fn open_external_url(url: String) -> Result<(), String> {
+    updater::open_external_url(&url)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -903,6 +938,9 @@ pub fn run() {
             dismiss_auto_login_job,
             update_settings,
             open_profile_folder,
+            check_for_updates,
+            download_and_install_update,
+            open_external_url,
         ])
         .run(tauri::generate_context!())
         .expect("error while running ChromeBox Tauri application");

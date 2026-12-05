@@ -593,6 +593,11 @@ pub fn read_chrome_profiles(user_data_dir: &Path) -> Result<Vec<RawChromeProfile
             continue;
         }
 
+        let profile_path = user_data_dir.join(dir);
+        if !profile_path.is_dir() {
+            continue;
+        }
+
         let name = info
             .get("name")
             .and_then(Value::as_str)
@@ -653,7 +658,6 @@ pub fn read_chrome_profiles(user_data_dir: &Path) -> Result<Vec<RawChromeProfile
             .unwrap_or("Google Profile Picture.png")
             .to_string();
 
-        let profile_path = user_data_dir.join(dir);
         let avatar_path = profile_path.join(&avatar_file);
         let fallback_path = profile_path.join("Google Profile Picture.png");
         let resolved_avatar_file = if avatar_path.is_file() {
@@ -868,6 +872,15 @@ pub fn next_profile_directory_name(user_data_dir: &Path, requested: Option<&str>
     if let Ok(profiles) = read_chrome_profiles(user_data_dir) {
         for p in profiles {
             used.insert(p.directory.to_lowercase());
+        }
+    }
+    if let Ok(raw) = fs::read_to_string(user_data_dir.join("Local State")) {
+        if let Ok(json) = serde_json::from_str::<Value>(&raw) {
+            if let Some(cache) = json.pointer("/profile/info_cache").and_then(Value::as_object) {
+                for dir in cache.keys() {
+                    used.insert(dir.to_lowercase());
+                }
+            }
         }
     }
 
@@ -1177,5 +1190,33 @@ mod tests {
             Some(&serde_json::json!("Default"))
         );
         assert!(!remove_profile_from_local_state_json(&mut json, "Profile 9"));
+    }
+
+    #[test]
+    fn test_read_chrome_profiles_skips_missing_folders() {
+        let base = std::env::temp_dir().join(format!("cb_test_ghost_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("Profile 1")).expect("create Profile 1 dir");
+
+        let local_state = serde_json::json!({
+            "profile": {
+                "info_cache": {
+                    "Profile 1": { "name": "Aktif" },
+                    "Profile 2": { "name": "Hantu Terhapus" }
+                }
+            }
+        });
+        fs::write(
+            base.join("Local State"),
+            serde_json::to_string(&local_state).unwrap(),
+        )
+        .expect("write Local State");
+
+        let profiles = read_chrome_profiles(&base).expect("read_chrome_profiles should succeed");
+        assert_eq!(profiles.len(), 1);
+        assert_eq!(profiles[0].directory, "Profile 1");
+        assert_eq!(profiles[0].name, "Aktif");
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

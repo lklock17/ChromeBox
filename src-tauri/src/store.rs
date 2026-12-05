@@ -108,6 +108,8 @@ pub struct AppSettings {
     pub scan_threads: usize,
     #[serde(default = "default_true")]
     pub auto_submit_appeal: bool,
+    #[serde(default = "default_true")]
+    pub auto_check_updates: bool,
 }
 
 impl Default for AppSettings {
@@ -121,6 +123,7 @@ impl Default for AppSettings {
             split_multi_accounts: false,
             scan_threads: default_scan_threads(),
             auto_submit_appeal: true,
+            auto_check_updates: true,
         }
     }
 }

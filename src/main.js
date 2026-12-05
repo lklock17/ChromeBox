@@ -23,6 +23,11 @@ const state = {
     manualFound: 0,
   },
   autoLoginJobs: [],
+  appVersion: "",
+  updateInfo: null,
+  updateDismissed: false,
+  updateChecking: false,
+  updateInstalling: false,
   extensionDir: "",
   settings: {
     chromeExeOverride: "",
@@ -33,6 +38,7 @@ const state = {
     splitMultiAccounts: false,
     scanThreads: 3,
     autoSubmitAppeal: true,
+    autoCheckUpdates: true,
   },
   chromeExe: "",
   userDataDir: "",
@@ -71,6 +77,9 @@ const el = {
   btnViewGrid: document.getElementById("btnViewGrid"),
   btnViewList: document.getElementById("btnViewList"),
   btnRefresh: document.getElementById("btnRefresh"),
+  appVersionLabel: document.getElementById("appVersionLabel"),
+  btnCheckUpdate: document.getElementById("btnCheckUpdate"),
+  updateBar: document.getElementById("updateBar"),
   scanBar: document.getElementById("scanBar"),
   loginBar: document.getElementById("loginBar"),
   contextBanner: document.getElementById("contextBanner"),
@@ -277,16 +286,22 @@ async function loadDashboard(showNotify = false) {
     state.agStatuses = data.agStatuses || {};
     state.scanner = data.scanner || state.scanner;
     state.autoLoginJobs = data.autoLoginJobs || [];
+    state.appVersion = data.appVersion || state.appVersion || "1.1.0";
     state.extensionDir = data.extensionDir || "";
     state.settings = data.settings || state.settings;
     state.chromeExe = data.chromeExe || "";
     state.userDataDir = data.userDataDir || "";
     state.chromeError = data.chromeError || null;
 
+    if (el.appVersionLabel) {
+      el.appVersionLabel.textContent = `ChromeBox v${state.appVersion}`;
+    }
+
     el.sortSelect.value = state.settings.sortBy || "recent";
     syncViewToggleButtons();
     syncSplitModeButton();
     renderChromeStatus();
+    renderUpdateBar();
     renderScanBar();
     renderLoginBar();
     renderSidebarCountsAndGroups();
@@ -1824,6 +1839,10 @@ function openSettingsModal() {
           <input type="checkbox" name="autoSubmitAppeal" ${state.settings.autoSubmitAppeal !== false ? "checked" : ""} />
           <span>Auto centang ToS &amp; klik Submit Appeal saat scan menemukan akun suspend</span>
         </label>
+        <label class="checkbox-row">
+          <input type="checkbox" name="autoCheckUpdates" ${state.settings.autoCheckUpdates !== false ? "checked" : ""} />
+          <span>Cek pembaruan otomatis dari GitHub saat ChromeBox dibuka</span>
+        </label>
         <div class="form-field">
           <label>Default Thread Scan Antigravity (1 - 5)</label>
           <input type="text" name="scanThreads" value="${esc(state.settings.scanThreads || 3)}" />
@@ -1839,12 +1858,19 @@ function openSettingsModal() {
           <span class="form-hint">Terdeteksi: ${esc(state.userDataDir || "Tidak ditemukan")}</span>
         </div>
       </div>
-      <div class="modal-footer">
-        <button type="button" class="btn-secondary" data-close-modal>Batal</button>
-        <button type="submit" class="btn-primary">Simpan Pengaturan</button>
+      <div class="modal-footer modal-footer-split">
+        <button type="button" class="btn-secondary" id="btnSettingsCheckUpdate">Cek Update Sekarang</button>
+        <div style="display:flex;gap:8px;">
+          <button type="button" class="btn-secondary" data-close-modal>Batal</button>
+          <button type="submit" class="btn-primary">Simpan Pengaturan</button>
+        </div>
       </div>
     </form>
   `);
+
+  document.getElementById("btnSettingsCheckUpdate")?.addEventListener("click", async () => {
+    await checkForUpdates(true);
+  });
 
   document.getElementById("formSettings").addEventListener("submit", async (e) => {
     e.preventDefault();
@@ -1855,6 +1881,7 @@ function openSettingsModal() {
       minimizeOnLaunch: fd.get("minimizeOnLaunch") === "on",
       splitMultiAccounts: fd.get("splitMultiAccounts") === "on",
       autoSubmitAppeal: fd.get("autoSubmitAppeal") === "on",
+      autoCheckUpdates: fd.get("autoCheckUpdates") === "on",
       scanThreads: parsedThreads,
       chromeExeOverride: String(fd.get("chromeExeOverride") || "").trim(),
       userDataDirOverride: String(fd.get("userDataDirOverride") || "").trim(),
@@ -1877,6 +1904,152 @@ async function persistSettingsPatch(patch) {
     await invoke("update_settings", { settings: state.settings });
   } catch {
     // Non-fatal
+  }
+}
+
+function formatBytesMb(bytes) {
+  if (!bytes || bytes <= 0) return "";
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MiB`;
+}
+
+function renderUpdateBar() {
+  if (!el.updateBar || !el.btnCheckUpdate) return;
+  const info = state.updateInfo;
+  if (info && info.hasUpdate) {
+    el.btnCheckUpdate.classList.add("has-update");
+    el.btnCheckUpdate.textContent = `Update v${info.latestVersion}!`;
+  } else {
+    el.btnCheckUpdate.classList.remove("has-update");
+    el.btnCheckUpdate.textContent = state.updateChecking ? "Mengecek..." : "Cek Update";
+  }
+
+  if (!info || !info.hasUpdate || state.updateDismissed) {
+    el.updateBar.classList.add("hidden");
+    el.updateBar.innerHTML = "";
+    return;
+  }
+
+  el.updateBar.innerHTML = `
+    <div class="update-bar-row">
+      <div class="update-bar-text">
+        <span class="login-status-badge login-status-success">Update Tersedia</span>
+        <strong>ChromeBox v${esc(info.latestVersion)}</strong>
+        <span>(terpasang v${esc(info.currentVersion)})</span>
+      </div>
+      <div class="scan-job-btns">
+        <button class="mini-pill-btn green" id="btnOpenUpdateModal">Lihat &amp; Update</button>
+        <button class="mini-pill-btn gray" id="btnDismissUpdateBar">Tutup</button>
+      </div>
+    </div>
+  `;
+  el.updateBar.classList.remove("hidden");
+}
+
+function openUpdateModal(info) {
+  const hasUpd = Boolean(info && info.hasUpdate);
+  const sizeTxt = info?.installerSize ? ` (${formatBytesMb(info.installerSize)})` : "";
+  const canAutoInstall = Boolean(hasUpd && info?.installerUrl && info?.installerName);
+  const notesText = (info?.releaseNotes || "").trim() || "Tidak ada catatan rilis tambahan.";
+
+  openModal(`
+    <div class="modal-header">
+      <h2>${hasUpd ? `Pembaruan Tersedia: v${esc(info.latestVersion)}` : "Pembaruan ChromeBox"}</h2>
+      <button class="icon-btn-sm" data-close-modal>${ICONS.close}</button>
+    </div>
+    <div class="modal-body">
+      <div class="mode-preview-pill ${hasUpd ? "mode-auto" : "mode-email"}">
+        ${
+          hasUpd
+            ? `Versi baru <strong>v${esc(info.latestVersion)}</strong> tersedia (terpasang: v${esc(info.currentVersion)})`
+            : `ChromeBox sudah versi terbaru (<strong>v${esc(info?.currentVersion || state.appVersion)}</strong>)`
+        }
+      </div>
+      ${
+        info?.installerName
+          ? `<div class="form-hint">Installer: <code>${esc(info.installerName)}</code>${esc(sizeTxt)}</div>`
+          : ""
+      }
+      <div class="form-field">
+        <label>Catatan Rilis (${esc(info?.releaseName || "")})</label>
+        <pre class="release-notes-box">${esc(notesText)}</pre>
+      </div>
+    </div>
+    <div class="modal-footer modal-footer-split">
+      <button type="button" class="btn-secondary" id="btnModalRecheckUpdate">Cek Ulang</button>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;">
+        <button type="button" class="btn-secondary" id="btnOpenReleasePage">Buka Halaman Release</button>
+        ${
+          canAutoInstall
+            ? `<button type="button" class="btn-primary" id="btnInstallUpdateNow">Download &amp; Install Otomatis</button>`
+            : `<button type="button" class="btn-primary" data-close-modal>Tutup</button>`
+        }
+      </div>
+    </div>
+  `);
+
+  document.getElementById("btnModalRecheckUpdate")?.addEventListener("click", async () => {
+    await checkForUpdates(true);
+  });
+
+  document.getElementById("btnOpenReleasePage")?.addEventListener("click", async () => {
+    const url = info?.releaseUrl || "https://github.com/lklock17/ChromeBox/releases";
+    try {
+      await invoke("open_external_url", { url });
+    } catch (err) {
+      showToast(String(err), "error");
+    }
+  });
+
+  const installBtn = document.getElementById("btnInstallUpdateNow");
+  if (installBtn) {
+    installBtn.addEventListener("click", async () => {
+      if (state.updateInstalling) return;
+      state.updateInstalling = true;
+      installBtn.disabled = true;
+      installBtn.textContent = "Mengunduh installer...";
+      try {
+        await invoke("download_and_install_update", {
+          installerUrl: info.installerUrl,
+          installerName: info.installerName,
+        });
+        showToast("Installer dijalankan — ChromeBox akan menutup untuk update...", "success");
+      } catch (err) {
+        state.updateInstalling = false;
+        installBtn.disabled = false;
+        installBtn.textContent = "Download & Install Otomatis";
+        showToast(String(err), "error");
+      }
+    });
+  }
+}
+
+async function checkForUpdates(manual = false) {
+  if (state.updateChecking) return;
+  state.updateChecking = true;
+  renderUpdateBar();
+  try {
+    const res = await invoke("check_for_updates");
+    state.updateInfo = res;
+    if (res.hasUpdate) {
+      state.updateDismissed = false;
+    }
+    state.updateChecking = false;
+    renderUpdateBar();
+
+    if (manual) {
+      if (res.hasUpdate) {
+        openUpdateModal(res);
+      } else {
+        showToast(`ChromeBox sudah versi terbaru (v${res.currentVersion})`, "success");
+        openUpdateModal(res);
+      }
+    }
+  } catch (err) {
+    state.updateChecking = false;
+    renderUpdateBar();
+    if (manual) {
+      showToast(String(err), "error");
+    }
   }
 }
 
@@ -1931,6 +2104,21 @@ function bindEvents() {
   el.btnAddGroup.addEventListener("click", openAddGroupModal);
   el.btnNewProfile.addEventListener("click", openNewChromeProfileModal);
   el.btnSettings.addEventListener("click", openSettingsModal);
+  el.btnCheckUpdate?.addEventListener("click", () => {
+    if (state.updateInfo && state.updateInfo.hasUpdate) {
+      openUpdateModal(state.updateInfo);
+    } else {
+      checkForUpdates(true);
+    }
+  });
+  el.updateBar?.addEventListener("click", (e) => {
+    if (e.target.closest("#btnOpenUpdateModal") && state.updateInfo) {
+      openUpdateModal(state.updateInfo);
+    } else if (e.target.closest("#btnDismissUpdateBar")) {
+      state.updateDismissed = true;
+      renderUpdateBar();
+    }
+  });
   el.btnSplitMode.addEventListener("click", toggleSplitMode);
   el.btnScanAg.addEventListener("click", openScanModal);
   el.btnRefresh.addEventListener("click", () => {
@@ -2206,4 +2394,8 @@ function bindEvents() {
 
 hydrateStaticIcons();
 bindEvents();
-loadDashboard(false);
+loadDashboard(false).then(() => {
+  if (state.settings.autoCheckUpdates !== false) {
+    setTimeout(() => checkForUpdates(false), 2500);
+  }
+});
