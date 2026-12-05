@@ -2045,6 +2045,9 @@ mod tests {
     #[test]
     fn test_real_local_state_auth_plans_and_multi_accounts() {
         if let Ok(dir) = resolve_user_data_dir("") {
+            if !dir.join("Local State").is_file() {
+                return;
+            }
             let profiles = read_chrome_profiles(&dir).expect("Local State should parse");
             assert!(!profiles.is_empty(), "Expected at least one Chrome profile");
             let logged_in = profiles.iter().filter(|p| p.auth_status == "logged_in").count();
