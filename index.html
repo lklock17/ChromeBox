@@ -15,7 +15,7 @@
             <span id="titlebarLogo" class="titlebar-logo" data-tauri-drag-region></span>
             <span class="titlebar-title" data-tauri-drag-region>ChromeBox</span>
             <span class="titlebar-sub" data-tauri-drag-region>Chrome Profile Panel</span>
-            <span id="titlebarVersion" class="titlebar-ver" data-tauri-drag-region>v1.3.1</span>
+            <span id="titlebarVersion" class="titlebar-ver" data-tauri-drag-region>v1.4.7</span>
           </div>
         </div>
         <div class="titlebar-drag-spacer" data-tauri-drag-region></div>
@@ -37,7 +37,7 @@
         </div>
 
         <div class="sidebar-scroll">
-          <nav class="nav-section">
+          <nav class="nav-section" aria-label="Tampilan">
             <div class="nav-label">Tampilan</div>
             <button class="nav-item active" data-filter="all" title="Semua Profil">
               <span class="nav-icon" data-icon="grid"></span>
@@ -66,7 +66,16 @@
             </button>
           </nav>
 
-          <nav class="nav-section">
+          <nav class="nav-section" aria-label="Alat">
+            <div class="nav-label">Alat</div>
+            <button class="nav-item" data-filter="authenticator" title="2FA Authenticator (TOTP)">
+              <span class="nav-icon icon-auth2fa" data-icon="key"></span>
+              <span class="nav-title">2FA Authenticator</span>
+              <span class="nav-badge" id="countAuth2fa">0</span>
+            </button>
+          </nav>
+
+          <nav class="nav-section" aria-label="Antigravity">
             <div class="nav-label">Antigravity</div>
             <button class="nav-item" data-filter="ag_active" title="AG Aktif (Hidup)">
               <span class="nav-icon icon-ag-active" data-icon="shieldCheck"></span>
@@ -85,7 +94,7 @@
             </button>
           </nav>
 
-          <nav class="nav-section">
+          <nav class="nav-section" aria-label="Status dan Plan">
             <div class="nav-label">Status &amp; Plan</div>
             <button class="nav-item" data-filter="logged_in" title="Login Aktif">
               <span class="nav-icon icon-in" data-icon="userCheck"></span>
@@ -136,7 +145,7 @@
             <button id="btnSettings" class="icon-btn" title="Pengaturan"></button>
           </div>
           <div class="app-version-row">
-            <span id="appVersionLabel">ChromeBox v1.4.6</span>
+            <span id="appVersionLabel">ChromeBox v1.4.7</span>
             <button id="btnCheckUpdate" class="version-update-btn" title="Cek pembaruan dari GitHub">
               <span class="btn-icon" data-icon="arrowUpCircle"></span>
               <span class="btn-label">Cek Update</span>
@@ -164,6 +173,11 @@
             <button id="btnSplitMode" class="btn-toolbar" title="Pisahkan profil multi-akun menjadi kartu terpisah per akun">
               <span data-icon="split"></span>
               <span>Pisah Akun</span>
+            </button>
+
+            <button id="btnOpenAuth2fa" class="btn-toolbar" title="Buka 2FA Authenticator (TOTP)" aria-pressed="false">
+              <span data-icon="key"></span>
+              <span>2FA</span>
             </button>
 
             <button id="btnScanAg" class="btn-scan" title="Scan status Antigravity (3 paralel otomatis)">
@@ -202,6 +216,7 @@
 
         <section class="content-scroll">
           <div id="profileContainer" class="profile-grid"></div>
+          <div id="auth2faView" class="auth2fa-view hidden"></div>
           <div id="emptyState" class="empty-state hidden"></div>
         </section>
       </main>

@@ -10,6 +10,13 @@ const state = {
   agStatuses: {},
   accountPlans: {},
   accountCredentials: {},
+  totpEntries: [],
+  totpCodes: {},
+  totpLastPeriod: -1,
+  totpQuickInput: "",
+  totpQuickPreview: null,
+  totpQuickError: "",
+  totpModalActive: null,
   forwarders: {},
   mailApiConfig: {
     baseUrl: "https://mail.devcurl.me",
@@ -97,6 +104,7 @@ const el = {
   countRecent: document.getElementById("countRecent"),
   countCustom: document.getElementById("countCustom"),
   countWithProxy: document.getElementById("countWithProxy"),
+  countAuth2fa: document.getElementById("countAuth2fa"),
   countAgActive: document.getElementById("countAgActive"),
   countAgSuspended: document.getElementById("countAgSuspended"),
   countAgUnchecked: document.getElementById("countAgUnchecked"),
@@ -113,6 +121,7 @@ const el = {
   searchInput: document.getElementById("searchInput"),
   btnClearSearch: document.getElementById("btnClearSearch"),
   btnSplitMode: document.getElementById("btnSplitMode"),
+  btnOpenAuth2fa: document.getElementById("btnOpenAuth2fa"),
   btnScanAg: document.getElementById("btnScanAg"),
   sortSelect: document.getElementById("sortSelect"),
   btnViewGrid: document.getElementById("btnViewGrid"),
@@ -127,6 +136,7 @@ const el = {
   contextBanner: document.getElementById("contextBanner"),
   errorBanner: document.getElementById("errorBanner"),
   profileContainer: document.getElementById("profileContainer"),
+  auth2faView: document.getElementById("auth2faView"),
   emptyState: document.getElementById("emptyState"),
   modalBackdrop: document.getElementById("modalBackdrop"),
   modalDialog: document.getElementById("modalDialog"),
@@ -480,6 +490,7 @@ async function loadDashboard(showNotify = false) {
     state.agStatuses = data.agStatuses || {};
     state.accountPlans = data.accountPlans || {};
     state.accountCredentials = data.accountCredentials || {};
+    state.totpEntries = data.totpEntries || [];
     state.forwarders = data.forwarders || {};
     state.mailApiConfig = {
       baseUrl: "https://mail.devcurl.me",
@@ -492,7 +503,7 @@ async function loadDashboard(showNotify = false) {
     state.autoLoginJobs = data.autoLoginJobs || [];
     state.proxyConfig = { ...state.proxyConfig, ...(data.proxyConfig || {}) };
     state.activeRelays = data.activeRelays || 0;
-    state.appVersion = data.appVersion || state.appVersion || "1.4.6";
+    state.appVersion = data.appVersion || state.appVersion || "1.4.7";
     state.extensionDir = data.extensionDir || "";
     state.settings = data.settings || state.settings;
     state.chromeExe = data.chromeExe || "";
@@ -517,6 +528,9 @@ async function loadDashboard(showNotify = false) {
     renderForwarderBar();
     renderSidebarCountsAndGroups();
     renderProfiles();
+    if (state.activeFilter === "authenticator") {
+      refreshTotpCodes();
+    }
 
     if (showNotify) {
       showToast(`Daftar profil diperbarui (${state.profiles.length} profil Chrome)`, "success");
@@ -1053,6 +1067,14 @@ function renderSidebarCountsAndGroups() {
   el.countRecent.textContent = String(recentCount);
   el.countCustom.textContent = String(customItems.length);
   if (el.countWithProxy) el.countWithProxy.textContent = String(withProxyCount);
+  if (el.countAuth2fa) {
+    el.countAuth2fa.textContent = String((state.totpEntries || []).length);
+  }
+  if (el.btnOpenAuth2fa) {
+    const isAuthActive = state.activeFilter === "authenticator";
+    el.btnOpenAuth2fa.classList.toggle("active", isAuthActive);
+    el.btnOpenAuth2fa.setAttribute("aria-pressed", isAuthActive ? "true" : "false");
+  }
   el.countAgActive.textContent = String(agActiveCount);
   el.countAgSuspended.textContent = String(agSuspendedCount);
   el.countAgUnchecked.textContent = String(agUncheckedCount);
@@ -1576,7 +1598,485 @@ function renderActionsHtml(item) {
   `;
 }
 
+const TOTP_RING_CIRCUMFERENCE = 2 * Math.PI * 14;
+
+function formatTotpSix(code) {
+  const clean = String(code || "").replace(/\s+/g, "");
+  if (clean.length === 6) return `${clean.slice(0, 3)} ${clean.slice(3)}`;
+  return clean || "--- ---";
+}
+
+function currentTotpRemaining() {
+  return 30 - (Math.floor(Date.now() / 1000) % 30);
+}
+
+function currentTotpPeriod() {
+  return Math.floor(Date.now() / 1000 / 30);
+}
+
+async function refreshTotpCodes() {
+  try {
+    const list = await invoke("get_totp_live_codes");
+    const map = {};
+    for (const item of list || []) {
+      if (item && item.id) {
+        map[item.id] = item;
+      }
+    }
+    state.totpCodes = map;
+    state.totpLastPeriod = currentTotpPeriod();
+    patchAuth2faLiveDisplay();
+  } catch {
+    // Non-fatal
+  }
+}
+
+let totpQuickReqSeq = 0;
+async function updateTotpQuickPreview(rawInput) {
+  state.totpQuickInput = rawInput;
+  const trimmed = String(rawInput || "").trim();
+  const reqId = ++totpQuickReqSeq;
+  if (!trimmed) {
+    state.totpQuickPreview = null;
+    state.totpQuickError = "";
+    renderTotpQuickResultHtml();
+    return;
+  }
+  try {
+    const res = await invoke("preview_totp_input", { raw: trimmed });
+    if (reqId !== totpQuickReqSeq) return;
+    state.totpQuickPreview = res;
+    state.totpQuickError = "";
+  } catch (err) {
+    if (reqId !== totpQuickReqSeq) return;
+    state.totpQuickPreview = null;
+    state.totpQuickError = String(err || "Secret 2FA tidak valid");
+  }
+  renderTotpQuickResultHtml();
+}
+
+function renderTotpQuickResultHtml() {
+  const box = el.auth2faView?.querySelector("#totpQuickResult");
+  if (!box) return;
+  if (!state.totpQuickInput.trim()) {
+    box.className = "auth2fa-quick-result hidden";
+    box.innerHTML = "";
+    return;
+  }
+  if (state.totpQuickError) {
+    box.className = "auth2fa-quick-result is-error";
+    box.textContent = state.totpQuickError;
+    return;
+  }
+  if (!state.totpQuickPreview) {
+    box.className = "auth2fa-quick-result hidden";
+    box.innerHTML = "";
+    return;
+  }
+  const rem = currentTotpRemaining();
+  const expClass = rem <= 5 ? "is-expiring" : "";
+  const suggested = [state.totpQuickPreview.suggestedIssuer, state.totpQuickPreview.suggestedName]
+    .filter(Boolean)
+    .join(" — ");
+  box.className = "auth2fa-quick-result";
+  box.innerHTML = `
+    <span class="auth2fa-quick-code ${expClass}" data-totp-quick-code="1">${esc(formatTotpSix(state.totpQuickPreview.code))}</span>
+    <span class="auth2fa-quick-meta" data-totp-rem-text="1">${rem}s</span>
+    ${suggested ? `<span class="auth2fa-quick-meta">(${esc(suggested)})</span>` : ""}
+    <div style="margin-left:auto;display:flex;gap:6px;flex-wrap:wrap;">
+      <button type="button" class="mini-pill-btn gray" id="btnTotpQuickCopy">Salin</button>
+      <button type="button" class="mini-pill-btn green" id="btnTotpQuickSave">Simpan + Beri Nama</button>
+    </div>
+  `;
+}
+
+function patchAuth2faLiveDisplay() {
+  const rem = currentTotpRemaining();
+  const expiring = rem <= 5;
+  const offset = TOTP_RING_CIRCUMFERENCE * (1 - rem / 30);
+
+  if (el.auth2faView && !el.auth2faView.classList.contains("hidden")) {
+    el.auth2faView.querySelectorAll("[data-totp-code-text]").forEach((node) => {
+      const id = node.getAttribute("data-totp-code-text") || "";
+      const info = state.totpCodes[id];
+      node.textContent = info && info.valid ? formatTotpSix(info.code) : "INVALID";
+    });
+    el.auth2faView.querySelectorAll("[data-totp-copy]").forEach((btn) => {
+      btn.classList.toggle("is-expiring", expiring);
+    });
+    el.auth2faView.querySelectorAll("[data-totp-rem-text]").forEach((node) => {
+      node.textContent = `${rem}s`;
+    });
+    el.auth2faView.querySelectorAll("[data-totp-ring-wrap]").forEach((wrap) => {
+      wrap.classList.toggle("is-expiring", expiring);
+    });
+    el.auth2faView.querySelectorAll("[data-totp-ring-progress]").forEach((circle) => {
+      circle.setAttribute("stroke-dashoffset", offset.toFixed(2));
+    });
+    const quickCodeNode = el.auth2faView.querySelector("[data-totp-quick-code]");
+    if (quickCodeNode && state.totpQuickPreview) {
+      quickCodeNode.textContent = formatTotpSix(state.totpQuickPreview.code);
+      quickCodeNode.classList.toggle("is-expiring", expiring);
+    }
+  }
+
+  const modalBox = el.modalDialog?.querySelector("#totpModalPreview");
+  if (modalBox && state.totpModalActive?.preview) {
+    const codeEl = modalBox.querySelector("[data-totp-modal-code]");
+    const remEl = modalBox.querySelector("[data-totp-modal-rem]");
+    if (codeEl) codeEl.textContent = formatTotpSix(state.totpModalActive.preview.code);
+    if (remEl) remEl.textContent = `${rem}s`;
+  }
+}
+
+function renderAuth2faView() {
+  if (!el.auth2faView) return;
+  const q = state.search.trim().toLowerCase();
+  const entries = [...(state.totpEntries || [])]
+    .filter((entry) => {
+      if (!q) return true;
+      const hay = `${entry.name || ""} ${entry.issuer || ""}`.toLowerCase();
+      return hay.includes(q);
+    })
+    .sort((a, b) => {
+      if (Boolean(a.pinned) !== Boolean(b.pinned)) return a.pinned ? -1 : 1;
+      return String(a.name || "").localeCompare(String(b.name || ""), undefined, {
+        numeric: true,
+        sensitivity: "base",
+      });
+    });
+
+  const rem = currentTotpRemaining();
+  const expiring = rem <= 5;
+  const offset = (TOTP_RING_CIRCUMFERENCE * (1 - rem / 30)).toFixed(2);
+  const circ = TOTP_RING_CIRCUMFERENCE.toFixed(2);
+  const prevQuickFocused = document.activeElement?.id === "totpQuickSecret";
+  const prevSelStart = prevQuickFocused ? document.activeElement.selectionStart : null;
+
+  let listHtml = "";
+  if (entries.length === 0) {
+    listHtml = `
+      <div class="auth2fa-empty">
+        <h3>${q ? "Tidak ada akun 2FA yang cocok" : "Belum ada akun 2FA tersimpan"}</h3>
+        <p>${
+          q
+            ? `Pencarian "${esc(state.search)}" tidak menemukan akun 2FA.`
+            : "Tambahkan secret 2FA (Base32, otpauth://, atau email|password|2fa) agar ChromeBox bisa membuat kode 6 digit otomatis seperti Google Authenticator."
+        }</p>
+        ${
+          q
+            ? `<button type="button" class="btn-secondary" id="btnTotpResetSearch">Bersihkan Pencarian</button>`
+            : `<div class="auth2fa-empty-actions">
+                <button type="button" class="btn-primary" id="btnAddTotpEmpty">${ICONS.plus}<span>Tambah 2FA</span></button>
+                <button type="button" class="btn-secondary" id="btnImportTotpEmpty">Import dari Profil</button>
+              </div>`
+        }
+      </div>
+    `;
+  } else {
+    listHtml = `
+      <div class="auth2fa-grid">
+        ${entries
+          .map((entry) => {
+            const info = state.totpCodes[entry.id];
+            const codeDisplay = info && info.valid ? formatTotpSix(info.code) : "--- ---";
+            const pinTitle = entry.pinned ? "Lepas sematan 2FA" : "Sematkan 2FA ke atas";
+            return `
+              <article class="auth2fa-card ${entry.pinned ? "is-pinned" : ""}">
+                <div class="auth2fa-card-head">
+                  <div class="auth2fa-avatar" aria-hidden="true">${esc(initialsOf(entry.name || entry.issuer || "2F"))}</div>
+                  <div class="auth2fa-titles">
+                    <div class="auth2fa-name" title="${esc(entry.name)}">${esc(entry.name)}</div>
+                    ${entry.issuer ? `<span class="auth2fa-issuer">${esc(entry.issuer)}</span>` : ""}
+                  </div>
+                  <div class="auth2fa-card-actions">
+                    <button type="button" class="card-action-btn ${entry.pinned ? "pinned" : ""}" data-totp-pin="${esc(entry.id)}" title="${pinTitle}" aria-label="${entry.pinned ? `Lepas sematan 2FA ${esc(entry.name)}` : `Sematkan 2FA ${esc(entry.name)}`}">${entry.pinned ? ICONS.starFilled : ICONS.star}</button>
+                    <button type="button" class="card-action-btn" data-totp-edit="${esc(entry.id)}" title="Edit nama &amp; secret 2FA" aria-label="Edit 2FA ${esc(entry.name)}">${ICONS.edit}</button>
+                    <button type="button" class="card-action-btn danger" data-totp-delete="${esc(entry.id)}" title="Hapus akun 2FA" aria-label="Hapus 2FA ${esc(entry.name)}">${ICONS.trash}</button>
+                  </div>
+                </div>
+                <div class="auth2fa-code-row">
+                  <button type="button" class="auth2fa-code-btn ${expiring ? "is-expiring" : ""}" data-totp-copy="${esc(entry.id)}" aria-label="Salin kode 2FA untuk ${esc(entry.name)}" title="Klik untuk menyalin kode 6 digit">
+                    <span data-totp-code-text="${esc(entry.id)}">${esc(codeDisplay)}</span>
+                    <span class="auth2fa-copy-icon" aria-hidden="true">${ICONS.copy}</span>
+                  </button>
+                  <div class="auth2fa-ring-wrap ${expiring ? "is-expiring" : ""}" data-totp-ring-wrap="1" title="Kode berganti setiap 30 detik">
+                    <svg class="auth2fa-ring-svg" viewBox="0 0 36 36" aria-hidden="true">
+                      <circle class="auth2fa-ring-track" cx="18" cy="18" r="14"></circle>
+                      <circle class="auth2fa-ring-progress" data-totp-ring-progress="1" cx="18" cy="18" r="14" stroke-dasharray="${circ}" stroke-dashoffset="${offset}"></circle>
+                    </svg>
+                    <span class="auth2fa-ring-text" data-totp-rem-text="1">${rem}s</span>
+                  </div>
+                </div>
+              </article>
+            `;
+          })
+          .join("")}
+      </div>
+    `;
+  }
+
+  el.auth2faView.innerHTML = `
+    <div class="auth2fa-header">
+      <div>
+        <h2>2FA Authenticator</h2>
+        <p>Generate kode TOTP 6 digit otomatis setiap 30 detik (seperti Google Authenticator)</p>
+      </div>
+      <div class="auth2fa-header-actions">
+        <button type="button" class="btn-secondary" id="btnImportTotpCreds">Import dari Profil</button>
+        <button type="button" class="btn-primary" id="btnAddTotp">${ICONS.plus}<span>Tambah 2FA</span></button>
+      </div>
+    </div>
+
+    <div class="auth2fa-quick-bar">
+      <label class="auth2fa-quick-label" for="totpQuickSecret">Cek Kode Cepat (tempel Secret 2FA / otpauth:// / email|pass|2fa)</label>
+      <div class="auth2fa-quick-controls">
+        <input
+          id="totpQuickSecret"
+          class="auth2fa-quick-input"
+          type="text"
+          value="${esc(state.totpQuickInput)}"
+          placeholder="Contoh: JBSWY3DPEHPK3PXP atau otpauth://totp/... atau email|pass|2fa"
+          autocomplete="off"
+          spellcheck="false"
+        />
+      </div>
+      <div id="totpQuickResult" class="auth2fa-quick-result hidden" aria-live="polite"></div>
+    </div>
+
+    ${listHtml}
+  `;
+
+  renderTotpQuickResultHtml();
+  if (prevQuickFocused) {
+    const inp = el.auth2faView.querySelector("#totpQuickSecret");
+    if (inp) {
+      inp.focus();
+      if (typeof prevSelStart === "number") {
+        inp.setSelectionRange(prevSelStart, prevSelStart);
+      }
+    }
+  }
+}
+
+function openTotpModal(entryId = null, prefill = null) {
+  const existing = entryId ? (state.totpEntries || []).find((e) => e.id === entryId) : null;
+  const initName = existing ? existing.name : prefill?.name || "";
+  const initIssuer = existing ? existing.issuer || "" : prefill?.issuer || "";
+  const initSecret = existing ? existing.secret : prefill?.secret || "";
+  state.totpModalActive = { entryId: existing?.id || null, preview: null };
+
+  openModal(`
+    <div class="modal-header">
+      <h2>${existing ? "Edit Akun 2FA" : "Tambah Akun 2FA"}</h2>
+      <button type="button" class="icon-btn-sm" data-close-modal aria-label="Tutup modal">${ICONS.close}</button>
+    </div>
+    <form id="formTotpEntry">
+      <div class="modal-body">
+        <div class="form-field">
+          <label for="totpNameInput">Nama Akun</label>
+          <span id="totpNameHint" class="form-hint">Contoh: Gmail Bisnis, Facebook Ads, GitHub</span>
+          <input
+            id="totpNameInput"
+            name="name"
+            type="text"
+            value="${esc(initName)}"
+            placeholder="Gmail Bisnis"
+            aria-describedby="totpNameHint"
+            autocomplete="off"
+            required
+          />
+        </div>
+
+        <div class="form-field">
+          <label for="totpIssuerInput">Layanan / Label (opsional)</label>
+          <span id="totpIssuerHint" class="form-hint">Contoh: Google, Meta, GitHub, Cloudflare</span>
+          <input
+            id="totpIssuerInput"
+            name="issuer"
+            type="text"
+            value="${esc(initIssuer)}"
+            placeholder="Google"
+            aria-describedby="totpIssuerHint"
+            autocomplete="off"
+          />
+        </div>
+
+        <div class="form-field">
+          <label for="totpSecretInput">Secret Key 2FA / otpauth:// / email|pass|2fa</label>
+          <span id="totpSecretHint" class="form-hint">Tempel kode Base32 (spasi/tanda hubung otomatis dibersihkan), URI otpauth://, atau format email|password|2fa.</span>
+          <div class="auth2fa-secret-row">
+            <input
+              id="totpSecretInput"
+              name="secret"
+              type="password"
+              value="${esc(initSecret)}"
+              placeholder="JBSWY3DPEHPK3PXP"
+              aria-describedby="totpSecretHint"
+              autocomplete="off"
+              spellcheck="false"
+              required
+            />
+            <button type="button" class="icon-btn" id="btnToggleTotpSecretVis" aria-label="Tampilkan secret 2FA" aria-pressed="false">${ICONS.eye}</button>
+          </div>
+        </div>
+
+        <div id="totpModalPreview" class="auth2fa-preview-box is-empty" aria-live="polite">
+          Masukkan secret 2FA di atas untuk melihat pratinjau kode 6 digit.
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn-secondary" data-close-modal>Batal</button>
+        <button type="submit" class="btn-primary">${existing ? "Simpan Perubahan" : "Simpan 2FA"}</button>
+      </div>
+    </form>
+  `);
+
+  const form = el.modalDialog.querySelector("#formTotpEntry");
+  const nameInput = el.modalDialog.querySelector("#totpNameInput");
+  const issuerInput = el.modalDialog.querySelector("#totpIssuerInput");
+  const secretInput = el.modalDialog.querySelector("#totpSecretInput");
+  const toggleBtn = el.modalDialog.querySelector("#btnToggleTotpSecretVis");
+  const previewBox = el.modalDialog.querySelector("#totpModalPreview");
+
+  let modalReqSeq = 0;
+  const runPreview = async () => {
+    const raw = secretInput.value.trim();
+    const seq = ++modalReqSeq;
+    if (!raw) {
+      state.totpModalActive = { entryId: existing?.id || null, preview: null };
+      previewBox.className = "auth2fa-preview-box is-empty";
+      previewBox.textContent = "Masukkan secret 2FA di atas untuk melihat pratinjau kode 6 digit.";
+      return;
+    }
+    try {
+      const res = await invoke("preview_totp_input", { raw });
+      if (seq !== modalReqSeq || !el.modalDialog.contains(previewBox)) return;
+      state.totpModalActive = { entryId: existing?.id || null, preview: res };
+      if (!nameInput.value.trim() && res.suggestedName) {
+        nameInput.value = res.suggestedName;
+      }
+      if (!issuerInput.value.trim() && res.suggestedIssuer) {
+        issuerInput.value = res.suggestedIssuer;
+      }
+      const rem = currentTotpRemaining();
+      previewBox.className = "auth2fa-preview-box";
+      previewBox.innerHTML = `
+        <div style="display:flex;align-items:center;gap:10px;">
+          <span class="auth2fa-quick-code" data-totp-modal-code="1">${esc(formatTotpSix(res.code))}</span>
+          <span class="auth2fa-quick-meta" data-totp-modal-rem="1">${rem}s</span>
+        </div>
+        <button type="button" class="mini-pill-btn gray" id="btnTotpModalCopy">Salin</button>
+      `;
+      previewBox.querySelector("#btnTotpModalCopy")?.addEventListener("click", async () => {
+        if (await copyTextToClipboard(res.code)) {
+          showToast(`Kode 2FA disalin: ${formatTotpSix(res.code)}`, "success");
+        }
+      });
+    } catch (err) {
+      if (seq !== modalReqSeq || !el.modalDialog.contains(previewBox)) return;
+      state.totpModalActive = { entryId: existing?.id || null, preview: null };
+      previewBox.className = "auth2fa-preview-box is-error";
+      previewBox.textContent = String(err || "Secret 2FA tidak valid");
+    }
+  };
+
+  toggleBtn?.addEventListener("click", () => {
+    const showing = secretInput.type === "text";
+    secretInput.type = showing ? "password" : "text";
+    toggleBtn.innerHTML = showing ? ICONS.eye : ICONS.eyeOff;
+    toggleBtn.setAttribute("aria-pressed", showing ? "false" : "true");
+    toggleBtn.setAttribute("aria-label", showing ? "Tampilkan secret 2FA" : "Sembunyikan secret 2FA");
+  });
+
+  secretInput.addEventListener("input", runPreview);
+  if (initSecret) {
+    runPreview();
+  }
+
+  form.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    try {
+      const updated = await invoke("save_totp_entry", {
+        id: existing ? existing.id : null,
+        name: nameInput.value.trim(),
+        issuer: issuerInput.value.trim(),
+        secret: secretInput.value.trim(),
+        pinned: existing ? Boolean(existing.pinned) : false,
+      });
+      state.totpEntries = updated || [];
+      closeModal();
+      renderSidebarCountsAndGroups();
+      if (state.activeFilter === "authenticator") {
+        await refreshTotpCodes();
+        renderAuth2faView();
+      }
+      showToast(existing ? "Akun 2FA diperbarui" : "Akun 2FA ditambahkan", "success");
+    } catch (err) {
+      showToast(String(err), "error");
+    }
+  });
+}
+
+function openDeleteTotpConfirmModal(entry) {
+  openModal(`
+    <div class="modal-header">
+      <h2>Hapus Akun 2FA?</h2>
+      <button type="button" class="icon-btn-sm" data-close-modal aria-label="Tutup modal">${ICONS.close}</button>
+    </div>
+    <div class="modal-body">
+      <p style="margin:0;color:var(--text-secondary);font-size:13px;">
+        Hapus <strong style="color:var(--text-primary);">${esc(entry.name)}</strong>${entry.issuer ? ` (${esc(entry.issuer)})` : ""} dari 2FA Authenticator? Pastikan Anda masih menyimpan backup secret key-nya.
+      </p>
+    </div>
+    <div class="modal-footer">
+      <button type="button" class="btn-secondary" data-close-modal>Batal</button>
+      <button type="button" class="btn-danger" id="btnConfirmDeleteTotp">Hapus</button>
+    </div>
+  `);
+  el.modalDialog.querySelector("#btnConfirmDeleteTotp")?.addEventListener("click", async () => {
+    try {
+      const updated = await invoke("delete_totp_entry", { id: entry.id });
+      state.totpEntries = updated || [];
+      delete state.totpCodes[entry.id];
+      closeModal();
+      renderSidebarCountsAndGroups();
+      if (state.activeFilter === "authenticator") {
+        renderAuth2faView();
+      }
+      showToast(`Akun 2FA "${entry.name}" dihapus`, "success");
+    } catch (err) {
+      showToast(String(err), "error");
+    }
+  });
+}
+
 function renderProfiles() {
+  if (state.activeFilter === "authenticator") {
+    el.contextBanner.classList.add("hidden");
+    el.contextBanner.innerHTML = "";
+    el.profileContainer.classList.add("hidden");
+    el.profileContainer.innerHTML = "";
+    el.emptyState.classList.add("hidden");
+    if (el.auth2faView) {
+      el.auth2faView.classList.remove("hidden");
+      renderAuth2faView();
+      if (
+        currentTotpPeriod() !== state.totpLastPeriod ||
+        (state.totpEntries || []).some((e) => !state.totpCodes[e.id])
+      ) {
+        refreshTotpCodes();
+      }
+    }
+    return;
+  }
+
+  if (el.auth2faView) {
+    el.auth2faView.classList.add("hidden");
+    el.auth2faView.innerHTML = "";
+  }
+  el.profileContainer.classList.remove("hidden");
+
   const items = getCombinedItems();
   renderContextBanner(items.length);
 
@@ -1851,6 +2351,7 @@ function openModal(html) {
 }
 
 function closeModal() {
+  state.totpModalActive = null;
   el.modalBackdrop.classList.add("hidden");
   el.modalDialog.classList.remove("modal-dialog-wide");
   el.modalDialog.innerHTML = "";
@@ -3799,6 +4300,11 @@ function bindEvents() {
     }
   });
   el.btnSplitMode.addEventListener("click", toggleSplitMode);
+  el.btnOpenAuth2fa?.addEventListener("click", () => {
+    state.activeFilter = state.activeFilter === "authenticator" ? "all" : "authenticator";
+    renderSidebarCountsAndGroups();
+    renderProfiles();
+  });
   el.btnScanAg.addEventListener("click", openScanModal);
   el.btnRefresh.addEventListener("click", () => {
     state.avatars.clear();
@@ -4231,6 +4737,98 @@ function bindEvents() {
     renderLogWidget();
   });
 
+  el.auth2faView?.addEventListener("input", (e) => {
+    if (e.target && e.target.id === "totpQuickSecret") {
+      updateTotpQuickPreview(e.target.value);
+    }
+  });
+
+  el.auth2faView?.addEventListener("click", async (e) => {
+    if (e.target.closest("#btnAddTotp") || e.target.closest("#btnAddTotpEmpty")) {
+      openTotpModal(null, null);
+      return;
+    }
+    if (e.target.closest("#btnTotpResetSearch")) {
+      state.search = "";
+      el.searchInput.value = "";
+      el.btnClearSearch.classList.add("hidden");
+      renderProfiles();
+      return;
+    }
+    if (e.target.closest("#btnImportTotpCreds") || e.target.closest("#btnImportTotpEmpty")) {
+      try {
+        const res = await invoke("import_totp_from_credentials");
+        state.totpEntries = res?.entries || state.totpEntries;
+        renderSidebarCountsAndGroups();
+        await refreshTotpCodes();
+        renderAuth2faView();
+        if ((res?.added || 0) > 0) {
+          showToast(`${res.added} akun 2FA berhasil diimpor dari profil`, "success");
+        } else {
+          showToast("Tidak ada secret 2FA baru di kredensial profil", "info");
+        }
+      } catch (err) {
+        showToast(String(err), "error");
+      }
+      return;
+    }
+    if (e.target.closest("#btnTotpQuickCopy") && state.totpQuickPreview) {
+      if (await copyTextToClipboard(state.totpQuickPreview.code)) {
+        showToast(`Kode 2FA disalin: ${formatTotpSix(state.totpQuickPreview.code)}`, "success");
+      }
+      return;
+    }
+    if (e.target.closest("#btnTotpQuickSave") && state.totpQuickPreview) {
+      openTotpModal(null, {
+        name: state.totpQuickPreview.suggestedName || "",
+        issuer: state.totpQuickPreview.suggestedIssuer || "",
+        secret: state.totpQuickPreview.secret || state.totpQuickInput,
+      });
+      return;
+    }
+    const copyBtn = e.target.closest("[data-totp-copy]");
+    if (copyBtn) {
+      const id = copyBtn.getAttribute("data-totp-copy") || "";
+      const info = state.totpCodes[id];
+      if (!info || !info.valid) {
+        showToast("Kode 2FA belum tersedia atau secret tidak valid", "error");
+        return;
+      }
+      if (await copyTextToClipboard(info.code)) {
+        const entry = (state.totpEntries || []).find((x) => x.id === id);
+        showToast(
+          `Kode 2FA disalin${entry ? ` (${entry.name})` : ""}: ${formatTotpSix(info.code)}`,
+          "success"
+        );
+      }
+      return;
+    }
+    const pinBtn = e.target.closest("[data-totp-pin]");
+    if (pinBtn) {
+      const id = pinBtn.getAttribute("data-totp-pin") || "";
+      try {
+        const updated = await invoke("toggle_pin_totp_entry", { id });
+        state.totpEntries = updated || [];
+        renderAuth2faView();
+      } catch (err) {
+        showToast(String(err), "error");
+      }
+      return;
+    }
+    const editBtn = e.target.closest("[data-totp-edit]");
+    if (editBtn) {
+      const id = editBtn.getAttribute("data-totp-edit") || "";
+      openTotpModal(id, null);
+      return;
+    }
+    const delBtn = e.target.closest("[data-totp-delete]");
+    if (delBtn) {
+      const id = delBtn.getAttribute("data-totp-delete") || "";
+      const entry = (state.totpEntries || []).find((x) => x.id === id);
+      if (entry) openDeleteTotpConfirmModal(entry);
+    }
+  });
+
   setInterval(() => {
     if (state.scanner && state.scanner.running) {
       renderScanBar();
@@ -4240,6 +4838,28 @@ function bindEvents() {
     }
     if ((state.forwarderJobs || []).some((j) => j.status === "launching" || j.status === "running" || j.status === "waiting_otp" || j.status === "waiting_manual")) {
       renderForwarderBar();
+    }
+    if (state.activeFilter === "authenticator" || state.totpModalActive?.preview) {
+      if (currentTotpPeriod() !== state.totpLastPeriod) {
+        if (state.activeFilter === "authenticator") {
+          refreshTotpCodes();
+          if (state.totpQuickInput.trim()) {
+            updateTotpQuickPreview(state.totpQuickInput);
+          }
+        }
+        if (state.totpModalActive?.preview?.secret) {
+          invoke("preview_totp_input", { raw: state.totpModalActive.preview.secret })
+            .then((res) => {
+              if (state.totpModalActive) {
+                state.totpModalActive.preview = res;
+                patchAuth2faLiveDisplay();
+              }
+            })
+            .catch(() => {});
+        }
+      } else {
+        patchAuth2faLiveDisplay();
+      }
     }
   }, 1000);
 

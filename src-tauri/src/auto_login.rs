@@ -314,9 +314,119 @@ pub fn generate_totp_at(secret: &str, unix_secs: u64) -> Option<(String, u64)> {
     Some((format!("{code:06}"), remaining))
 }
 
-#[cfg_attr(not(windows), allow(dead_code))]
 pub fn generate_totp_now(secret: &str) -> Option<(String, u64)> {
     generate_totp_at(secret, now_unix_secs())
+}
+
+fn percent_decode_uri_component(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let h1 = (bytes[i + 1] as char).to_digit(16);
+            let h2 = (bytes[i + 2] as char).to_digit(16);
+            if let (Some(a), Some(b)) = (h1, h2) {
+                out.push(((a << 4) | b) as u8);
+                i += 3;
+                continue;
+            }
+        } else if bytes[i] == b'+' {
+            out.push(b' ');
+            i += 1;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedTotpInput {
+    pub secret: String,
+    pub suggested_name: String,
+    pub suggested_issuer: String,
+}
+
+pub fn parse_totp_input(raw: &str) -> Result<ParsedTotpInput, String> {
+    let cleaned = clean_invisible_chars(raw);
+    if cleaned.is_empty() {
+        return Err(
+            "Secret 2FA tidak valid — gunakan Base32 (A-Z, 2-7), URI otpauth://, atau format email|password|2fa"
+                .to_string(),
+        );
+    }
+
+    let mut secret = String::new();
+    let mut suggested_name = String::new();
+    let mut suggested_issuer = String::new();
+
+    if cleaned.to_lowercase().starts_with("otpauth://") {
+        let rest = &cleaned["otpauth://".len()..];
+        let rest_lc = rest.to_lowercase();
+        let after_kind = if rest_lc.starts_with("totp/") {
+            &rest["totp/".len()..]
+        } else if rest_lc.starts_with("hotp/") {
+            &rest["hotp/".len()..]
+        } else {
+            rest
+        };
+
+        let (raw_label, raw_query) = match after_kind.split_once('?') {
+            Some((l, q)) => (l, q),
+            None => (after_kind, ""),
+        };
+
+        let mut query_issuer = String::new();
+        for pair in raw_query.split('&') {
+            if let Some((k, v)) = pair.split_once('=') {
+                let k_lc = k.trim().to_lowercase();
+                if k_lc == "secret" {
+                    secret = normalize_totp_secret(&percent_decode_uri_component(v.trim()));
+                } else if k_lc == "issuer" {
+                    query_issuer = percent_decode_uri_component(v.trim()).trim().to_string();
+                }
+            }
+        }
+
+        let label = percent_decode_uri_component(raw_label).trim().to_string();
+        if let Some((iss, acc)) = label.split_once(':') {
+            let iss_t = iss.trim();
+            let acc_t = acc.trim();
+            suggested_issuer = if !query_issuer.is_empty() {
+                query_issuer
+            } else {
+                iss_t.to_string()
+            };
+            suggested_name = acc_t.to_string();
+        } else {
+            suggested_name = label;
+            suggested_issuer = query_issuer;
+        }
+    } else if cleaned.contains('|') || cleaned.contains("----") {
+        if let ParsedAccountInput::AutoLogin(creds) = parse_profile_account_input(&cleaned) {
+            if !creds.totp_secret.is_empty() {
+                secret = creds.totp_secret;
+                suggested_name = creds.email;
+            }
+        }
+    } else {
+        secret = normalize_totp_secret(&cleaned);
+    }
+
+    if secret.len() < 8 || generate_totp_now(&secret).is_none() {
+        return Err(
+            "Secret 2FA tidak valid — gunakan Base32 (A-Z, 2-7), URI otpauth://, atau format email|password|2fa"
+                .to_string(),
+        );
+    }
+
+    Ok(ParsedTotpInput {
+        secret,
+        suggested_name,
+        suggested_issuer,
+    })
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -2120,5 +2230,39 @@ mod tests {
             .expect("valid base32 secret");
         assert_eq!(code, "934016");
         assert_eq!(rem, 20);
+    }
+
+    #[test]
+    fn test_parse_totp_input_variants() {
+        let raw = parse_totp_input("jbsw y3dp-ehpk 3pxp").expect("raw base32");
+        assert_eq!(raw.secret, "JBSWY3DPEHPK3PXP");
+        assert!(raw.suggested_name.is_empty());
+        assert!(raw.suggested_issuer.is_empty());
+
+        let uri = parse_totp_input(
+            "otpauth://totp/Google:alice%40gmail.com?secret=JBSWY3DPEHPK3PXP&issuer=Google",
+        )
+        .expect("otpauth uri");
+        assert_eq!(uri.secret, "JBSWY3DPEHPK3PXP");
+        assert_eq!(uri.suggested_name, "alice@gmail.com");
+        assert_eq!(uri.suggested_issuer, "Google");
+
+        let uri_encoded_colon = parse_totp_input(
+            "otpauth://totp/GitHub%3Adev%20ops?secret=jbsw%20y3dpehpk3pxp&issuer=GitHub",
+        )
+        .expect("otpauth encoded colon");
+        assert_eq!(uri_encoded_colon.secret, "JBSWY3DPEHPK3PXP");
+        assert_eq!(uri_encoded_colon.suggested_name, "dev ops");
+        assert_eq!(uri_encoded_colon.suggested_issuer, "GitHub");
+
+        let pipe = parse_totp_input("bob@gmail.com|Pass123|JBSWY3DPEHPK3PXP").expect("pipe input");
+        assert_eq!(pipe.secret, "JBSWY3DPEHPK3PXP");
+        assert_eq!(pipe.suggested_name, "bob@gmail.com");
+        assert!(pipe.suggested_issuer.is_empty());
+
+        assert!(parse_totp_input("").is_err());
+        assert!(parse_totp_input("ABCD").is_err());
+        assert!(parse_totp_input("1890").is_err());
+        assert!(parse_totp_input("bob@gmail.com|Pass123").is_err());
     }
 }

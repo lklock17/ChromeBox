@@ -9,8 +9,8 @@ mod uia_scanner;
 mod updater;
 
 use auto_login::{
-    looks_like_account_input, parse_profile_account_input, AutoLoginCredentials,
-    AutoLoginJobSnapshot, AutoLoginState, ParsedAccountInput,
+    generate_totp_now, looks_like_account_input, parse_profile_account_input, parse_totp_input,
+    AutoLoginCredentials, AutoLoginJobSnapshot, AutoLoginState, ParsedAccountInput,
 };
 use forwarder::{
     mail_check_inbox_summary, mail_create_inbox, mail_list_domains, normalize_mail_base_url,
@@ -35,7 +35,7 @@ use proxy::{
 };
 use scanner::{build_appeal_url, percent_encode_query, ScanQueueSnapshot, ScanTarget, ScannerState};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -43,7 +43,7 @@ use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use store::{
     ag_status_key, AccountCredential, AgStatusRecord, AppSettings, CustomProfile, ForwarderRecord,
-    MailApiConfig, ProfileMeta, ProxyConfig, StoreState,
+    MailApiConfig, ProfileMeta, ProxyConfig, StoreState, TotpEntry,
 };
 use tauri::{Manager, State};
 
@@ -142,6 +142,7 @@ pub struct DashboardPayload {
     pub ag_statuses: HashMap<String, AgStatusRecord>,
     pub account_plans: HashMap<String, String>,
     pub account_credentials: HashMap<String, String>,
+    pub totp_entries: Vec<TotpEntry>,
     pub forwarders: HashMap<String, ForwarderRecord>,
     pub mail_api_config: MailApiConfig,
     pub scanner: ScanQueueSnapshot,
@@ -535,6 +536,7 @@ async fn get_dashboard_data(
             ag_statuses: snapshot.ag_statuses,
             account_plans: snapshot.account_plans,
             account_credentials,
+            totp_entries: snapshot.totp_entries,
             forwarders: snapshot.forwarders,
             mail_api_config: snapshot.mail_api_config,
             scanner: scan_snap,
@@ -2605,6 +2607,247 @@ async fn flashproxy_fixed_ips(
     .map_err(|e| format!("Gagal mengambil Fixed IP FlashProxy: {e}"))?
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TotpLiveCode {
+    pub id: String,
+    pub code: String,
+    pub remaining: u64,
+    pub valid: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TotpPreviewResult {
+    pub secret: String,
+    pub suggested_name: String,
+    pub suggested_issuer: String,
+    pub code: String,
+    pub remaining: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportTotpResult {
+    pub entries: Vec<TotpEntry>,
+    pub added: usize,
+}
+
+#[tauri::command]
+fn get_totp_live_codes(store: State<'_, Arc<StoreState>>) -> Vec<TotpLiveCode> {
+    let entries = store
+        .data
+        .lock()
+        .map(|s| s.totp_entries.clone())
+        .unwrap_or_default();
+
+    entries
+        .into_iter()
+        .map(|e| match generate_totp_now(&e.secret) {
+            Some((code, remaining)) => TotpLiveCode {
+                id: e.id,
+                code,
+                remaining,
+                valid: true,
+            },
+            None => TotpLiveCode {
+                id: e.id,
+                code: String::new(),
+                remaining: 0,
+                valid: false,
+            },
+        })
+        .collect()
+}
+
+#[tauri::command]
+fn preview_totp_input(raw: String) -> Result<TotpPreviewResult, String> {
+    let parsed = parse_totp_input(&raw)?;
+    let (code, remaining) = generate_totp_now(&parsed.secret)
+        .ok_or_else(|| "Gagal menghitung kode TOTP dari secret ini".to_string())?;
+    Ok(TotpPreviewResult {
+        secret: parsed.secret,
+        suggested_name: parsed.suggested_name,
+        suggested_issuer: parsed.suggested_issuer,
+        code,
+        remaining,
+    })
+}
+
+#[tauri::command]
+fn save_totp_entry(
+    store: State<'_, Arc<StoreState>>,
+    id: Option<String>,
+    name: String,
+    issuer: Option<String>,
+    secret: String,
+    pinned: Option<bool>,
+) -> Result<Vec<TotpEntry>, String> {
+    let parsed = parse_totp_input(&secret)?;
+    let eff_name = {
+        let t = name.trim();
+        if !t.is_empty() {
+            t.to_string()
+        } else {
+            parsed.suggested_name.trim().to_string()
+        }
+    };
+    if eff_name.is_empty() {
+        return Err("Nama akun 2FA wajib diisi".to_string());
+    }
+    let eff_issuer = {
+        let t = issuer.unwrap_or_default();
+        let trimmed = t.trim();
+        if !trimmed.is_empty() {
+            trimmed.to_string()
+        } else {
+            parsed.suggested_issuer.trim().to_string()
+        }
+    };
+    let now = now_unix_secs();
+
+    let mut state = store
+        .data
+        .lock()
+        .map_err(|_| "Gagal mengunci state aplikasi".to_string())?;
+
+    if let Some(target_id) = id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(existing) = state.totp_entries.iter_mut().find(|e| e.id == target_id) {
+            existing.name = eff_name;
+            existing.issuer = eff_issuer;
+            existing.secret = parsed.secret;
+            if let Some(p) = pinned {
+                existing.pinned = p;
+            }
+            existing.updated_at = now;
+            store.save_locked(&state)?;
+            return Ok(state.totp_entries.clone());
+        }
+    }
+
+    let mut seq = state.totp_entries.len() + 1;
+    let mut new_id = format!("totp-{now}-{seq}");
+    while state.totp_entries.iter().any(|e| e.id == new_id) {
+        seq += 1;
+        new_id = format!("totp-{now}-{seq}");
+    }
+
+    state.totp_entries.push(TotpEntry {
+        id: new_id,
+        name: eff_name,
+        issuer: eff_issuer,
+        secret: parsed.secret,
+        pinned: pinned.unwrap_or(false),
+        created_at: now,
+        updated_at: now,
+    });
+    store.save_locked(&state)?;
+    Ok(state.totp_entries.clone())
+}
+
+#[tauri::command]
+fn delete_totp_entry(
+    store: State<'_, Arc<StoreState>>,
+    id: String,
+) -> Result<Vec<TotpEntry>, String> {
+    let target = id.trim();
+    let mut state = store
+        .data
+        .lock()
+        .map_err(|_| "Gagal mengunci state aplikasi".to_string())?;
+    let before = state.totp_entries.len();
+    state.totp_entries.retain(|e| e.id != target);
+    if state.totp_entries.len() != before {
+        store.save_locked(&state)?;
+    }
+    Ok(state.totp_entries.clone())
+}
+
+#[tauri::command]
+fn toggle_pin_totp_entry(
+    store: State<'_, Arc<StoreState>>,
+    id: String,
+) -> Result<Vec<TotpEntry>, String> {
+    let target = id.trim();
+    let mut state = store
+        .data
+        .lock()
+        .map_err(|_| "Gagal mengunci state aplikasi".to_string())?;
+    if let Some(entry) = state.totp_entries.iter_mut().find(|e| e.id == target) {
+        entry.pinned = !entry.pinned;
+        entry.updated_at = now_unix_secs();
+        store.save_locked(&state)?;
+    }
+    Ok(state.totp_entries.clone())
+}
+
+#[tauri::command]
+fn import_totp_from_credentials(
+    store: State<'_, Arc<StoreState>>,
+) -> Result<ImportTotpResult, String> {
+    let now = now_unix_secs();
+    let mut state = store
+        .data
+        .lock()
+        .map_err(|_| "Gagal mengunci state aplikasi".to_string())?;
+
+    let mut existing_secrets: HashSet<String> = state
+        .totp_entries
+        .iter()
+        .map(|e| e.secret.trim().to_uppercase())
+        .collect();
+
+    let mut candidates: Vec<(String, String)> = state
+        .account_credentials
+        .values()
+        .filter(|c| !c.totp_secret.trim().is_empty())
+        .map(|c| (c.email.trim().to_string(), c.totp_secret.clone()))
+        .collect();
+    candidates.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()));
+
+    let mut added = 0usize;
+    for (email, raw_secret) in candidates {
+        let Ok(parsed) = parse_totp_input(&raw_secret) else {
+            continue;
+        };
+        let key = parsed.secret.to_uppercase();
+        if existing_secrets.contains(&key) {
+            continue;
+        }
+        existing_secrets.insert(key);
+        let mut seq = state.totp_entries.len() + 1;
+        let mut new_id = format!("totp-{now}-{seq}");
+        while state.totp_entries.iter().any(|e| e.id == new_id) {
+            seq += 1;
+            new_id = format!("totp-{now}-{seq}");
+        }
+        let name = if !email.is_empty() {
+            email
+        } else {
+            format!("Akun Google #{seq}")
+        };
+        state.totp_entries.push(TotpEntry {
+            id: new_id,
+            name,
+            issuer: "Google".to_string(),
+            secret: parsed.secret,
+            pinned: false,
+            created_at: now,
+            updated_at: now,
+        });
+        added += 1;
+    }
+
+    if added > 0 {
+        store.save_locked(&state)?;
+    }
+
+    Ok(ImportTotpResult {
+        entries: state.totp_entries.clone(),
+        added,
+    })
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -2666,6 +2909,12 @@ pub fn run() {
             get_auto_login_jobs,
             cancel_auto_login_job,
             dismiss_auto_login_job,
+            get_totp_live_codes,
+            preview_totp_input,
+            save_totp_entry,
+            delete_totp_entry,
+            toggle_pin_totp_entry,
+            import_totp_from_credentials,
             save_mail_api_config,
             save_account_credential,
             mail_list_domains_cmd,

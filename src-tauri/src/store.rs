@@ -271,6 +271,22 @@ impl Default for MailApiConfig {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TotpEntry {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub issuer: String,
+    pub secret: String,
+    #[serde(default)]
+    pub pinned: bool,
+    #[serde(default)]
+    pub created_at: u64,
+    #[serde(default)]
+    pub updated_at: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct PanelState {
@@ -288,6 +304,8 @@ pub struct PanelState {
     pub account_plans: HashMap<String, String>,
     #[serde(default)]
     pub account_credentials: HashMap<String, AccountCredential>,
+    #[serde(default)]
+    pub totp_entries: Vec<TotpEntry>,
     #[serde(default)]
     pub forwarders: HashMap<String, ForwarderRecord>,
     #[serde(default)]
