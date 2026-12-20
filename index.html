@@ -136,7 +136,7 @@
             <button id="btnSettings" class="icon-btn" title="Pengaturan"></button>
           </div>
           <div class="app-version-row">
-            <span id="appVersionLabel">ChromeBox v1.4.0</span>
+            <span id="appVersionLabel">ChromeBox v1.4.1</span>
             <button id="btnCheckUpdate" class="version-update-btn" title="Cek pembaruan dari GitHub">
               <span class="btn-icon" data-icon="arrowUpCircle"></span>
               <span class="btn-label">Cek Update</span>
@@ -210,6 +210,37 @@
 
     <div id="modalBackdrop" class="modal-backdrop hidden">
       <div id="modalDialog" class="modal-dialog" role="dialog" aria-modal="true"></div>
+    </div>
+
+    <div id="logWidget" class="log-widget">
+      <div id="logDrawer" class="log-drawer hidden" aria-label="Live Logs">
+        <div class="log-drawer-head">
+          <div class="log-drawer-title">
+            <span data-icon="terminal"></span>
+            <strong>Live Logs</strong>
+            <span id="logCountBadge" class="log-count-pill">0</span>
+          </div>
+          <div class="log-drawer-actions">
+            <button type="button" id="btnCopyLogs" class="mini-pill-btn gray" title="Salin semua log">Salin</button>
+            <button type="button" id="btnClearLogs" class="mini-pill-btn gray" title="Bersihkan log">Bersihkan</button>
+            <button type="button" id="btnCloseLogs" class="icon-btn-sm" title="Tutup Logs"></button>
+          </div>
+        </div>
+        <div class="log-filter-row" id="logFilterRow">
+          <button type="button" class="log-filter-chip active" data-log-cat="all">Semua</button>
+          <button type="button" class="log-filter-chip" data-log-cat="forwarder">Forwarder</button>
+          <button type="button" class="log-filter-chip" data-log-cat="login">Login</button>
+          <button type="button" class="log-filter-chip" data-log-cat="proxy">Proxy</button>
+          <button type="button" class="log-filter-chip" data-log-cat="ui">UI</button>
+        </div>
+        <div id="logList" class="log-list"></div>
+      </div>
+      <button type="button" id="logBubbleBtn" class="log-bubble-btn" title="Buka Live Logs">
+        <span class="log-bubble-dot" id="logBubbleDot"></span>
+        <span class="log-bubble-icon" data-icon="terminal"></span>
+        <span class="log-bubble-label">Logs</span>
+        <span class="log-bubble-badge hidden" id="logBubbleBadge">0</span>
+      </button>
     </div>
 
     <div id="toastContainer" class="toast-container"></div>

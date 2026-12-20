@@ -1,4 +1,5 @@
 use crate::chrome::{spawn_custom_profile, spawn_standard_profile};
+use crate::logger::AppLogger;
 use crate::scanner::percent_encode_query;
 use serde::Serialize;
 use std::collections::HashSet;
@@ -334,6 +335,7 @@ pub struct AutoLoginJobSnapshot {
 
 pub struct AutoLoginState {
     app: AppHandle,
+    logger: Arc<AppLogger>,
     jobs: Mutex<Vec<AutoLoginJobSnapshot>>,
     cancelled: Mutex<HashSet<String>>,
     #[cfg_attr(not(windows), allow(dead_code))]
@@ -341,9 +343,10 @@ pub struct AutoLoginState {
 }
 
 impl AutoLoginState {
-    pub fn new(app: AppHandle) -> Arc<Self> {
+    pub fn new(app: AppHandle, logger: Arc<AppLogger>) -> Arc<Self> {
         Arc::new(Self {
             app,
+            logger,
             jobs: Mutex::new(Vec::new()),
             cancelled: Mutex::new(HashSet::new()),
             launch_gate: Mutex::new(()),
@@ -365,12 +368,25 @@ impl AutoLoginState {
     fn update_job(&self, job_id: &str, status: &str, step: impl Into<String>) {
         let step_str = step.into();
         let now = now_unix_secs();
+        let mut prev_step = String::new();
+        let mut prev_status = String::new();
         if let Ok(mut jobs) = self.jobs.lock() {
             if let Some(job) = jobs.iter_mut().find(|j| j.job_id == job_id) {
+                prev_step = job.step.clone();
+                prev_status = job.status.clone();
                 job.status = status.to_string();
-                job.step = step_str;
+                job.step = step_str.clone();
                 job.updated_at = now;
             }
+        }
+        if prev_step != step_str || prev_status != status {
+            let lvl = match status {
+                "success" => "success",
+                "failed" => "error",
+                "waiting_manual" | "cancelled" => "warn",
+                _ => "info",
+            };
+            self.logger.log(lvl, "login", format!("[{job_id}] {step_str}"));
         }
         self.emit_snapshot();
     }

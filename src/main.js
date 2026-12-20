@@ -76,6 +76,10 @@ const state = {
   expandedAccounts: new Set(),
   activeFilter: "all",
   search: "",
+  logs: [],
+  logDrawerOpen: false,
+  logUnread: 0,
+  logCategory: "all",
 };
 
 const el = {
@@ -126,6 +130,16 @@ const el = {
   emptyState: document.getElementById("emptyState"),
   modalBackdrop: document.getElementById("modalBackdrop"),
   modalDialog: document.getElementById("modalDialog"),
+  logDrawer: document.getElementById("logDrawer"),
+  logBubbleBtn: document.getElementById("logBubbleBtn"),
+  logBubbleDot: document.getElementById("logBubbleDot"),
+  logBubbleBadge: document.getElementById("logBubbleBadge"),
+  logCountBadge: document.getElementById("logCountBadge"),
+  logList: document.getElementById("logList"),
+  logFilterRow: document.getElementById("logFilterRow"),
+  btnCopyLogs: document.getElementById("btnCopyLogs"),
+  btnClearLogs: document.getElementById("btnClearLogs"),
+  btnCloseLogs: document.getElementById("btnCloseLogs"),
   toastContainer: document.getElementById("toastContainer"),
 };
 
@@ -321,6 +335,96 @@ function authSortRank(status) {
   return 2;
 }
 
+let localLogSeq = 1;
+
+function formatLogTime(tsMs) {
+  const d = new Date(tsMs || Date.now());
+  const hh = String(d.getHours()).padStart(2, "0");
+  const mm = String(d.getMinutes()).padStart(2, "0");
+  const ss = String(d.getSeconds()).padStart(2, "0");
+  return `${hh}:${mm}:${ss}`;
+}
+
+function appendLogEntry(entry) {
+  if (!entry || !entry.message) return;
+  state.logs.push(entry);
+  if (state.logs.length > 300) {
+    state.logs.splice(0, state.logs.length - 300);
+  }
+  if (!state.logDrawerOpen) {
+    state.logUnread += 1;
+  }
+  renderLogWidget();
+}
+
+function pushLocalLog(level, category, message) {
+  appendLogEntry({
+    id: `ui-${localLogSeq++}`,
+    ts: Date.now(),
+    level,
+    category,
+    message: String(message || ""),
+  });
+}
+
+function renderLogWidget() {
+  if (!el.logBubbleBtn) return;
+
+  const hasActiveJob =
+    Boolean(state.scanner?.running) ||
+    (state.autoLoginJobs || []).some((j) =>
+      ["launching", "running", "waiting_manual"].includes(j.status)
+    ) ||
+    (state.forwarderJobs || []).some((j) =>
+      ["launching", "running", "waiting_otp", "waiting_manual"].includes(j.status)
+    );
+  const lastLog = state.logs[state.logs.length - 1];
+  const hasError = lastLog?.level === "error" && state.logUnread > 0;
+
+  if (el.logBubbleDot) {
+    el.logBubbleDot.classList.toggle("is-active", hasActiveJob);
+    el.logBubbleDot.classList.toggle("is-error", hasError);
+  }
+  if (el.logBubbleBadge) {
+    if (state.logUnread > 0 && !state.logDrawerOpen) {
+      el.logBubbleBadge.textContent = state.logUnread > 99 ? "99+" : String(state.logUnread);
+      el.logBubbleBadge.classList.remove("hidden");
+    } else {
+      el.logBubbleBadge.classList.add("hidden");
+    }
+  }
+  if (el.logCountBadge) {
+    el.logCountBadge.textContent = String(state.logs.length);
+  }
+  if (el.logDrawer) {
+    el.logDrawer.classList.toggle("hidden", !state.logDrawerOpen);
+  }
+  if (!state.logDrawerOpen || !el.logList) return;
+
+  const filtered =
+    state.logCategory === "all"
+      ? state.logs
+      : state.logs.filter((x) => x.category === state.logCategory);
+
+  if (filtered.length === 0) {
+    el.logList.innerHTML = `<div class="log-empty">Belum ada log untuk kategori ini.</div>`;
+    return;
+  }
+
+  el.logList.innerHTML = filtered
+    .map(
+      (entry) => `
+      <div class="log-row lvl-${esc(entry.level || "info")}">
+        <span class="log-ts">${formatLogTime(entry.ts)}</span>
+        <span class="log-cat">${esc((entry.category || "sys").toUpperCase())}</span>
+        <span class="log-msg">${esc(entry.message)}</span>
+      </div>
+    `
+    )
+    .join("");
+  el.logList.scrollTop = el.logList.scrollHeight;
+}
+
 function showToast(message, type = "info") {
   const node = document.createElement("div");
   node.className = `toast ${type}`;
@@ -329,6 +433,9 @@ function showToast(message, type = "info") {
   setTimeout(() => {
     node.remove();
   }, 2600);
+  if (type === "error" || type === "success") {
+    pushLocalLog(type === "error" ? "error" : "success", "ui", message);
+  }
 }
 
 function hydrateStaticIcons() {
@@ -345,6 +452,7 @@ function hydrateStaticIcons() {
   el.btnViewGrid.innerHTML = ICONS.grid;
   el.btnViewList.innerHTML = ICONS.list;
   el.btnRefresh.innerHTML = ICONS.refresh;
+  if (el.btnCloseLogs) el.btnCloseLogs.innerHTML = ICONS.close;
 
   document.querySelectorAll("[data-icon]").forEach((node) => {
     const key = node.getAttribute("data-icon");
@@ -384,7 +492,7 @@ async function loadDashboard(showNotify = false) {
     state.autoLoginJobs = data.autoLoginJobs || [];
     state.proxyConfig = { ...state.proxyConfig, ...(data.proxyConfig || {}) };
     state.activeRelays = data.activeRelays || 0;
-    state.appVersion = data.appVersion || state.appVersion || "1.4.0";
+    state.appVersion = data.appVersion || state.appVersion || "1.4.1";
     state.extensionDir = data.extensionDir || "";
     state.settings = data.settings || state.settings;
     state.chromeExe = data.chromeExe || "";
@@ -4057,6 +4165,72 @@ function bindEvents() {
     }
   });
 
+  el.logBubbleBtn?.addEventListener("click", () => {
+    state.logDrawerOpen = !state.logDrawerOpen;
+    if (state.logDrawerOpen) {
+      state.logUnread = 0;
+    }
+    renderLogWidget();
+  });
+
+  el.btnCloseLogs?.addEventListener("click", () => {
+    state.logDrawerOpen = false;
+    renderLogWidget();
+  });
+
+  el.btnClearLogs?.addEventListener("click", async () => {
+    state.logs = [];
+    state.logUnread = 0;
+    try {
+      await invoke("clear_app_logs");
+    } catch {
+      // Ignore
+    }
+    renderLogWidget();
+  });
+
+  el.btnCopyLogs?.addEventListener("click", async () => {
+    if (state.logs.length === 0) {
+      showToast("Belum ada log untuk disalin", "info");
+      return;
+    }
+    const text = state.logs
+      .map(
+        (e) =>
+          `[${formatLogTime(e.ts)}] [${String(e.category || "sys").toUpperCase()}] [${String(e.level || "info").toUpperCase()}] ${e.message}`
+      )
+      .join("\n");
+    if (await copyTextToClipboard(text)) {
+      const node = document.createElement("div");
+      node.className = "toast success";
+      node.textContent = `${state.logs.length} baris log disalin`;
+      el.toastContainer.appendChild(node);
+      setTimeout(() => node.remove(), 2000);
+    }
+  });
+
+  el.logFilterRow?.addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-log-cat]");
+    if (!btn) return;
+    state.logCategory = btn.getAttribute("data-log-cat") || "all";
+    el.logFilterRow.querySelectorAll("[data-log-cat]").forEach((b) => {
+      b.classList.toggle("active", b.getAttribute("data-log-cat") === state.logCategory);
+    });
+    renderLogWidget();
+  });
+
+  listen("app-log", (event) => {
+    if (event?.payload) {
+      appendLogEntry(event.payload);
+    }
+  });
+
+  listen("app-logs-cleared", () => {
+    state.logs = [];
+    state.logUnread = 0;
+    renderLogWidget();
+  });
+
   setInterval(() => {
     if (state.scanner && state.scanner.running) {
       renderScanBar();
@@ -4079,6 +4253,14 @@ function bindEvents() {
 
 hydrateStaticIcons();
 bindEvents();
+invoke("get_app_logs")
+  .then((list) => {
+    if (Array.isArray(list) && list.length > 0) {
+      state.logs = list.slice(-300);
+      renderLogWidget();
+    }
+  })
+  .catch(() => {});
 loadDashboard(false).then(() => {
   if (state.settings.autoCheckUpdates !== false) {
     setTimeout(() => checkForUpdates(false), 2500);

@@ -1,6 +1,7 @@
 mod auto_login;
 mod chrome;
 mod forwarder;
+mod logger;
 mod proxy;
 mod scanner;
 mod store;
@@ -15,6 +16,7 @@ use forwarder::{
     mail_check_inbox_summary, mail_create_inbox, mail_list_domains, normalize_mail_base_url,
     CreatedInbox, ForwarderJobParams, ForwarderJobSnapshot, ForwarderState, InboxCheckResult,
 };
+use logger::{AppLogger, LogEntry};
 
 use chrome::{
     cleanup_all_shadow_proxy_dirs, clear_all_chromebox_profile_proxies,
@@ -2216,6 +2218,16 @@ fn cancel_forwarder_job(
 }
 
 #[tauri::command]
+fn get_app_logs(logger: State<Arc<AppLogger>>) -> Vec<LogEntry> {
+    logger.snapshot()
+}
+
+#[tauri::command]
+fn clear_app_logs(logger: State<Arc<AppLogger>>) {
+    logger.clear();
+}
+
+#[tauri::command]
 fn dismiss_forwarder_job(
     forwarder: State<Arc<ForwarderState>>,
     job_id: String,
@@ -2608,11 +2620,18 @@ pub fn run() {
                     clear_all_chromebox_profile_proxies(&udd);
                 }
             }
+            let logger = AppLogger::new(app.handle().clone());
+            logger.info("system", format!("ChromeBox v{} siap digunakan", updater::CURRENT_VERSION));
             let scanner = ScannerState::start(app.handle().clone(), Arc::clone(&store));
-            let auto_login = AutoLoginState::new(app.handle().clone());
-            let forwarder = ForwarderState::new(app.handle().clone(), Arc::clone(&store));
+            let auto_login = AutoLoginState::new(app.handle().clone(), Arc::clone(&logger));
+            let forwarder = ForwarderState::new(
+                app.handle().clone(),
+                Arc::clone(&store),
+                Arc::clone(&logger),
+            );
             let relay = ProxyRelayManager::new();
             app.manage(store);
+            app.manage(logger);
             app.manage(scanner);
             app.manage(auto_login);
             app.manage(forwarder);
@@ -2657,6 +2676,8 @@ pub fn run() {
             get_forwarder_jobs,
             cancel_forwarder_job,
             dismiss_forwarder_job,
+            get_app_logs,
+            clear_app_logs,
             update_settings,
             open_profile_folder,
             check_for_updates,
