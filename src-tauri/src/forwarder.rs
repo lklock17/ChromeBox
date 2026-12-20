@@ -981,7 +981,46 @@ mod win_forwarder {
         }
     }
 
-    unsafe fn click_settings_tab(
+    unsafe fn click_element_by_mouse(hwnd: isize, el: &IUIAutomationElement) {
+        let hwnd_win = HWND(hwnd as *mut core::ffi::c_void);
+        let _ = ShowWindow(hwnd_win, SW_RESTORE);
+        let _ = SetForegroundWindow(hwnd_win);
+        thread::sleep(Duration::from_millis(160));
+        click_center(el);
+    }
+
+    unsafe fn click_button_by_mouse(
+        hwnd: isize,
+        root: &IUIAutomationElement,
+        conds: &FwdUiaConds,
+        exact_names_lc: &[&str],
+    ) -> bool {
+        let Ok(els) = root.FindAll(TreeScope_Descendants, &conds.button) else {
+            return false;
+        };
+        let Ok(cnt) = els.Length() else {
+            return false;
+        };
+        for i in 0..cnt.min(140) {
+            let Ok(el) = els.GetElement(i) else {
+                continue;
+            };
+            if !el.CurrentIsEnabled().map(|b| b.as_bool()).unwrap_or(false) {
+                continue;
+            }
+            let Ok(name) = el.CurrentName() else {
+                continue;
+            };
+            let nm = norm(name.to_string().trim());
+            if exact_names_lc.iter().any(|&t| nm == t) {
+                click_element_by_mouse(hwnd, &el);
+                return true;
+            }
+        }
+        false
+    }
+
+    unsafe fn click_tab_by_mouse(
         hwnd: isize,
         root: &IUIAutomationElement,
         conds: &FwdUiaConds,
@@ -1006,21 +1045,7 @@ mod win_forwarder {
                 };
                 let nm = norm(name.to_string().trim());
                 if needles_lc.iter().any(|&n| nm == n || nm.contains(n)) {
-                    if let Ok(sel) = el.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(
-                        UIA_SelectionItemPatternId,
-                    ) {
-                        if sel.Select().is_ok() {
-                            return true;
-                        }
-                    }
-                    if invoke_el(&el) {
-                        return true;
-                    }
-                    let hwnd_win = HWND(hwnd as *mut core::ffi::c_void);
-                    let _ = ShowWindow(hwnd_win, SW_RESTORE);
-                    let _ = SetForegroundWindow(hwnd_win);
-                    thread::sleep(Duration::from_millis(160));
-                    click_center(&el);
+                    click_element_by_mouse(hwnd, &el);
                     return true;
                 }
             }
@@ -1973,10 +1998,7 @@ mod win_forwarder {
             ),
         );
 
-        let general_url = format!(
-            "https://mail.google.com/mail/u/{}/#settings/general",
-            params.authuser
-        );
+        let inbox_url = format!("https://mail.google.com/mail/u/{}/#inbox", params.authuser);
 
         let existing_hwnd = if params.is_custom {
             find_existing_custom_profile_hwnd(&params.custom_user_data_dir)
@@ -1998,7 +2020,7 @@ mod win_forwarder {
                     &params.custom_user_data_dir,
                     false,
                     &params.extra_launch_args,
-                    &general_url,
+                    &inbox_url,
                 )
             } else {
                 spawn_standard_profile(
@@ -2007,7 +2029,7 @@ mod win_forwarder {
                     &params.directory,
                     false,
                     &params.extra_launch_args,
-                    &general_url,
+                    &inbox_url,
                 )
             };
             if let Err(err) = spawn_res {
@@ -2049,8 +2071,12 @@ mod win_forwarder {
         let started = Instant::now();
         let max_wait = Duration::from_secs(210);
 
+        let mut clicked_gear = false;
+        let mut clicked_see_all = false;
+        let mut clicked_fwd_tab = false;
+        let mut last_gear_click = Instant::now() - Duration::from_secs(10);
         let mut clicked_add_btn = false;
-        let mut bounced_via_general = false;
+        let mut bounced_via_inbox = false;
         let mut entered_target_email = false;
         let mut clicked_proceed_popup = false;
         let mut entered_code = false;
@@ -2131,12 +2157,15 @@ mod win_forwarder {
                 && (cur_url.contains("vf-") || page_text.contains("please confirm forwarding"))
             {
                 if unsafe { click_exact(root, &conds, &["confirm", "konfirmasi"]) } {
-                    mgr.update_job(&job_id, "running", "Link konfirmasi disetujui — kembali ke pengaturan Gmail...");
+                    mgr.update_job(&job_id, "running", "Link konfirmasi disetujui — kembali ke Gmail...");
                     thread::sleep(Duration::from_millis(2000));
-                    let _ = unsafe { navigate_url(target_hwnd, &win, &conds, &general_url) };
+                    clicked_gear = false;
+                    clicked_see_all = false;
+                    clicked_fwd_tab = false;
+                    let _ = unsafe { navigate_url(target_hwnd, &win, &conds, &inbox_url) };
                     navigated_confirm_link = false;
                     entered_code = true;
-                    thread::sleep(Duration::from_millis(2600));
+                    thread::sleep(Duration::from_millis(3200));
                     continue;
                 }
             }
@@ -2257,33 +2286,54 @@ mod win_forwarder {
                 continue;
             }
 
-            // 4.5. Flow resmi Gmail: buka #settings/general -> klik tab "Forwarding and POP/IMAP"
+            // 4.5. Golden flow terbukti live: #inbox -> klik mouse Gear "Settings" -> klik mouse "See all settings" -> klik mouse tab "Forwarding and POP/IMAP"
             if cur_url.contains("mail.google.com") && !navigated_confirm_link {
-                if cur_url.contains("#settings") && !cur_url.contains("#settings/fwdandpop") {
+                if !cur_url.contains("#settings") && !entered_target_email {
                     if unsafe {
-                        click_settings_tab(
+                        click_button_by_mouse(
+                            target_hwnd,
+                            root,
+                            &conds,
+                            &["see all settings", "lihat semua setelan"],
+                        )
+                    } {
+                        clicked_see_all = true;
+                        mgr.update_job(&job_id, "running", "Mengklik 'See all settings'...");
+                        thread::sleep(Duration::from_millis(2200));
+                        continue;
+                    }
+                    if (!clicked_gear || last_gear_click.elapsed() >= Duration::from_secs(4))
+                        && unsafe {
+                            click_button_by_mouse(
+                                target_hwnd,
+                                root,
+                                &conds,
+                                &["settings", "setelan"],
+                            )
+                        }
+                    {
+                        clicked_gear = true;
+                        last_gear_click = Instant::now();
+                        mgr.update_job(&job_id, "running", "Mengklik ikon Gear Settings Gmail...");
+                        thread::sleep(Duration::from_millis(1400));
+                        continue;
+                    }
+                } else if cur_url.contains("#settings") && !cur_url.contains("#settings/fwdandpop") {
+                    if unsafe {
+                        click_tab_by_mouse(
                             target_hwnd,
                             root,
                             &conds,
                             &["forwarding and pop/imap", "penerusan dan pop/imap"],
                         )
                     } {
+                        clicked_fwd_tab = true;
                         mgr.update_job(
                             &job_id,
                             "running",
-                            "Mengklik tab 'Forwarding and POP/IMAP' dari General...",
+                            "Mengklik tab 'Forwarding and POP/IMAP'...",
                         );
-                        thread::sleep(Duration::from_millis(1800));
-                        continue;
-                    }
-                } else if !cur_url.contains("#settings") && !entered_target_email {
-                    if unsafe { navigate_url(target_hwnd, &win, &conds, &general_url) } {
-                        mgr.update_job(
-                            &job_id,
-                            "running",
-                            "Membuka Gmail Settings → General...",
-                        );
-                        thread::sleep(Duration::from_millis(2400));
+                        thread::sleep(Duration::from_millis(2000));
                         continue;
                     }
                 }
@@ -2457,7 +2507,7 @@ mod win_forwarder {
                 && !is_add_dialog
                 && !entered_target_email
                 && !clicked_add_btn
-                && !bounced_via_general
+                && !bounced_via_inbox
             {
                 let has_add_btn = page_text.contains("add a forwarding address")
                     || page_text.contains("tambahkan alamat penerusan");
@@ -2471,22 +2521,15 @@ mod win_forwarder {
                         mgr.logger.info(
                             "forwarder",
                             format!(
-                                "[{job_id}] Terdeteksi inline glitch (#settings/fwdandpop) — beralih lewat tab General dulu..."
+                                "[{job_id}] Terdeteksi form inline glitch — navigasi ulang lewat #inbox → Gear → See all settings..."
                             ),
                         );
-                        bounced_via_general = true;
-                        let clicked_gen = unsafe {
-                            click_settings_tab(
-                                target_hwnd,
-                                root,
-                                &conds,
-                                &["general", "umum"],
-                            )
-                        };
-                        if !clicked_gen {
-                            let _ = unsafe { navigate_url(target_hwnd, &win, &conds, &general_url) };
-                        }
-                        thread::sleep(Duration::from_millis(1800));
+                        bounced_via_inbox = true;
+                        clicked_gear = false;
+                        clicked_see_all = false;
+                        clicked_fwd_tab = false;
+                        let _ = unsafe { navigate_url(target_hwnd, &win, &conds, &inbox_url) };
+                        thread::sleep(Duration::from_millis(3200));
                         continue;
                     }
                 }
@@ -2525,13 +2568,24 @@ mod win_forwarder {
             }
 
             // 7. Verified target email present -> select "Forward a copy" radio & click "Save Changes"
+            let has_inline_glitch_edit = unsafe {
+                find_forward_radio_element(root, &conds, &target_email_lc)
+                    .and_then(|r| find_inline_forward_edit(root, &conds, &r))
+                    .is_some()
+            };
             let has_target_on_page =
                 !target_email_lc.is_empty() && page_text.contains(&target_email_lc);
             let has_fwd_radio = page_text.contains("forward a copy of incoming mail")
                 || page_text.contains("teruskan salinan email masuk")
                 || page_text.contains("disable forwarding")
                 || page_text.contains("nonaktifkan penerusan");
-            if has_target_on_page && has_fwd_radio && !is_add_dialog {
+            if cur_url.contains("#settings/fwdandpop")
+                && !is_add_dialog
+                && !has_code_box
+                && !has_inline_glitch_edit
+                && has_fwd_radio
+                && (entered_code || (has_target_on_page && !clicked_add_btn))
+            {
                 if !selected_forward_radio {
                     if unsafe {
                         try_select_forward_radio(target_hwnd, root, &conds, &target_email_lc)
@@ -2555,6 +2609,27 @@ mod win_forwarder {
                         )
                     } {
                         thread::sleep(Duration::from_millis(2200));
+                        let after_text = unsafe { read_root_text(root, &conds) };
+                        if after_text.contains("invalid forwarding address")
+                            || after_text.contains("your preferences have not been saved")
+                            || after_text.contains("alamat penerusan tidak valid")
+                            || after_text.contains("preferensi anda belum disimpan")
+                        {
+                            let _ = unsafe {
+                                click_exact_with_fallback(
+                                    target_hwnd,
+                                    root,
+                                    &conds,
+                                    &["ok", "oke"],
+                                )
+                            };
+                            mgr.update_job(
+                                &job_id,
+                                "failed",
+                                "Gmail menolak: 'Invalid forwarding address. Your preferences have not been saved.'",
+                            );
+                            return;
+                        }
                         mgr.persist_forwarder_result(
                             &params.directory,
                             &params.source_email,
@@ -2584,16 +2659,17 @@ mod win_forwarder {
             }
 
             // 8. Initial click: "Add a forwarding address"
-            if cur_url.contains("#settings/fwdandpop") && !clicked_add_btn && !entered_target_email {
+            if cur_url.contains("#settings/fwdandpop") && !clicked_add_btn && !entered_target_email && !is_add_dialog {
                 if unsafe {
-                    click_exact_with_fallback(
+                    click_button_by_mouse(
                         target_hwnd,
                         root,
                         &conds,
                         &["add a forwarding address", "tambahkan alamat penerusan"],
                     )
                 } || unsafe {
-                    click_contains(
+                    click_exact_with_fallback(
+                        target_hwnd,
                         root,
                         &conds,
                         &["add a forwarding address", "tambahkan alamat penerusan"],
@@ -2618,7 +2694,7 @@ mod win_forwarder {
                 mgr.logger.info(
                     "forwarder",
                     format!(
-                        "[{job_id}] Diag: url={} | btn={btn_cnt} edit={edit_cnt} radio={radio_cnt} | add={clicked_add_btn} bounce={bounced_via_general} email={entered_target_email} proceed={clicked_proceed_popup}",
+                        "[{job_id}] Diag: url={} | btn={btn_cnt} edit={edit_cnt} radio={radio_cnt} | gear={clicked_gear} see_all={clicked_see_all} tab={clicked_fwd_tab} add={clicked_add_btn} email={entered_target_email} proceed={clicked_proceed_popup} code={entered_code}",
                         if cur_url.is_empty() { "(kosong)" } else { &cur_url }
                     ),
                 );
@@ -2680,7 +2756,7 @@ fn run_forwarder_worker(
     .collect();
 
     let fwd_url = format!(
-        "https://mail.google.com/mail/u/{}/#settings/general",
+        "https://mail.google.com/mail/u/{}/#inbox",
         params.authuser
     );
     let spawn_res = if params.is_custom {
