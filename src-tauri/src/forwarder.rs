@@ -868,7 +868,7 @@ fn find_new_confirm_message(
 #[cfg(windows)]
 mod win_forwarder {
     use super::*;
-    use std::mem::{size_of, ManuallyDrop};
+    use std::mem::ManuallyDrop;
     use windows::core::{BOOL, BSTR};
     use windows::Win32::Foundation::{HWND, LPARAM, RECT};
     use windows::Win32::System::Com::{
@@ -878,23 +878,18 @@ mod win_forwarder {
         VariantClear, VARIANT, VARIANT_0, VARIANT_0_0, VARIANT_0_0_0, VT_I4,
     };
     use windows::Win32::UI::Accessibility::{
-        CUIAutomation, IUIAutomation, IUIAutomationCondition, IUIAutomationElement,
-        IUIAutomationInvokePattern, IUIAutomationLegacyIAccessiblePattern,
-        IUIAutomationSelectionItemPattern, IUIAutomationValuePattern, TreeScope_Descendants,
-        UIA_ButtonControlTypeId, UIA_ComboBoxControlTypeId, UIA_ControlTypePropertyId,
-        UIA_DocumentControlTypeId, UIA_EditControlTypeId, UIA_HyperlinkControlTypeId,
+        CUIAutomation, ExpandCollapseState_Collapsed, IUIAutomation, IUIAutomationCondition,
+        IUIAutomationElement, IUIAutomationExpandCollapsePattern, IUIAutomationInvokePattern,
+        IUIAutomationLegacyIAccessiblePattern, IUIAutomationSelectionItemPattern,
+        IUIAutomationValuePattern, TreeScope_Descendants, UIA_ButtonControlTypeId,
+        UIA_ComboBoxControlTypeId, UIA_ControlTypePropertyId, UIA_DocumentControlTypeId,
+        UIA_EditControlTypeId, UIA_ExpandCollapsePatternId, UIA_HyperlinkControlTypeId,
         UIA_InvokePatternId, UIA_LegacyIAccessiblePatternId, UIA_ListItemControlTypeId,
         UIA_RadioButtonControlTypeId, UIA_SelectionItemPatternId, UIA_TabItemControlTypeId,
         UIA_TextControlTypeId, UIA_ValuePatternId,
     };
-    use windows::Win32::UI::Input::KeyboardAndMouse::{
-        SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_KEYUP,
-        KEYEVENTF_UNICODE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEINPUT, VIRTUAL_KEY,
-        VK_BACK, VK_CONTROL, VK_NEXT, VK_RETURN,
-    };
     use windows::Win32::UI::WindowsAndMessaging::{
         EnumWindows, GetClassNameW, GetWindowRect, GetWindowTextW, IsWindow, IsWindowVisible,
-        SetCursorPos, SetForegroundWindow, ShowWindow, SW_RESTORE,
     };
 
     struct OwnedVariant(VARIANT);
@@ -981,47 +976,184 @@ mod win_forwarder {
         }
     }
 
-    unsafe fn click_element_by_mouse(hwnd: isize, el: &IUIAutomationElement) {
-        let hwnd_win = HWND(hwnd as *mut core::ffi::c_void);
-        let _ = ShowWindow(hwnd_win, SW_RESTORE);
-        let _ = SetForegroundWindow(hwnd_win);
-        thread::sleep(Duration::from_millis(160));
-        click_center(el);
+    fn norm(s: &str) -> String {
+        s.replace(['’', '‘'], "'")
+            .replace(['“', '”'], "\"")
+            .to_lowercase()
     }
 
-    unsafe fn click_button_by_mouse(
-        hwnd: isize,
-        root: &IUIAutomationElement,
-        conds: &FwdUiaConds,
-        exact_names_lc: &[&str],
-    ) -> bool {
-        let Ok(els) = root.FindAll(TreeScope_Descendants, &conds.button) else {
-            return false;
-        };
-        let Ok(cnt) = els.Length() else {
-            return false;
-        };
-        for i in 0..cnt.min(140) {
-            let Ok(el) = els.GetElement(i) else {
-                continue;
-            };
-            if !el.CurrentIsEnabled().map(|b| b.as_bool()).unwrap_or(false) {
-                continue;
+    fn is_address_bar(name_lc: &str) -> bool {
+        name_lc.contains("address and search")
+            || name_lc.contains("bilah alamat")
+            || name_lc.contains("omnibox")
+            || name_lc.contains("address bar")
+    }
+
+    fn is_search_box(name_lc: &str) -> bool {
+        name_lc.contains("search mail")
+            || name_lc.contains("telusuri email")
+            || name_lc.contains("search in mail")
+            || name_lc.contains("cari email")
+            || name_lc.contains("telusuri di email")
+            || name_lc == "search"
+            || name_lc == "cari"
+    }
+
+    unsafe extern "system" fn enum_chrome_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        if !IsWindowVisible(hwnd).as_bool() {
+            return BOOL(1);
+        }
+        let mut cls_buf = [0u16; 64];
+        let cls_len = GetClassNameW(hwnd, &mut cls_buf);
+        if cls_len <= 0 {
+            return BOOL(1);
+        }
+        let cls = String::from_utf16_lossy(&cls_buf[..cls_len as usize]);
+        if cls != "Chrome_WidgetWin_1" {
+            return BOOL(1);
+        }
+        let mut rect = RECT::default();
+        if GetWindowRect(hwnd, &mut rect).is_ok() {
+            if (rect.right - rect.left) < 120 || (rect.bottom - rect.top) < 80 {
+                return BOOL(1);
             }
-            let Ok(name) = el.CurrentName() else {
-                continue;
-            };
-            let nm = norm(name.to_string().trim());
-            if exact_names_lc.iter().any(|&t| nm == t) {
-                click_element_by_mouse(hwnd, &el);
+        }
+        let mut title_buf = [0u16; 256];
+        let title_len = GetWindowTextW(hwnd, &mut title_buf);
+        let title = if title_len > 0 {
+            String::from_utf16_lossy(&title_buf[..title_len as usize])
+        } else {
+            String::new()
+        };
+        let out = &mut *(lparam.0 as *mut Vec<(isize, String)>);
+        out.push((hwnd.0 as isize, title));
+        BOOL(1)
+    }
+
+    fn enum_chrome_hwnds() -> Vec<(isize, String)> {
+        let mut out: Vec<(isize, String)> = Vec::new();
+        let ptr = &mut out as *mut Vec<(isize, String)> as isize;
+        unsafe {
+            let _ = EnumWindows(Some(enum_chrome_cb), LPARAM(ptr));
+        }
+        out
+    }
+
+    /// 100% Zero-Mouse background UIA activation. Never calls SetCursorPos, SendInput, or SetForegroundWindow.
+    unsafe fn background_click_el(el: &IUIAutomationElement) -> bool {
+        if let Ok(ec) =
+            el.GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(UIA_ExpandCollapsePatternId)
+        {
+            if matches!(ec.CurrentExpandCollapseState(), Ok(s) if s == ExpandCollapseState_Collapsed) {
+                if ec.Expand().is_ok() {
+                    return true;
+                }
+            }
+        }
+        if let Ok(ip) = el.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId) {
+            if ip.Invoke().is_ok() {
+                return true;
+            }
+        }
+        if let Ok(sel) =
+            el.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId)
+        {
+            if sel.Select().is_ok() {
+                return true;
+            }
+        }
+        if let Ok(lp) = el.GetCurrentPatternAs::<IUIAutomationLegacyIAccessiblePattern>(
+            UIA_LegacyIAccessiblePatternId,
+        ) {
+            if lp.DoDefaultAction().is_ok() {
                 return true;
             }
         }
         false
     }
 
-    unsafe fn click_tab_by_mouse(
-        hwnd: isize,
+    /// 100% Zero-Mouse background text input via UIA ValuePattern::SetValue.
+    unsafe fn background_fill_input(el: &IUIAutomationElement, val: &str, is_pw: bool) -> bool {
+        if let Ok(vp) = el.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId) {
+            if vp.SetValue(&BSTR::from(val)).is_ok() {
+                thread::sleep(Duration::from_millis(120));
+                if is_pw {
+                    return true;
+                }
+                if let Ok(rb) = vp.CurrentValue() {
+                    if rb.to_string().trim() == val.trim() {
+                        return true;
+                    }
+                }
+                return true;
+            }
+        }
+        false
+    }
+
+    unsafe fn background_click_button(
+        root: &IUIAutomationElement,
+        conds: &FwdUiaConds,
+        exact_names_lc: &[&str],
+    ) -> bool {
+        for cond in [&conds.button, &conds.link] {
+            let Ok(els) = root.FindAll(TreeScope_Descendants, cond) else {
+                continue;
+            };
+            let Ok(cnt) = els.Length() else {
+                continue;
+            };
+            for i in 0..cnt.min(140) {
+                let Ok(el) = els.GetElement(i) else {
+                    continue;
+                };
+                if !el.CurrentIsEnabled().map(|b| b.as_bool()).unwrap_or(false) {
+                    continue;
+                }
+                let Ok(name) = el.CurrentName() else {
+                    continue;
+                };
+                let nm = norm(name.to_string().trim());
+                if exact_names_lc.iter().any(|&t| nm == t) && background_click_el(&el) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    unsafe fn background_click_contains(
+        root: &IUIAutomationElement,
+        conds: &FwdUiaConds,
+        needles_lc: &[&str],
+    ) -> bool {
+        for cond in [&conds.button, &conds.link, &conds.list_item, &conds.text] {
+            let Ok(els) = root.FindAll(TreeScope_Descendants, cond) else {
+                continue;
+            };
+            let Ok(cnt) = els.Length() else {
+                continue;
+            };
+            for i in 0..cnt.min(140) {
+                let Ok(el) = els.GetElement(i) else {
+                    continue;
+                };
+                if !el.CurrentIsEnabled().map(|b| b.as_bool()).unwrap_or(false) {
+                    continue;
+                }
+                let Ok(name) = el.CurrentName() else {
+                    continue;
+                };
+                let nm = norm(name.to_string().trim());
+                if needles_lc.iter().any(|&n| nm.contains(n)) && background_click_el(&el) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    unsafe fn background_click_tab(
         root: &IUIAutomationElement,
         conds: &FwdUiaConds,
         needles_lc: &[&str],
@@ -1045,12 +1177,209 @@ mod win_forwarder {
                 };
                 let nm = norm(name.to_string().trim());
                 if needles_lc.iter().any(|&n| nm == n || nm.contains(n)) {
-                    click_element_by_mouse(hwnd, &el);
-                    return true;
+                    if let Ok(sel) = el.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(
+                        UIA_SelectionItemPatternId,
+                    ) {
+                        if sel.Select().is_ok() {
+                            return true;
+                        }
+                    }
+                    if background_click_el(&el) {
+                        return true;
+                    }
                 }
             }
         }
         false
+    }
+
+    unsafe fn is_button_enabled_exact(
+        root: &IUIAutomationElement,
+        conds: &FwdUiaConds,
+        targets: &[&str],
+    ) -> bool {
+        let Ok(els) = root.FindAll(TreeScope_Descendants, &conds.button) else {
+            return false;
+        };
+        let Ok(cnt) = els.Length() else {
+            return false;
+        };
+        for i in 0..cnt.min(140) {
+            let Ok(el) = els.GetElement(i) else {
+                continue;
+            };
+            let Ok(name) = el.CurrentName() else {
+                continue;
+            };
+            let nm = norm(name.to_string().trim());
+            if targets.iter().any(|&t| nm == t) {
+                return el.CurrentIsEnabled().map(|b| b.as_bool()).unwrap_or(false);
+            }
+        }
+        false
+    }
+
+    unsafe fn find_best_doc(
+        win: &IUIAutomationElement,
+        conds: &FwdUiaConds,
+    ) -> Option<(IUIAutomationElement, String)> {
+        let docs = win.FindAll(TreeScope_Descendants, &conds.doc).ok()?;
+        let cnt = docs.Length().ok()?;
+        let mut best: Option<(i32, IUIAutomationElement, String)> = None;
+        for i in 0..cnt.min(16) {
+            let Ok(d) = docs.GetElement(i) else {
+                continue;
+            };
+            let url = d
+                .GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+                .ok()
+                .and_then(|vp| vp.CurrentValue().ok())
+                .map(|b| b.to_string())
+                .unwrap_or_default();
+            let url_lc = url.trim().to_lowercase();
+            let name_lc = d
+                .CurrentName()
+                .map(|b| norm(&b.to_string()))
+                .unwrap_or_default();
+            let mut score = 0i32;
+            if url_lc.contains("mail.google.com")
+                || url_lc.contains("mail-settings.google.com")
+                || url_lc.contains("accounts.google.com")
+            {
+                score += 100;
+            }
+            if url_lc.starts_with("https://") || url_lc.starts_with("http://") {
+                score += 40;
+            }
+            if name_lc.contains("gmail")
+                || name_lc.contains("forwarding")
+                || name_lc.contains("penerusan")
+                || name_lc.contains("verify")
+                || name_lc.contains("sign in")
+            {
+                score += 30;
+            }
+            if let Ok(r) = d.CurrentBoundingRectangle() {
+                if (r.right - r.left) >= 240 && (r.bottom - r.top) >= 160 {
+                    score += 20;
+                }
+            }
+            if url_lc.starts_with("chrome://") || url_lc.starts_with("about:") {
+                score -= 80;
+            }
+            if best.as_ref().map(|(s, _, _)| score > *s).unwrap_or(true) {
+                best = Some((score, d, url));
+            }
+        }
+        best.map(|(_, d, u)| (d, u))
+    }
+
+    unsafe fn read_url(win: &IUIAutomationElement, doc_url: &str, conds: &FwdUiaConds) -> String {
+        let low = doc_url.trim().to_lowercase();
+        if low.starts_with("http://") || low.starts_with("https://") || low.contains(".google.com") {
+            return doc_url.trim().to_string();
+        }
+        if let Ok(edits) = win.FindAll(TreeScope_Descendants, &conds.edit) {
+            if let Ok(cnt) = edits.Length() {
+                for i in 0..cnt.min(24) {
+                    let Ok(ed) = edits.GetElement(i) else {
+                        continue;
+                    };
+                    let name_lc = ed
+                        .CurrentName()
+                        .map(|b| norm(&b.to_string()))
+                        .unwrap_or_default();
+                    if !is_address_bar(&name_lc) {
+                        continue;
+                    }
+                    if let Ok(vp) =
+                        ed.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+                    {
+                        if let Ok(v) = vp.CurrentValue() {
+                            let s = v.to_string().trim().to_string();
+                            if !s.is_empty() {
+                                return s;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        doc_url.trim().to_string()
+    }
+
+    unsafe fn read_root_text(root: &IUIAutomationElement, conds: &FwdUiaConds) -> String {
+        let mut parts = Vec::new();
+        for cond in [&conds.text, &conds.button, &conds.radio, &conds.link] {
+            if let Ok(els) = root.FindAll(TreeScope_Descendants, cond) {
+                if let Ok(cnt) = els.Length() {
+                    for i in 0..cnt.min(160) {
+                        if let Ok(el) = els.GetElement(i) {
+                            if let Ok(name) = el.CurrentName() {
+                                let s = name.to_string();
+                                if !s.trim().is_empty() {
+                                    parts.push(s);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        norm(&parts.join("\n"))
+    }
+
+    unsafe fn find_edit(
+        root: &IUIAutomationElement,
+        conds: &FwdUiaConds,
+        want_pw: bool,
+        preferred: &[&str],
+        require_match: bool,
+    ) -> Option<IUIAutomationElement> {
+        for cond in [&conds.edit, &conds.combo_box] {
+            let Ok(els) = root.FindAll(TreeScope_Descendants, cond) else {
+                continue;
+            };
+            let Ok(cnt) = els.Length() else {
+                continue;
+            };
+            let mut fallback = None;
+            for i in 0..cnt.min(60) {
+                let Ok(ed) = els.GetElement(i) else {
+                    continue;
+                };
+                if !ed.CurrentIsEnabled().map(|b| b.as_bool()).unwrap_or(false) {
+                    continue;
+                }
+                let is_pw = ed.CurrentIsPassword().map(|b| b.as_bool()).unwrap_or(false);
+                let name = ed
+                    .CurrentName()
+                    .map(|b| norm(&b.to_string()))
+                    .unwrap_or_default();
+                if is_address_bar(&name) || is_search_box(&name) {
+                    continue;
+                }
+                if want_pw {
+                    if is_pw || name.contains("password") || name.contains("sandi") {
+                        return Some(ed);
+                    }
+                    continue;
+                }
+                if is_pw {
+                    continue;
+                }
+                if preferred.iter().any(|&kw| name.contains(kw)) {
+                    return Some(ed);
+                }
+                if !require_match && fallback.is_none() {
+                    fallback = Some(ed);
+                }
+            }
+            if let Some(fb) = fallback {
+                return Some(fb);
+            }
+        }
+        None
     }
 
     unsafe fn find_last_enabled_text_edit(
@@ -1140,614 +1469,6 @@ mod win_forwarder {
         best.map(|(_, ed)| ed)
     }
 
-    fn norm(s: &str) -> String {
-        s.replace(['’', '‘'], "'")
-            .replace(['“', '”'], "\"")
-            .to_lowercase()
-    }
-
-    fn is_address_bar(name_lc: &str) -> bool {
-        name_lc.contains("address and search")
-            || name_lc.contains("bilah alamat")
-            || name_lc.contains("omnibox")
-            || name_lc.contains("address bar")
-    }
-
-    fn is_search_box(name_lc: &str) -> bool {
-        name_lc.contains("search mail")
-            || name_lc.contains("telusuri email")
-            || name_lc.contains("search in mail")
-            || name_lc.contains("cari email")
-            || name_lc.contains("telusuri di email")
-            || name_lc == "search"
-            || name_lc == "cari"
-    }
-
-    unsafe extern "system" fn enum_chrome_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
-        if !IsWindowVisible(hwnd).as_bool() {
-            return BOOL(1);
-        }
-        let mut cls_buf = [0u16; 64];
-        let cls_len = GetClassNameW(hwnd, &mut cls_buf);
-        if cls_len <= 0 {
-            return BOOL(1);
-        }
-        let cls = String::from_utf16_lossy(&cls_buf[..cls_len as usize]);
-        if cls != "Chrome_WidgetWin_1" {
-            return BOOL(1);
-        }
-        let mut rect = RECT::default();
-        if GetWindowRect(hwnd, &mut rect).is_ok() {
-            if (rect.right - rect.left) < 120 || (rect.bottom - rect.top) < 80 {
-                return BOOL(1);
-            }
-        }
-        let mut title_buf = [0u16; 256];
-        let title_len = GetWindowTextW(hwnd, &mut title_buf);
-        let title = if title_len > 0 {
-            String::from_utf16_lossy(&title_buf[..title_len as usize])
-        } else {
-            String::new()
-        };
-        let out = &mut *(lparam.0 as *mut Vec<(isize, String)>);
-        out.push((hwnd.0 as isize, title));
-        BOOL(1)
-    }
-
-    fn enum_chrome_hwnds() -> Vec<(isize, String)> {
-        let mut out: Vec<(isize, String)> = Vec::new();
-        let ptr = &mut out as *mut Vec<(isize, String)> as isize;
-        unsafe {
-            let _ = EnumWindows(Some(enum_chrome_cb), LPARAM(ptr));
-        }
-        out
-    }
-
-    fn send_key_chord(vk1: VIRTUAL_KEY, vk2: VIRTUAL_KEY) {
-        let inputs = [
-            INPUT {
-                r#type: INPUT_KEYBOARD,
-                Anonymous: INPUT_0 {
-                    ki: KEYBDINPUT {
-                        wVk: vk1,
-                        wScan: 0,
-                        dwFlags: Default::default(),
-                        time: 0,
-                        dwExtraInfo: 0,
-                    },
-                },
-            },
-            INPUT {
-                r#type: INPUT_KEYBOARD,
-                Anonymous: INPUT_0 {
-                    ki: KEYBDINPUT {
-                        wVk: vk2,
-                        wScan: 0,
-                        dwFlags: Default::default(),
-                        time: 0,
-                        dwExtraInfo: 0,
-                    },
-                },
-            },
-            INPUT {
-                r#type: INPUT_KEYBOARD,
-                Anonymous: INPUT_0 {
-                    ki: KEYBDINPUT {
-                        wVk: vk2,
-                        wScan: 0,
-                        dwFlags: KEYEVENTF_KEYUP,
-                        time: 0,
-                        dwExtraInfo: 0,
-                    },
-                },
-            },
-            INPUT {
-                r#type: INPUT_KEYBOARD,
-                Anonymous: INPUT_0 {
-                    ki: KEYBDINPUT {
-                        wVk: vk1,
-                        wScan: 0,
-                        dwFlags: KEYEVENTF_KEYUP,
-                        time: 0,
-                        dwExtraInfo: 0,
-                    },
-                },
-            },
-        ];
-        unsafe {
-            let _ = SendInput(&inputs, size_of::<INPUT>() as i32);
-        }
-    }
-
-    fn send_single_vk(vk: VIRTUAL_KEY) {
-        let inputs = [
-            INPUT {
-                r#type: INPUT_KEYBOARD,
-                Anonymous: INPUT_0 {
-                    ki: KEYBDINPUT {
-                        wVk: vk,
-                        wScan: 0,
-                        dwFlags: Default::default(),
-                        time: 0,
-                        dwExtraInfo: 0,
-                    },
-                },
-            },
-            INPUT {
-                r#type: INPUT_KEYBOARD,
-                Anonymous: INPUT_0 {
-                    ki: KEYBDINPUT {
-                        wVk: vk,
-                        wScan: 0,
-                        dwFlags: KEYEVENTF_KEYUP,
-                        time: 0,
-                        dwExtraInfo: 0,
-                    },
-                },
-            },
-        ];
-        unsafe {
-            let _ = SendInput(&inputs, size_of::<INPUT>() as i32);
-        }
-    }
-
-    fn send_unicode_string(text: &str) {
-        for unit in text.encode_utf16() {
-            let inputs = [
-                INPUT {
-                    r#type: INPUT_KEYBOARD,
-                    Anonymous: INPUT_0 {
-                        ki: KEYBDINPUT {
-                            wVk: VIRTUAL_KEY(0),
-                            wScan: unit,
-                            dwFlags: KEYEVENTF_UNICODE,
-                            time: 0,
-                            dwExtraInfo: 0,
-                        },
-                    },
-                },
-                INPUT {
-                    r#type: INPUT_KEYBOARD,
-                    Anonymous: INPUT_0 {
-                        ki: KEYBDINPUT {
-                            wVk: VIRTUAL_KEY(0),
-                            wScan: unit,
-                            dwFlags: KEYEVENTF_UNICODE | KEYEVENTF_KEYUP,
-                            time: 0,
-                            dwExtraInfo: 0,
-                        },
-                    },
-                },
-            ];
-            unsafe {
-                let _ = SendInput(&inputs, size_of::<INPUT>() as i32);
-            }
-            thread::sleep(Duration::from_millis(12));
-        }
-    }
-
-    unsafe fn click_center(el: &IUIAutomationElement) {
-        let Ok(rect) = el.CurrentBoundingRectangle() else {
-            return;
-        };
-        let w = rect.right - rect.left;
-        let h = rect.bottom - rect.top;
-        if w <= 0 || h <= 0 {
-            return;
-        }
-        let _ = SetCursorPos(rect.left + w / 2, rect.top + h / 2);
-        thread::sleep(Duration::from_millis(30));
-        let inputs = [
-            INPUT {
-                r#type: INPUT_MOUSE,
-                Anonymous: INPUT_0 {
-                    mi: MOUSEINPUT {
-                        dx: 0,
-                        dy: 0,
-                        mouseData: 0,
-                        dwFlags: MOUSEEVENTF_LEFTDOWN,
-                        time: 0,
-                        dwExtraInfo: 0,
-                    },
-                },
-            },
-            INPUT {
-                r#type: INPUT_MOUSE,
-                Anonymous: INPUT_0 {
-                    mi: MOUSEINPUT {
-                        dx: 0,
-                        dy: 0,
-                        mouseData: 0,
-                        dwFlags: MOUSEEVENTF_LEFTUP,
-                        time: 0,
-                        dwExtraInfo: 0,
-                    },
-                },
-            },
-        ];
-        let _ = SendInput(&inputs, size_of::<INPUT>() as i32);
-        thread::sleep(Duration::from_millis(60));
-    }
-
-    unsafe fn invoke_el(el: &IUIAutomationElement) -> bool {
-        if let Ok(ip) = el.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId) {
-            if ip.Invoke().is_ok() {
-                return true;
-            }
-        }
-        if let Ok(lp) = el.GetCurrentPatternAs::<IUIAutomationLegacyIAccessiblePattern>(
-            UIA_LegacyIAccessiblePatternId,
-        ) {
-            if lp.DoDefaultAction().is_ok() {
-                return true;
-            }
-        }
-        false
-    }
-
-    unsafe fn fill_input(
-        hwnd: isize,
-        el: &IUIAutomationElement,
-        val: &str,
-        is_pw: bool,
-        force_kb: bool,
-    ) -> bool {
-        if !force_kb {
-            if let Ok(vp) = el.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
-            {
-                if vp.SetValue(&BSTR::from(val)).is_ok() {
-                    thread::sleep(Duration::from_millis(120));
-                    if is_pw {
-                        return true;
-                    }
-                    if let Ok(rb) = vp.CurrentValue() {
-                        if rb.to_string().trim() == val.trim() {
-                            return true;
-                        }
-                    }
-                }
-            }
-        }
-        let hwnd_win = HWND(hwnd as *mut core::ffi::c_void);
-        let _ = ShowWindow(hwnd_win, SW_RESTORE);
-        let _ = SetForegroundWindow(hwnd_win);
-        thread::sleep(Duration::from_millis(160));
-        click_center(el);
-        let _ = el.SetFocus();
-        thread::sleep(Duration::from_millis(90));
-        send_key_chord(VK_CONTROL, VIRTUAL_KEY(b'A' as u16));
-        thread::sleep(Duration::from_millis(40));
-        send_single_vk(VK_BACK);
-        thread::sleep(Duration::from_millis(40));
-        send_unicode_string(val);
-        thread::sleep(Duration::from_millis(100));
-        true
-    }
-
-    unsafe fn find_best_doc(
-        win: &IUIAutomationElement,
-        conds: &FwdUiaConds,
-    ) -> Option<(IUIAutomationElement, String)> {
-        let docs = win.FindAll(TreeScope_Descendants, &conds.doc).ok()?;
-        let cnt = docs.Length().ok()?;
-        let mut best: Option<(i32, IUIAutomationElement, String)> = None;
-        for i in 0..cnt.min(16) {
-            let Ok(d) = docs.GetElement(i) else {
-                continue;
-            };
-            let url = d
-                .GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
-                .ok()
-                .and_then(|vp| vp.CurrentValue().ok())
-                .map(|b| b.to_string())
-                .unwrap_or_default();
-            let url_lc = url.trim().to_lowercase();
-            let name_lc = d
-                .CurrentName()
-                .map(|b| norm(&b.to_string()))
-                .unwrap_or_default();
-            let mut score = 0i32;
-            if url_lc.contains("mail.google.com")
-                || url_lc.contains("mail-settings.google.com")
-                || url_lc.contains("accounts.google.com")
-            {
-                score += 100;
-            }
-            if url_lc.starts_with("https://") || url_lc.starts_with("http://") {
-                score += 40;
-            }
-            if name_lc.contains("gmail") || name_lc.contains("forwarding") || name_lc.contains("penerusan") || name_lc.contains("sign in") {
-                score += 30;
-            }
-            if let Ok(r) = d.CurrentBoundingRectangle() {
-                if (r.right - r.left) >= 260 && (r.bottom - r.top) >= 180 {
-                    score += 20;
-                }
-            }
-            if url_lc.starts_with("chrome://") || url_lc.starts_with("about:") {
-                score -= 80;
-            }
-            if best.as_ref().map(|(s, _, _)| score > *s).unwrap_or(true) {
-                best = Some((score, d, url));
-            }
-        }
-        best.map(|(_, d, u)| (d, u))
-    }
-
-    unsafe fn read_url(win: &IUIAutomationElement, doc_url: &str, conds: &FwdUiaConds) -> String {
-        let low = doc_url.trim().to_lowercase();
-        if low.starts_with("http://") || low.starts_with("https://") || low.contains(".google.com") {
-            return doc_url.trim().to_string();
-        }
-        if let Ok(edits) = win.FindAll(TreeScope_Descendants, &conds.edit) {
-            if let Ok(cnt) = edits.Length() {
-                for i in 0..cnt.min(24) {
-                    let Ok(ed) = edits.GetElement(i) else {
-                        continue;
-                    };
-                    let name_lc = ed
-                        .CurrentName()
-                        .map(|b| norm(&b.to_string()))
-                        .unwrap_or_default();
-                    if !is_address_bar(&name_lc) {
-                        continue;
-                    }
-                    if let Ok(vp) =
-                        ed.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
-                    {
-                        if let Ok(v) = vp.CurrentValue() {
-                            let s = v.to_string().trim().to_string();
-                            if !s.is_empty() {
-                                return s;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        doc_url.trim().to_string()
-    }
-
-    unsafe fn navigate_url(
-        hwnd: isize,
-        win: &IUIAutomationElement,
-        conds: &FwdUiaConds,
-        url: &str,
-    ) -> bool {
-        let Ok(edits) = win.FindAll(TreeScope_Descendants, &conds.edit) else {
-            return false;
-        };
-        let Ok(cnt) = edits.Length() else {
-            return false;
-        };
-        for i in 0..cnt.min(16) {
-            let Ok(ed) = edits.GetElement(i) else {
-                continue;
-            };
-            let name_lc = ed
-                .CurrentName()
-                .map(|b| norm(&b.to_string()))
-                .unwrap_or_default();
-            if !is_address_bar(&name_lc) {
-                continue;
-            }
-            if let Ok(vp) = ed.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
-            {
-                let hwnd_win = HWND(hwnd as *mut core::ffi::c_void);
-                let _ = ShowWindow(hwnd_win, SW_RESTORE);
-                let _ = SetForegroundWindow(hwnd_win);
-                let _ = ed.SetFocus();
-                let _ = vp.SetValue(&BSTR::from(url));
-                thread::sleep(Duration::from_millis(80));
-                send_single_vk(VK_RETURN);
-                return true;
-            }
-        }
-        false
-    }
-
-    unsafe fn read_root_text(root: &IUIAutomationElement, conds: &FwdUiaConds) -> String {
-        let mut parts = Vec::new();
-        for cond in [&conds.text, &conds.button, &conds.radio, &conds.link] {
-            if let Ok(els) = root.FindAll(TreeScope_Descendants, cond) {
-                if let Ok(cnt) = els.Length() {
-                    for i in 0..cnt.min(160) {
-                        if let Ok(el) = els.GetElement(i) {
-                            if let Ok(name) = el.CurrentName() {
-                                let s = name.to_string();
-                                if !s.trim().is_empty() {
-                                    parts.push(s);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        norm(&parts.join("\n"))
-    }
-
-    unsafe fn click_exact(
-        root: &IUIAutomationElement,
-        conds: &FwdUiaConds,
-        targets: &[&str],
-    ) -> bool {
-        for cond in [&conds.button, &conds.link] {
-            let Ok(els) = root.FindAll(TreeScope_Descendants, cond) else {
-                continue;
-            };
-            let Ok(cnt) = els.Length() else {
-                continue;
-            };
-            for i in 0..cnt.min(140) {
-                let Ok(el) = els.GetElement(i) else {
-                    continue;
-                };
-                if !el.CurrentIsEnabled().map(|b| b.as_bool()).unwrap_or(false) {
-                    continue;
-                }
-                let Ok(name) = el.CurrentName() else {
-                    continue;
-                };
-                let nm = norm(name.to_string().trim());
-                if targets.iter().any(|&t| nm == t) && invoke_el(&el) {
-                    return true;
-                }
-            }
-        }
-        false
-    }
-
-    unsafe fn click_contains(
-        root: &IUIAutomationElement,
-        conds: &FwdUiaConds,
-        needles: &[&str],
-    ) -> bool {
-        for cond in [&conds.button, &conds.link, &conds.list_item, &conds.text] {
-            let Ok(els) = root.FindAll(TreeScope_Descendants, cond) else {
-                continue;
-            };
-            let Ok(cnt) = els.Length() else {
-                continue;
-            };
-            for i in 0..cnt.min(140) {
-                let Ok(el) = els.GetElement(i) else {
-                    continue;
-                };
-                if !el.CurrentIsEnabled().map(|b| b.as_bool()).unwrap_or(false) {
-                    continue;
-                }
-                let Ok(name) = el.CurrentName() else {
-                    continue;
-                };
-                let nm = norm(name.to_string().trim());
-                if needles.iter().any(|&n| nm.contains(n)) && invoke_el(&el) {
-                    return true;
-                }
-            }
-        }
-        false
-    }
-
-    unsafe fn is_button_enabled_exact(
-        root: &IUIAutomationElement,
-        conds: &FwdUiaConds,
-        targets: &[&str],
-    ) -> bool {
-        let Ok(els) = root.FindAll(TreeScope_Descendants, &conds.button) else {
-            return false;
-        };
-        let Ok(cnt) = els.Length() else {
-            return false;
-        };
-        for i in 0..cnt.min(140) {
-            let Ok(el) = els.GetElement(i) else {
-                continue;
-            };
-            let Ok(name) = el.CurrentName() else {
-                continue;
-            };
-            let nm = norm(name.to_string().trim());
-            if targets.iter().any(|&t| nm == t) {
-                return el.CurrentIsEnabled().map(|b| b.as_bool()).unwrap_or(false);
-            }
-        }
-        false
-    }
-
-    unsafe fn click_exact_with_fallback(
-        hwnd: isize,
-        root: &IUIAutomationElement,
-        conds: &FwdUiaConds,
-        targets: &[&str],
-    ) -> bool {
-        for cond in [&conds.button, &conds.link] {
-            let Ok(els) = root.FindAll(TreeScope_Descendants, cond) else {
-                continue;
-            };
-            let Ok(cnt) = els.Length() else {
-                continue;
-            };
-            for i in 0..cnt.min(140) {
-                let Ok(el) = els.GetElement(i) else {
-                    continue;
-                };
-                if !el.CurrentIsEnabled().map(|b| b.as_bool()).unwrap_or(false) {
-                    continue;
-                }
-                let Ok(name) = el.CurrentName() else {
-                    continue;
-                };
-                let nm = norm(name.to_string().trim());
-                if targets.iter().any(|&t| nm == t) {
-                    if invoke_el(&el) {
-                        return true;
-                    }
-                    let hwnd_win = HWND(hwnd as *mut core::ffi::c_void);
-                    let _ = ShowWindow(hwnd_win, SW_RESTORE);
-                    let _ = SetForegroundWindow(hwnd_win);
-                    thread::sleep(Duration::from_millis(160));
-                    click_center(&el);
-                    return true;
-                }
-            }
-        }
-        false
-    }
-
-    unsafe fn find_edit(
-        root: &IUIAutomationElement,
-        conds: &FwdUiaConds,
-        want_pw: bool,
-        preferred: &[&str],
-        require_match: bool,
-    ) -> Option<IUIAutomationElement> {
-        for cond in [&conds.edit, &conds.combo_box] {
-            let Ok(els) = root.FindAll(TreeScope_Descendants, cond) else {
-                continue;
-            };
-            let Ok(cnt) = els.Length() else {
-                continue;
-            };
-            let mut fallback = None;
-            for i in 0..cnt.min(60) {
-                let Ok(ed) = els.GetElement(i) else {
-                    continue;
-                };
-                if !ed.CurrentIsEnabled().map(|b| b.as_bool()).unwrap_or(false) {
-                    continue;
-                }
-                let is_pw = ed.CurrentIsPassword().map(|b| b.as_bool()).unwrap_or(false);
-                let name = ed
-                    .CurrentName()
-                    .map(|b| norm(&b.to_string()))
-                    .unwrap_or_default();
-                if is_address_bar(&name) || is_search_box(&name) {
-                    continue;
-                }
-                if want_pw {
-                    if is_pw || name.contains("password") || name.contains("sandi") {
-                        return Some(ed);
-                    }
-                    continue;
-                }
-                if is_pw {
-                    continue;
-                }
-                if preferred.iter().any(|&kw| name.contains(kw)) {
-                    return Some(ed);
-                }
-                if !require_match && fallback.is_none() {
-                    fallback = Some(ed);
-                }
-            }
-            if let Some(fb) = fallback {
-                return Some(fb);
-            }
-        }
-        None
-    }
-
     unsafe fn find_forward_radio_element(
         root: &IUIAutomationElement,
         conds: &FwdUiaConds,
@@ -1779,7 +1500,7 @@ mod win_forwarder {
             }
         }
 
-        // Pass 2: unnamed Gmail radio directly below "Disable forwarding" (e.g., id=":2o" with name="")
+        // Pass 2: unnamed Gmail radio directly below "Disable forwarding" (e.g. id=":2o" with name="")
         if let Some(dis_rect) = disable_rect {
             let mut best: Option<(i32, IUIAutomationElement)> = None;
             for i in 0..cnt.min(50) {
@@ -1814,14 +1535,6 @@ mod win_forwarder {
         }
 
         None
-    }
-
-    unsafe fn is_radio_selected(el: &IUIAutomationElement) -> bool {
-        el.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId)
-            .ok()
-            .and_then(|sel| sel.CurrentIsSelected().ok())
-            .map(|b| b.as_bool())
-            .unwrap_or(false)
     }
 
     unsafe fn find_inline_forward_edit(
@@ -1872,48 +1585,32 @@ mod win_forwarder {
         best.map(|(_, ed)| ed)
     }
 
-    unsafe fn select_radio_el(hwnd: isize, el: &IUIAutomationElement) -> bool {
-        if let Ok(sel) =
-            el.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId)
-        {
-            if sel.Select().is_ok() {
-                thread::sleep(Duration::from_millis(120));
-                if is_radio_selected(el) {
-                    return true;
-                }
-            }
-        }
-        if invoke_el(el) {
-            thread::sleep(Duration::from_millis(120));
-            if is_radio_selected(el) {
-                return true;
-            }
-        }
-        let hwnd_win = HWND(hwnd as *mut core::ffi::c_void);
-        let _ = ShowWindow(hwnd_win, SW_RESTORE);
-        let _ = SetForegroundWindow(hwnd_win);
-        thread::sleep(Duration::from_millis(160));
-        click_center(el);
-        true
-    }
-
-    unsafe fn try_select_forward_radio(
-        hwnd: isize,
-        root: &IUIAutomationElement,
-        conds: &FwdUiaConds,
-        target_email_lc: &str,
-    ) -> bool {
-        if let Some(el) = find_forward_radio_element(root, conds, target_email_lc) {
-            return select_radio_el(hwnd, &el);
-        }
-        false
-    }
-
     unsafe fn count_uia_elements(root: &IUIAutomationElement, cond: &IUIAutomationCondition) -> i32 {
         root.FindAll(TreeScope_Descendants, cond)
             .ok()
             .and_then(|els| els.Length().ok())
             .unwrap_or(0)
+    }
+
+    fn spawn_profile_url(params: &ForwarderJobParams, url: &str) -> Result<(), String> {
+        if params.is_custom {
+            spawn_custom_profile(
+                &params.chrome_exe,
+                &params.custom_user_data_dir,
+                false,
+                &params.extra_launch_args,
+                url,
+            )
+        } else {
+            spawn_standard_profile(
+                &params.chrome_exe,
+                &params.user_data_override,
+                &params.directory,
+                false,
+                &params.extra_launch_args,
+                url,
+            )
+        }
     }
 
     unsafe fn try_click_confirm_popup(
@@ -1941,9 +1638,229 @@ mod win_forwarder {
             if !is_confirm_win {
                 continue;
             }
-            if click_exact(&win_el, conds, &["proceed", "lanjutkan", "confirm", "konfirmasi"]) {
+            if background_click_button(
+                &win_el,
+                conds,
+                &["proceed", "lanjutkan", "confirm", "konfirmasi"],
+            ) {
                 return true;
             }
+        }
+        false
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn handle_reauth_popups(
+        uia: &IUIAutomation,
+        conds: &FwdUiaConds,
+        mgr: &Arc<ForwarderState>,
+        job_id: &str,
+        target_hwnd: isize,
+        before_hwnds: &HashSet<isize>,
+        source_email_lc: &str,
+        creds_opt: Option<&AutoLoginCredentials>,
+        last_totp_at: &mut Instant,
+        last_pw_at: &mut Instant,
+        last_email_at: &mut Instant,
+        last_switch_at: &mut Instant,
+    ) -> bool {
+        let wins = enum_chrome_hwnds();
+        for (h, title) in wins {
+            let Ok(win_el) = uia.ElementFromHandle(HWND(h as *mut core::ffi::c_void)) else {
+                continue;
+            };
+            let doc_pair = find_best_doc(&win_el, conds);
+            let (doc_opt, raw_url) = match doc_pair {
+                Some((d, u)) => (Some(d), u),
+                None => (None, String::new()),
+            };
+            let popup_url = read_url(&win_el, &raw_url, conds).to_lowercase();
+            if !popup_url.contains("accounts.google.com") {
+                continue;
+            }
+
+            let root = doc_opt.as_ref().unwrap_or(&win_el);
+            let t_lc = norm(&title);
+            let p_txt = read_root_text(root, conds);
+            let is_relevant = h == target_hwnd
+                || !before_hwnds.contains(&h)
+                || t_lc.contains("verify it's you")
+                || t_lc.contains("verifikasi bahwa ini")
+                || p_txt.contains("forwarding")
+                || p_txt.contains("penerusan")
+                || (!source_email_lc.is_empty() && p_txt.contains(source_email_lc));
+            if !is_relevant {
+                continue;
+            }
+
+            // Strict CAPTCHA handling: pause and never bypass
+            if popup_url.contains("recaptcha")
+                || popup_url.contains("captcha")
+                || p_txt.contains("i'm not a robot")
+                || p_txt.contains("saya bukan robot")
+                || p_txt.contains("confirm you're not a robot")
+                || p_txt.contains("konfirmasikan bahwa anda bukan robot")
+            {
+                mgr.update_job(
+                    job_id,
+                    "waiting_manual",
+                    "CAPTCHA muncul di popup verifikasi — selesaikan manual di Chrome",
+                );
+                return true;
+            }
+
+            let Some(creds) = creds_opt else {
+                mgr.update_job(
+                    job_id,
+                    "waiting_manual",
+                    "Popup 'Verify it's you' terbuka — selesaikan Password/2FA manual di Chrome",
+                );
+                return true;
+            };
+
+            // 1. TOTP 2FA challenge
+            let is_totp_page = popup_url.contains("/challenge/totp")
+                || p_txt.contains("google authenticator")
+                || p_txt.contains("enter code")
+                || p_txt.contains("masukkan kode");
+            if is_totp_page {
+                if creds.totp_secret.trim().is_empty() {
+                    mgr.update_job(
+                        job_id,
+                        "waiting_manual",
+                        "Popup meminta kode 2FA — masukkan manual (atau isi 2FA di modal Forwarder)",
+                    );
+                    return true;
+                }
+                if last_totp_at.elapsed() >= Duration::from_secs(7) {
+                    if let Some(ed) = find_edit(
+                        root,
+                        conds,
+                        false,
+                        &["enter code", "masukkan kode", "code", "kode", "pin", "digit", "authenticator"],
+                        false,
+                    ) {
+                        if let Some((_c, rem)) = generate_totp_now(&creds.totp_secret) {
+                            if rem <= 3 {
+                                mgr.update_job(
+                                    job_id,
+                                    "running",
+                                    "Menunggu kode 2FA TOTP periode berikutnya...",
+                                );
+                                thread::sleep(Duration::from_secs(rem + 1));
+                            }
+                            if let Some((fresh, _)) = generate_totp_now(&creds.totp_secret) {
+                                if background_fill_input(&ed, &fresh, false) {
+                                    thread::sleep(Duration::from_millis(280));
+                                    let _ = background_click_button(
+                                        root,
+                                        conds,
+                                        &["next", "berikutnya", "verify", "verifikasi"],
+                                    );
+                                    *last_totp_at = Instant::now();
+                                    mgr.update_job(
+                                        job_id,
+                                        "running",
+                                        "Kode 2FA TOTP diisi otomatis di popup 'Verify it's you' (tanpa mouse)...",
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+                return true;
+            }
+
+            // 2. Password challenge
+            if popup_url.contains("/challenge/pwd")
+                || find_edit(root, conds, true, &["password", "sandi"], true).is_some()
+            {
+                if !creds.password.trim().is_empty() && last_pw_at.elapsed() >= Duration::from_secs(7)
+                {
+                    if let Some(pw_ed) = find_edit(root, conds, true, &["password", "sandi"], true) {
+                        if background_fill_input(&pw_ed, &creds.password, true) {
+                            thread::sleep(Duration::from_millis(280));
+                            let _ = background_click_button(
+                                root,
+                                conds,
+                                &["next", "berikutnya", "continue", "lanjutkan"],
+                            );
+                            *last_pw_at = Instant::now();
+                            mgr.update_job(
+                                job_id,
+                                "running",
+                                "Password diisi otomatis di popup 'Verify it's you' (tanpa mouse)...",
+                            );
+                        }
+                    }
+                }
+                return true;
+            }
+
+            // 3. Switch challenge to Authenticator app if available
+            if !creds.totp_secret.trim().is_empty() && last_switch_at.elapsed() >= Duration::from_secs(4)
+            {
+                if background_click_contains(
+                    root,
+                    conds,
+                    &[
+                        "google authenticator",
+                        "aplikasi authenticator",
+                        "authenticator app",
+                    ],
+                ) {
+                    *last_switch_at = Instant::now();
+                    mgr.update_job(
+                        job_id,
+                        "running",
+                        "Memilih verifikasi Google Authenticator di popup...",
+                    );
+                    return true;
+                }
+                if popup_url.contains("/challenge/")
+                    && background_click_contains(
+                        root,
+                        conds,
+                        &[
+                            "more ways to verify",
+                            "try another way",
+                            "cara lain untuk memverifikasi",
+                            "coba cara lain",
+                        ],
+                    )
+                {
+                    *last_switch_at = Instant::now();
+                    mgr.update_job(
+                        job_id,
+                        "running",
+                        "Mengklik 'More ways to verify' di popup...",
+                    );
+                    return true;
+                }
+            }
+
+            // 4. Email step
+            if !popup_url.contains("/challenge/")
+                && !creds.email.trim().is_empty()
+                && last_email_at.elapsed() >= Duration::from_secs(6)
+            {
+                if let Some(em_ed) =
+                    find_edit(root, conds, false, &["email", "phone", "telepon"], true)
+                {
+                    if background_fill_input(&em_ed, &creds.email, false) {
+                        thread::sleep(Duration::from_millis(250));
+                        let _ = background_click_button(root, conds, &["next", "berikutnya"]);
+                        *last_email_at = Instant::now();
+                        mgr.update_job(
+                            job_id,
+                            "running",
+                            "Email diisi otomatis di popup verifikasi (tanpa mouse)...",
+                        );
+                    }
+                }
+            }
+
+            return true;
         }
         false
     }
@@ -1967,11 +1884,10 @@ mod win_forwarder {
             return;
         };
 
-        // Baseline inbox message IDs before triggering forwarding confirmation email
         mgr.logger.info(
             "forwarder",
             format!(
-                "[{job_id}] Mulai forward {} (/u/{}) → {} (creds: {})",
+                "[{job_id}] Mulai forward {} (/u/{}) → {} (mode: zero-mouse, creds: {})",
                 params.source_email,
                 params.authuser,
                 params.target_email,
@@ -1999,6 +1915,7 @@ mod win_forwarder {
         );
 
         let inbox_url = format!("https://mail.google.com/mail/u/{}/#inbox", params.authuser);
+        let before_hwnds: HashSet<isize> = enum_chrome_hwnds().into_iter().map(|(h, _)| h).collect();
 
         let existing_hwnd = if params.is_custom {
             find_existing_custom_profile_hwnd(&params.custom_user_data_dir)
@@ -2012,33 +1929,15 @@ mod win_forwarder {
 
         let target_hwnd = {
             let _gate = mgr.launch_gate.lock().unwrap_or_else(|e| e.into_inner());
-            let before: HashSet<isize> = enum_chrome_hwnds().into_iter().map(|(h, _)| h).collect();
-
-            let spawn_res = if params.is_custom {
-                spawn_custom_profile(
-                    &params.chrome_exe,
-                    &params.custom_user_data_dir,
-                    false,
-                    &params.extra_launch_args,
-                    &inbox_url,
-                )
-            } else {
-                spawn_standard_profile(
-                    &params.chrome_exe,
-                    &params.user_data_override,
-                    &params.directory,
-                    false,
-                    &params.extra_launch_args,
-                    &inbox_url,
-                )
-            };
-            if let Err(err) = spawn_res {
+            if let Err(err) = spawn_profile_url(&params, &inbox_url) {
                 mgr.update_job(&job_id, "failed", err);
                 return;
             }
-
             if let Some(h) = existing_hwnd {
-                mgr.logger.info("forwarder", format!("[{job_id}] Menggunakan jendela Chrome yang sudah terbuka (HWND {h})"));
+                mgr.logger.info(
+                    "forwarder",
+                    format!("[{job_id}] Menggunakan jendela Chrome aktif (HWND {h})"),
+                );
                 h
             } else {
                 let start = Instant::now();
@@ -2048,7 +1947,7 @@ mod win_forwarder {
                         return;
                     }
                     let wins = enum_chrome_hwnds();
-                    if let Some((h, _)) = wins.into_iter().find(|(h, _)| !before.contains(h)) {
+                    if let Some((h, _)) = wins.into_iter().find(|(h, _)| !before_hwnds.contains(h)) {
                         picked = Some(h);
                         break;
                     }
@@ -2056,7 +1955,10 @@ mod win_forwarder {
                 }
                 match picked {
                     Some(h) => {
-                        mgr.logger.info("forwarder", format!("[{job_id}] Jendela Chrome baru terdeteksi (HWND {h})"));
+                        mgr.logger.info(
+                            "forwarder",
+                            format!("[{job_id}] Jendela Chrome baru terdeteksi (HWND {h})"),
+                        );
                         h
                     }
                     None => {
@@ -2067,9 +1969,10 @@ mod win_forwarder {
             }
         };
 
+        let source_email_lc = params.source_email.trim().to_lowercase();
         let target_email_lc = params.target_email.trim().to_lowercase();
         let started = Instant::now();
-        let max_wait = Duration::from_secs(210);
+        let max_wait = Duration::from_secs(240);
 
         let mut clicked_gear = false;
         let mut clicked_see_all = false;
@@ -2087,12 +1990,16 @@ mod win_forwarder {
         let mut waiting_otp_since: Option<Instant> = None;
         let mut last_otp = String::new();
         let mut last_link = String::new();
-        let mut reauth_email_done = false;
-        let mut reauth_pw_done = false;
-        let mut reauth_totp_done = false;
-        let mut reauth_try_other_done = false;
+        let mut last_totp_at = Instant::now() - Duration::from_secs(20);
+        let mut last_pw_at = Instant::now() - Duration::from_secs(20);
+        let mut last_email_at = Instant::now() - Duration::from_secs(20);
+        let mut last_switch_at = Instant::now() - Duration::from_secs(20);
 
-        mgr.update_job(&job_id, "running", "Menunggu halaman Forwarding Gmail terbuka...");
+        mgr.update_job(
+            &job_id,
+            "running",
+            "Menunggu Gmail Inbox terbuka (mode tanpa mouse)...",
+        );
         thread::sleep(Duration::from_millis(2500));
 
         while started.elapsed() < max_wait {
@@ -2104,14 +2011,28 @@ mod win_forwarder {
                 return;
             }
 
-            let Ok(win) = (unsafe {
-                uia.ElementFromHandle(HWND(target_hwnd as *mut core::ffi::c_void))
-            }) else {
-                thread::sleep(Duration::from_millis(700));
+            // Priority #0: Multi-window "Verify it's you" popup handler (2FA TOTP / Password)
+            if unsafe {
+                handle_reauth_popups(
+                    &uia,
+                    &conds,
+                    &mgr,
+                    &job_id,
+                    target_hwnd,
+                    &before_hwnds,
+                    &source_email_lc,
+                    params.creds.as_ref(),
+                    &mut last_totp_at,
+                    &mut last_pw_at,
+                    &mut last_email_at,
+                    &mut last_switch_at,
+                )
+            } {
+                thread::sleep(Duration::from_millis(1400));
                 continue;
-            };
+            }
 
-            // 1. Check confirmation popup ("Proceed" / "Lanjutkan") in ANY Chrome window or inline modal
+            // Priority #1: Separate confirmation popup window ("Proceed" / "Lanjutkan")
             if entered_target_email && !clicked_proceed_popup {
                 if unsafe { try_click_confirm_popup(&uia, &conds, &target_email_lc) } {
                     clicked_proceed_popup = true;
@@ -2119,12 +2040,19 @@ mod win_forwarder {
                     mgr.update_job(
                         &job_id,
                         "waiting_otp",
-                        "Konfirmasi popup diklik — menunggu OTP / link verifikasi dari mail.devcurl.me...",
+                        "Konfirmasi popup diklik — menunggu OTP / link dari mail.devcurl.me...",
                     );
                     thread::sleep(Duration::from_millis(1600));
                     continue;
                 }
             }
+
+            let Ok(win) = (unsafe {
+                uia.ElementFromHandle(HWND(target_hwnd as *mut core::ffi::c_void))
+            }) else {
+                thread::sleep(Duration::from_millis(700));
+                continue;
+            };
 
             let doc_pair = unsafe { find_best_doc(&win, &conds) };
             let (doc_opt, raw_url) = match doc_pair {
@@ -2135,14 +2063,14 @@ mod win_forwarder {
             let root = doc_opt.as_ref().unwrap_or(&win);
             let page_text = unsafe { read_root_text(root, &conds) };
 
-            // Strict CAPTCHA handling: pause and wait for manual completion
-            let has_captcha = cur_url.contains("recaptcha")
+            // Strict CAPTCHA handling
+            if cur_url.contains("recaptcha")
                 || cur_url.contains("captcha")
                 || page_text.contains("i'm not a robot")
                 || page_text.contains("saya bukan robot")
                 || page_text.contains("confirm you're not a robot")
-                || page_text.contains("konfirmasikan bahwa anda bukan robot");
-            if has_captcha {
+                || page_text.contains("konfirmasikan bahwa anda bukan robot")
+            {
                 mgr.update_job(
                     &job_id,
                     "waiting_manual",
@@ -2152,17 +2080,21 @@ mod win_forwarder {
                 continue;
             }
 
-            // 2. Handle verification link confirmation page
+            // 2. Verification link confirmation page
             if navigated_confirm_link
                 && (cur_url.contains("vf-") || page_text.contains("please confirm forwarding"))
             {
-                if unsafe { click_exact(root, &conds, &["confirm", "konfirmasi"]) } {
-                    mgr.update_job(&job_id, "running", "Link konfirmasi disetujui — kembali ke Gmail...");
-                    thread::sleep(Duration::from_millis(2000));
+                if unsafe { background_click_button(root, &conds, &["confirm", "konfirmasi"]) } {
+                    mgr.update_job(
+                        &job_id,
+                        "running",
+                        "Link konfirmasi disetujui — kembali ke Gmail...",
+                    );
+                    thread::sleep(Duration::from_millis(1800));
                     clicked_gear = false;
                     clicked_see_all = false;
                     clicked_fwd_tab = false;
-                    let _ = unsafe { navigate_url(target_hwnd, &win, &conds, &inbox_url) };
+                    let _ = spawn_profile_url(&params, &inbox_url);
                     navigated_confirm_link = false;
                     entered_code = true;
                     thread::sleep(Duration::from_millis(3200));
@@ -2170,110 +2102,11 @@ mod win_forwarder {
                 }
             }
 
-            // 3. Re-auth challenge handling (accounts.google.com)
-            if cur_url.contains("accounts.google.com") {
-                if let Some(ref creds) = params.creds {
-                    // TOTP step
-                    if cur_url.contains("/challenge/totp") && !creds.totp_secret.is_empty() && !reauth_totp_done {
-                        if let Some(ed) = unsafe {
-                            find_edit(root, &conds, false, &["code", "kode", "pin", "digit", "authenticator"], false)
-                        } {
-                            if let Some((_code, rem)) = generate_totp_now(&creds.totp_secret) {
-                                if rem <= 3 {
-                                    mgr.update_job(&job_id, "running", "Menunggu kode 2FA TOTP berikutnya...");
-                                    thread::sleep(Duration::from_secs(rem + 1));
-                                }
-                                if let Some((fresh_code, _)) = generate_totp_now(&creds.totp_secret) {
-                                    mgr.update_job(&job_id, "running", "Mengisi kode 2FA TOTP otomatis...");
-                                    let _ = unsafe { fill_input(target_hwnd, &ed, &fresh_code, false, false) };
-                                    thread::sleep(Duration::from_millis(400));
-                                    if !unsafe { click_exact(root, &conds, &["next", "berikutnya", "verify", "verifikasi"]) } {
-                                        send_single_vk(VK_RETURN);
-                                    }
-                                    reauth_totp_done = true;
-                                    thread::sleep(Duration::from_millis(2500));
-                                    continue;
-                                }
-                            }
-                        }
-                    }
-
-                    // Password step
-                    if !reauth_pw_done && !creds.password.is_empty() {
-                        if let Some(pw_ed) = unsafe { find_edit(root, &conds, true, &["password", "sandi"], true) } {
-                            mgr.update_job(&job_id, "running", "Mengisi password otomatis untuk verifikasi Google...");
-                            let _ = unsafe { fill_input(target_hwnd, &pw_ed, &creds.password, true, false) };
-                            thread::sleep(Duration::from_millis(400));
-                            if !unsafe { click_exact(root, &conds, &["next", "berikutnya", "continue", "lanjutkan"]) } {
-                                send_single_vk(VK_RETURN);
-                            }
-                            reauth_pw_done = true;
-                            thread::sleep(Duration::from_millis(2500));
-                            continue;
-                        }
-                    }
-
-                    // Switch challenge to Authenticator if available
-                    if !creds.totp_secret.is_empty() && !reauth_totp_done && !reauth_try_other_done {
-                        if unsafe { click_contains(root, &conds, &["google authenticator", "aplikasi authenticator", "authenticator app"]) } {
-                            reauth_try_other_done = true;
-                            thread::sleep(Duration::from_millis(1800));
-                            continue;
-                        }
-                        if cur_url.contains("/challenge/")
-                            && !cur_url.contains("/challenge/pwd")
-                            && !cur_url.contains("/challenge/totp")
-                            && unsafe { click_contains(root, &conds, &["try another way", "coba cara lain"]) }
-                        {
-                            reauth_try_other_done = true;
-                            thread::sleep(Duration::from_millis(1800));
-                            continue;
-                        }
-                    }
-
-                    // Email step
-                    if !reauth_email_done && !creds.email.is_empty() && !cur_url.contains("/challenge/") {
-                        if let Some(em_ed) = unsafe { find_edit(root, &conds, false, &["email", "phone", "telepon"], true) } {
-                            mgr.update_job(&job_id, "running", "Mengisi email untuk verifikasi Google...");
-                            let _ = unsafe { fill_input(target_hwnd, &em_ed, &creds.email, false, false) };
-                            thread::sleep(Duration::from_millis(400));
-                            if !unsafe { click_exact(root, &conds, &["next", "berikutnya"]) } {
-                                send_single_vk(VK_RETURN);
-                            }
-                            reauth_email_done = true;
-                            thread::sleep(Duration::from_millis(2400));
-                            continue;
-                        }
-                    }
-
-                    mgr.update_job(
-                        &job_id,
-                        "waiting_manual",
-                        "Menunggu verifikasi Google di Chrome (akan lanjut otomatis setelah selesai)...",
-                    );
-                } else {
-                    mgr.update_job(
-                        &job_id,
-                        "waiting_manual",
-                        "Google meminta verifikasi ulang — selesaikan di Chrome, auto-forwarder lanjut otomatis",
-                    );
-                }
-                thread::sleep(Duration::from_millis(1300));
-                continue;
-            }
-
-            // Reset reauth flags once back inside Gmail
-            if cur_url.contains("mail.google.com") {
-                reauth_pw_done = false;
-                reauth_totp_done = false;
-                reauth_email_done = false;
-            }
-
             // 4. Dismiss confirmation sent alert ("OK" / "Oke")
             if (page_text.contains("confirmation code has been sent")
                 || page_text.contains("kode konfirmasi telah dikirim")
                 || page_text.contains("confirmation link has been sent"))
-                && unsafe { click_exact(root, &conds, &["ok", "oke"]) }
+                && unsafe { background_click_button(root, &conds, &["ok", "oke"]) }
             {
                 clicked_proceed_popup = true;
                 waiting_otp_since.get_or_insert_with(Instant::now);
@@ -2286,42 +2119,35 @@ mod win_forwarder {
                 continue;
             }
 
-            // 4.5. Golden flow terbukti live: #inbox -> klik mouse Gear "Settings" -> klik mouse "See all settings" -> klik mouse tab "Forwarding and POP/IMAP"
+            // 4.5. Golden flow zero-mouse: #inbox -> Expand Gear "Settings" -> Invoke "See all settings" -> Select tab "Forwarding and POP/IMAP"
             if cur_url.contains("mail.google.com") && !navigated_confirm_link {
                 if !cur_url.contains("#settings") && !entered_target_email {
                     if unsafe {
-                        click_button_by_mouse(
-                            target_hwnd,
+                        background_click_button(
                             root,
                             &conds,
                             &["see all settings", "lihat semua setelan"],
                         )
                     } {
                         clicked_see_all = true;
-                        mgr.update_job(&job_id, "running", "Mengklik 'See all settings'...");
+                        mgr.update_job(&job_id, "running", "Membuka 'See all settings' (tanpa mouse)...");
                         thread::sleep(Duration::from_millis(2200));
                         continue;
                     }
                     if (!clicked_gear || last_gear_click.elapsed() >= Duration::from_secs(4))
                         && unsafe {
-                            click_button_by_mouse(
-                                target_hwnd,
-                                root,
-                                &conds,
-                                &["settings", "setelan"],
-                            )
+                            background_click_button(root, &conds, &["settings", "setelan"])
                         }
                     {
                         clicked_gear = true;
                         last_gear_click = Instant::now();
-                        mgr.update_job(&job_id, "running", "Mengklik ikon Gear Settings Gmail...");
-                        thread::sleep(Duration::from_millis(1400));
+                        mgr.update_job(&job_id, "running", "Membuka ikon Gear Settings (tanpa mouse)...");
+                        thread::sleep(Duration::from_millis(1200));
                         continue;
                     }
                 } else if cur_url.contains("#settings") && !cur_url.contains("#settings/fwdandpop") {
                     if unsafe {
-                        click_tab_by_mouse(
-                            target_hwnd,
+                        background_click_tab(
                             root,
                             &conds,
                             &["forwarding and pop/imap", "penerusan dan pop/imap"],
@@ -2331,15 +2157,15 @@ mod win_forwarder {
                         mgr.update_job(
                             &job_id,
                             "running",
-                            "Mengklik tab 'Forwarding and POP/IMAP'...",
+                            "Membuka tab 'Forwarding and POP/IMAP' (tanpa mouse)...",
                         );
-                        thread::sleep(Duration::from_millis(2000));
+                        thread::sleep(Duration::from_millis(1800));
                         continue;
                     }
                 }
             }
 
-            // 5. Handle "Add a forwarding address" modal (enter target email + click Next)
+            // 5. Handle "Add a forwarding address" modal
             let is_add_dialog = page_text.contains("please enter a new forwarding email address")
                 || page_text.contains("masukkan alamat email penerusan baru")
                 || page_text.contains("enter a new forwarding email address")
@@ -2368,29 +2194,20 @@ mod win_forwarder {
                         mgr.update_job(
                             &job_id,
                             "running",
-                            format!("Memasukkan alamat forward: {}...", params.target_email),
+                            format!("Mengisi alamat forward (tanpa mouse): {}...", params.target_email),
                         );
-                        let _ = unsafe {
-                            fill_input(target_hwnd, &ed, &params.target_email, false, true)
-                        };
-                        thread::sleep(Duration::from_millis(500));
+                        let _ = unsafe { background_fill_input(&ed, &params.target_email, false) };
+                        thread::sleep(Duration::from_millis(400));
                     }
-                    if unsafe {
-                        click_exact_with_fallback(
-                            target_hwnd,
-                            root,
-                            &conds,
-                            &["next", "berikutnya"],
-                        )
-                    } {
+                    if unsafe { background_click_button(root, &conds, &["next", "berikutnya"]) } {
                         entered_target_email = true;
                         waiting_otp_since = Some(Instant::now());
                         mgr.update_job(
                             &job_id,
                             "running",
-                            "Mengklik Next → menunggu popup konfirmasi 'Proceed'...",
+                            "Klik Next → memantau popup 'Verify it's you' / 'Proceed'...",
                         );
-                        thread::sleep(Duration::from_millis(1800));
+                        thread::sleep(Duration::from_millis(1600));
                         continue;
                     }
                 }
@@ -2402,14 +2219,7 @@ mod win_forwarder {
                 && (page_text.contains("forwarding mail to")
                     || page_text.contains("meneruskan email ke")
                     || page_text.contains("proceed"))
-                && unsafe {
-                    click_exact_with_fallback(
-                        target_hwnd,
-                        root,
-                        &conds,
-                        &["proceed", "lanjutkan"],
-                    )
-                }
+                && unsafe { background_click_button(root, &conds, &["proceed", "lanjutkan"]) }
             {
                 clicked_proceed_popup = true;
                 waiting_otp_since = Some(Instant::now());
@@ -2474,9 +2284,11 @@ mod win_forwarder {
                         )
                     };
                     if let Some(code_ed) = code_ed_opt {
-                        let _ = unsafe { fill_input(target_hwnd, &code_ed, &last_otp, false, true) };
-                        thread::sleep(Duration::from_millis(400));
-                        if unsafe { click_exact_with_fallback(target_hwnd, root, &conds, &["verify", "verifikasi"]) } {
+                        let _ = unsafe { background_fill_input(&code_ed, &last_otp, false) };
+                        thread::sleep(Duration::from_millis(350));
+                        if unsafe {
+                            background_click_button(root, &conds, &["verify", "verifikasi"])
+                        } {
                             entered_code = true;
                             mgr.update_job(
                                 &job_id,
@@ -2493,7 +2305,7 @@ mod win_forwarder {
                     .map(|t| t.elapsed().as_secs())
                     .unwrap_or(0);
                 if !last_link.is_empty() && last_otp.is_empty() && waited_secs >= 8 {
-                    if unsafe { navigate_url(target_hwnd, &win, &conds, &last_link) } {
+                    if spawn_profile_url(&params, &last_link).is_ok() {
                         navigated_confirm_link = true;
                         mgr.update_job(&job_id, "running", "Membuka link verifikasi forwarding...");
                         thread::sleep(Duration::from_millis(2600));
@@ -2502,7 +2314,7 @@ mod win_forwarder {
                 }
             }
 
-            // 6.5. Recovery jika Gmail sempat merender inline glitch (:2p) tanpa tombol "Add a forwarding address"
+            // 6.5. Recovery jika Gmail sempat merender inline glitch (:2p)
             if cur_url.contains("#settings/fwdandpop")
                 && !is_add_dialog
                 && !entered_target_email
@@ -2521,21 +2333,21 @@ mod win_forwarder {
                         mgr.logger.info(
                             "forwarder",
                             format!(
-                                "[{job_id}] Terdeteksi form inline glitch — navigasi ulang lewat #inbox → Gear → See all settings..."
+                                "[{job_id}] Terdeteksi form inline glitch — navigasi ulang lewat #inbox..."
                             ),
                         );
                         bounced_via_inbox = true;
                         clicked_gear = false;
                         clicked_see_all = false;
                         clicked_fwd_tab = false;
-                        let _ = unsafe { navigate_url(target_hwnd, &win, &conds, &inbox_url) };
+                        let _ = spawn_profile_url(&params, &inbox_url);
                         thread::sleep(Duration::from_millis(3200));
                         continue;
                     }
                 }
             }
 
-            // 6.8. Detect if forwarding is already active to target email
+            // 6.8. Already active banner check
             let banner_already_active = (page_text.contains("you are forwarding your email to")
                 || page_text.contains("anda meneruskan email anda ke"))
                 && !target_email_lc.is_empty()
@@ -2543,11 +2355,7 @@ mod win_forwarder {
             if banner_already_active
                 && entered_code
                 && !unsafe {
-                    is_button_enabled_exact(
-                        root,
-                        &conds,
-                        &["save changes", "simpan perubahan"],
-                    )
+                    is_button_enabled_exact(root, &conds, &["save changes", "simpan perubahan"])
                 }
             {
                 mgr.persist_forwarder_result(
@@ -2587,26 +2395,23 @@ mod win_forwarder {
                 && (entered_code || (has_target_on_page && !clicked_add_btn))
             {
                 if !selected_forward_radio {
-                    if unsafe {
-                        try_select_forward_radio(target_hwnd, root, &conds, &target_email_lc)
-                    } {
-                        selected_forward_radio = true;
-                        mgr.update_job(
-                            &job_id,
-                            "running",
-                            "Memilih opsi 'Teruskan salinan email masuk'...",
-                        );
-                        thread::sleep(Duration::from_millis(700));
+                    if let Some(radio_el) =
+                        unsafe { find_forward_radio_element(root, &conds, &target_email_lc) }
+                    {
+                        if unsafe { background_click_el(&radio_el) } {
+                            selected_forward_radio = true;
+                            mgr.update_job(
+                                &job_id,
+                                "running",
+                                "Memilih opsi 'Teruskan salinan email masuk' (tanpa mouse)...",
+                            );
+                            thread::sleep(Duration::from_millis(600));
+                        }
                     }
                 }
                 if selected_forward_radio {
                     if unsafe {
-                        click_exact_with_fallback(
-                            target_hwnd,
-                            root,
-                            &conds,
-                            &["save changes", "simpan perubahan"],
-                        )
+                        background_click_button(root, &conds, &["save changes", "simpan perubahan"])
                     } {
                         thread::sleep(Duration::from_millis(2200));
                         let after_text = unsafe { read_root_text(root, &conds) };
@@ -2615,14 +2420,7 @@ mod win_forwarder {
                             || after_text.contains("alamat penerusan tidak valid")
                             || after_text.contains("preferensi anda belum disimpan")
                         {
-                            let _ = unsafe {
-                                click_exact_with_fallback(
-                                    target_hwnd,
-                                    root,
-                                    &conds,
-                                    &["ok", "oke"],
-                                )
-                            };
+                            let _ = unsafe { background_click_button(root, &conds, &["ok", "oke"]) };
                             mgr.update_job(
                                 &job_id,
                                 "failed",
@@ -2646,30 +2444,23 @@ mod win_forwarder {
                         );
                         return;
                     }
-                    // Scroll down slightly in case Save Changes button is offscreen
-                    let hwnd_win = HWND(target_hwnd as *mut core::ffi::c_void);
-                    unsafe {
-                        let _ = ShowWindow(hwnd_win, SW_RESTORE);
-                        let _ = SetForegroundWindow(hwnd_win);
-                    }
-                    send_single_vk(VK_NEXT);
-                    thread::sleep(Duration::from_millis(700));
-                    continue;
                 }
             }
 
-            // 8. Initial click: "Add a forwarding address"
-            if cur_url.contains("#settings/fwdandpop") && !clicked_add_btn && !entered_target_email && !is_add_dialog {
+            // 8. Click "Add a forwarding address"
+            if cur_url.contains("#settings/fwdandpop")
+                && !clicked_add_btn
+                && !entered_target_email
+                && !is_add_dialog
+            {
                 if unsafe {
-                    click_button_by_mouse(
-                        target_hwnd,
+                    background_click_button(
                         root,
                         &conds,
                         &["add a forwarding address", "tambahkan alamat penerusan"],
                     )
                 } || unsafe {
-                    click_exact_with_fallback(
-                        target_hwnd,
+                    background_click_contains(
                         root,
                         &conds,
                         &["add a forwarding address", "tambahkan alamat penerusan"],
@@ -2679,7 +2470,7 @@ mod win_forwarder {
                     mgr.update_job(
                         &job_id,
                         "running",
-                        "Membuka dialog tambah alamat penerusan Gmail...",
+                        "Membuka dialog 'Add a forwarding address' (tanpa mouse)...",
                     );
                     thread::sleep(Duration::from_millis(1400));
                     continue;
