@@ -16,7 +16,7 @@ use tauri::{AppHandle, Emitter};
 #[cfg(windows)]
 use windows::core::{BOOL, BSTR};
 #[cfg(windows)]
-use windows::Win32::Foundation::{HWND, LPARAM, RECT};
+use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
 #[cfg(windows)]
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
@@ -43,7 +43,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 #[cfg(windows)]
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetClassNameW, GetWindowRect, GetWindowTextW, IsWindow, IsWindowVisible,
-    SetCursorPos, SetForegroundWindow, ShowWindow, SW_RESTORE,
+    PostMessageW, SetCursorPos, SetForegroundWindow, ShowWindow, SW_RESTORE, WM_CLOSE,
 };
 
 static LOGIN_JOB_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -429,6 +429,23 @@ pub fn parse_totp_input(raw: &str) -> Result<ParsedTotpInput, String> {
     })
 }
 
+#[derive(Debug, Clone)]
+pub struct AutoLoginOptions {
+    pub auto_skip_manual: bool,
+    pub close_window_on_finish: bool,
+    pub timeout_secs: u64,
+}
+
+impl Default for AutoLoginOptions {
+    fn default() -> Self {
+        Self {
+            auto_skip_manual: false,
+            close_window_on_finish: false,
+            timeout_secs: 180,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AutoLoginJobSnapshot {
@@ -436,7 +453,7 @@ pub struct AutoLoginJobSnapshot {
     pub directory: String,
     pub email: String,
     pub has_totp: bool,
-    /// "launching" | "running" | "waiting_manual" | "success" | "failed" | "cancelled"
+    /// "launching" | "running" | "waiting_manual" | "needs_manual" | "success" | "failed" | "cancelled"
     pub status: String,
     pub step: String,
     pub started_at: u64,
@@ -470,6 +487,13 @@ impl AutoLoginState {
             .unwrap_or_default()
     }
 
+    pub fn get_job(&self, job_id: &str) -> Option<AutoLoginJobSnapshot> {
+        self.jobs
+            .lock()
+            .ok()
+            .and_then(|j| j.iter().find(|x| x.job_id == job_id).cloned())
+    }
+
     fn emit_snapshot(&self) {
         let snap = self.snapshot();
         let _ = self.app.emit("auto-login-updated", snap);
@@ -493,7 +517,7 @@ impl AutoLoginState {
             let lvl = match status {
                 "success" => "success",
                 "failed" => "error",
-                "waiting_manual" | "cancelled" => "warn",
+                "waiting_manual" | "needs_manual" | "cancelled" => "warn",
                 _ => "info",
             };
             self.logger.log(lvl, "login", format!("[{job_id}] {step_str}"));
@@ -548,6 +572,28 @@ impl AutoLoginState {
         is_custom_dir: bool,
         extra_launch_args: String,
     ) -> Result<AutoLoginJobSnapshot, String> {
+        self.start_job_with_options(
+            chrome_exe,
+            user_data_override,
+            directory,
+            creds,
+            is_custom_dir,
+            extra_launch_args,
+            AutoLoginOptions::default(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_job_with_options(
+        self: &Arc<Self>,
+        chrome_exe: PathBuf,
+        user_data_override: String,
+        directory: String,
+        creds: AutoLoginCredentials,
+        is_custom_dir: bool,
+        extra_launch_args: String,
+        options: AutoLoginOptions,
+    ) -> Result<AutoLoginJobSnapshot, String> {
         let seq = LOGIN_JOB_SEQ.fetch_add(1, Ordering::Relaxed);
         let job_id = format!("login-{seq}");
         let now = now_unix_secs();
@@ -565,10 +611,12 @@ impl AutoLoginState {
 
         if let Ok(mut jobs) = self.jobs.lock() {
             if jobs.len() >= 10 {
-                if let Some(idx) = jobs
-                    .iter()
-                    .position(|j| matches!(j.status.as_str(), "success" | "failed" | "cancelled"))
-                {
+                if let Some(idx) = jobs.iter().position(|j| {
+                    matches!(
+                        j.status.as_str(),
+                        "success" | "needs_manual" | "failed" | "cancelled"
+                    )
+                }) {
                     jobs.remove(idx);
                 }
             }
@@ -587,6 +635,7 @@ impl AutoLoginState {
                 creds,
                 is_custom_dir,
                 extra_launch_args,
+                options,
             );
         });
 
@@ -1347,6 +1396,26 @@ fn find_new_chrome_window(existing_hwnds: &HashSet<isize>, timeout: Duration) ->
     first_new.map(|(h, _)| h)
 }
 
+struct CloseHwndOnDrop {
+    hwnd: isize,
+    enabled: bool,
+}
+
+impl Drop for CloseHwndOnDrop {
+    fn drop(&mut self) {
+        if self.enabled && self.hwnd != 0 {
+            thread::sleep(Duration::from_millis(500));
+            unsafe {
+                let h = HWND(self.hwnd as *mut core::ffi::c_void);
+                if IsWindow(Some(h)).as_bool() {
+                    let _ = PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0));
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) fn run_auto_login_worker(
     mgr: Arc<AutoLoginState>,
     job_id: String,
@@ -1356,6 +1425,7 @@ pub(super) fn run_auto_login_worker(
     creds: AutoLoginCredentials,
     is_custom_dir: bool,
     extra_launch_args: String,
+    options: AutoLoginOptions,
 ) {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
@@ -1423,7 +1493,12 @@ pub(super) fn run_auto_login_worker(
 
     mgr.update_job(&job_id, "running", "Menunggu halaman login Google...");
 
-    let deadline = Instant::now() + Duration::from_secs(180);
+    let timeout_secs = options.timeout_secs.clamp(45, 300);
+    let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+    let mut close_guard = CloseHwndOnDrop {
+        hwnd: target_hwnd,
+        enabled: options.close_window_on_finish,
+    };
     let mut email_fill_count = 0u32;
     let mut password_fill_count = 0u32;
     let mut totp_fill_count = 0u32;
@@ -1454,6 +1529,7 @@ pub(super) fn run_auto_login_worker(
             // Handle Chrome FRE intro closing and spawning the main browser window
             if let Some(new_hwnd) = find_new_chrome_window(&existing_hwnds, Duration::from_millis(500)) {
                 target_hwnd = new_hwnd;
+                close_guard.hwnd = new_hwnd;
                 missing_window_since = None;
                 stale_window_since = None;
                 continue;
@@ -1516,6 +1592,7 @@ pub(super) fn run_auto_login_worker(
                 });
                 if let Some((better_hwnd, _)) = candidate {
                     target_hwnd = better_hwnd;
+                    close_guard.hwnd = better_hwnd;
                     stale_window_since = None;
                     continue;
                 }
@@ -1570,6 +1647,14 @@ pub(super) fn run_auto_login_worker(
             || page_text.contains("type the text you hear or see")
             || page_text.contains("ketik teks yang anda dengar atau lihat");
         if has_captcha {
+            if options.auto_skip_manual {
+                mgr.update_job(
+                    &job_id,
+                    "needs_manual",
+                    "CAPTCHA terdeteksi — dilewati (Bulk auto-skip)",
+                );
+                return;
+            }
             mgr.update_job(
                 &job_id,
                 "waiting_manual",
@@ -1814,6 +1899,14 @@ pub(super) fn run_auto_login_worker(
         // PRIORITY 2: 2FA TOTP Input
         if let Some(totp_edit) = totp_edit_opt {
             if creds.totp_secret.is_empty() {
+                if options.auto_skip_manual {
+                    mgr.update_job(
+                        &job_id,
+                        "needs_manual",
+                        "Diminta kode 2FA tanpa secret — dilewati (Bulk auto-skip)",
+                    );
+                    return;
+                }
                 mgr.update_job(
                     &job_id,
                     "waiting_manual",
@@ -1993,6 +2086,15 @@ pub(super) fn run_auto_login_worker(
                 "konfirmasikan nomor telepon pemulihan",
                 "scan the qr code",
                 "pindai kode qr",
+                "scan qr",
+                "qr code",
+                "kode qr",
+                "tap yes on your phone",
+                "ketuk ya di ponsel",
+                "check your phone",
+                "periksa ponsel anda",
+                "enter a phone number",
+                "masukkan nomor telepon",
                 "couldn't sign you in",
                 "google couldn't verify this account",
                 "tidak dapat memverifikasi bahwa akun ini milik",
@@ -2001,6 +2103,14 @@ pub(super) fn run_auto_login_worker(
             .iter()
             .any(|p| page_text.contains(p));
         if needs_manual_verify {
+            if options.auto_skip_manual {
+                mgr.update_job(
+                    &job_id,
+                    "needs_manual",
+                    "Google meminta verifikasi QR / HP — ditandai Perlu Verif QR",
+                );
+                return;
+            }
             mgr.update_job(
                 &job_id,
                 "waiting_manual",
@@ -2064,12 +2174,13 @@ pub(super) fn run_auto_login_worker(
     mgr.update_job(
         &job_id,
         "failed",
-        "Auto-login timeout (180 detik) sebelum masuk Gmail",
+        format!("Auto-login timeout ({timeout_secs} detik) sebelum masuk Gmail"),
     );
 }
 }
 
 #[cfg(windows)]
+#[allow(clippy::too_many_arguments)]
 fn run_auto_login_worker(
     mgr: Arc<AutoLoginState>,
     job_id: String,
@@ -2079,6 +2190,7 @@ fn run_auto_login_worker(
     creds: AutoLoginCredentials,
     is_custom_dir: bool,
     extra_launch_args: String,
+    options: AutoLoginOptions,
 ) {
     win_auto_login::run_auto_login_worker(
         mgr,
@@ -2089,10 +2201,12 @@ fn run_auto_login_worker(
         creds,
         is_custom_dir,
         extra_launch_args,
+        options,
     );
 }
 
 #[cfg(not(windows))]
+#[allow(clippy::too_many_arguments)]
 fn run_auto_login_worker(
     mgr: Arc<AutoLoginState>,
     job_id: String,
@@ -2102,6 +2216,7 @@ fn run_auto_login_worker(
     creds: AutoLoginCredentials,
     is_custom_dir: bool,
     extra_launch_args: String,
+    options: AutoLoginOptions,
 ) {
     let continue_target = format!("https://mail.google.com/mail/?cb_login={job_id}");
     let mut login_url = format!(
@@ -2132,11 +2247,21 @@ fn run_auto_login_worker(
         )
     };
     match spawn_res {
-        Ok(()) => mgr.update_job(
-            &job_id,
-            "waiting_manual",
-            "Chrome dibuka — auto-isi UIA khusus Windows, silakan selesaikan login manual di Chrome",
-        ),
+        Ok(()) => {
+            if options.auto_skip_manual {
+                mgr.update_job(
+                    &job_id,
+                    "needs_manual",
+                    "Chrome dibuka — auto-isi UIA khusus Windows, ditandai Perlu Verif QR/Manual",
+                );
+            } else {
+                mgr.update_job(
+                    &job_id,
+                    "waiting_manual",
+                    "Chrome dibuka — auto-isi UIA khusus Windows, silakan selesaikan login manual di Chrome",
+                );
+            }
+        }
         Err(err) => mgr.update_job(&job_id, "failed", err),
     }
 }

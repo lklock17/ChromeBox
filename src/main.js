@@ -39,6 +39,26 @@ const state = {
     manualFound: 0,
   },
   autoLoginJobs: [],
+  bulkCreate: {
+    running: false,
+    paused: false,
+    total: 0,
+    completed: 0,
+    currentIndex: 0,
+    currentEmail: "",
+    currentDirectory: "",
+    currentJobId: "",
+    currentStep: "",
+    successCount: 0,
+    qrCount: 0,
+    failedCount: 0,
+    skippedCount: 0,
+    duplicateCount: 0,
+    invalidCount: 0,
+    startedAt: 0,
+    updatedAt: 0,
+    results: [],
+  },
   proxyConfig: {
     source: "list",
     defaultEnabled: false,
@@ -133,6 +153,7 @@ const el = {
   scanBar: document.getElementById("scanBar"),
   loginBar: document.getElementById("loginBar"),
   forwarderBar: document.getElementById("forwarderBar"),
+  bulkCreateBar: document.getElementById("bulkCreateBar"),
   contextBanner: document.getElementById("contextBanner"),
   errorBanner: document.getElementById("errorBanner"),
   profileContainer: document.getElementById("profileContainer"),
@@ -501,9 +522,10 @@ async function loadDashboard(showNotify = false) {
     state.forwarderJobs = data.forwarderJobs || [];
     state.scanner = data.scanner || state.scanner;
     state.autoLoginJobs = data.autoLoginJobs || [];
+    state.bulkCreate = data.bulkCreate || state.bulkCreate;
     state.proxyConfig = { ...state.proxyConfig, ...(data.proxyConfig || {}) };
     state.activeRelays = data.activeRelays || 0;
-    state.appVersion = data.appVersion || state.appVersion || "1.4.7";
+    state.appVersion = data.appVersion || state.appVersion || "1.4.8";
     state.extensionDir = data.extensionDir || "";
     state.settings = data.settings || state.settings;
     state.chromeExe = data.chromeExe || "";
@@ -526,6 +548,7 @@ async function loadDashboard(showNotify = false) {
     renderScanBar();
     renderLoginBar();
     renderForwarderBar();
+    renderBulkCreateBar();
     renderSidebarCountsAndGroups();
     renderProfiles();
     if (state.activeFilter === "authenticator") {
@@ -3296,20 +3319,224 @@ function bindProfileProxyTestButtons(enabledId, rawId, resultId, pickBtnId, test
   });
 }
 
-function openNewChromeProfileModal() {
+function parseBulkPreviewStats(raw) {
+  const seen = new Set();
+  let withTotp = 0;
+  let noTotp = 0;
+  let emailOnly = 0;
+  let duplicates = 0;
+  let invalid = 0;
+
+  for (const rawLine of String(raw || "").split(/\r?\n/)) {
+    const line = rawLine
+      .trim()
+      .replace(/^[\uFEFF\u200B\u200C\u200D]+|[\uFEFF\u200B\u200C\u200D]+$/g, "")
+      .trim();
+    if (!line || line.startsWith("#") || line.startsWith("//")) continue;
+    const sep = line.includes("|") ? "|" : line.includes("----") ? "----" : null;
+    let email = "";
+    let kind = "invalid";
+    if (sep) {
+      const parts = line.split(sep).map((p) => p.trim());
+      let em = parts[0] || "";
+      if (em && !em.includes("@") && /^[A-Za-z0-9][A-Za-z0-9._+-]{2,63}$/.test(em)) {
+        em = `${em}@gmail.com`;
+      }
+      const pw = parts[1] || "";
+      let totp = parts[2] || "";
+      if (parts.length >= 4 && sep === "|" && totp.includes("@") && !parts[3].includes("@") && parts[3]) {
+        totp = parts[3];
+      } else if (sep === "----" && parts.length >= 4 && parts[3]) {
+        totp = parts[3];
+      }
+      const cleanTotp = totp.replace(/[^A-Za-z2-7]/g, "");
+      if (em && pw) {
+        email = em;
+        kind = cleanTotp ? "totp" : "login";
+      } else if (em.includes("@")) {
+        email = em;
+        kind = "email";
+      }
+    } else if (line.includes("@") && !/\s/.test(line)) {
+      email = line;
+      kind = "email";
+    }
+    if (kind === "invalid" || !email) {
+      invalid += 1;
+      continue;
+    }
+    const key = email.toLowerCase();
+    if (seen.has(key)) {
+      duplicates += 1;
+      continue;
+    }
+    seen.add(key);
+    if (kind === "totp") withTotp += 1;
+    else if (kind === "login") noTotp += 1;
+    else emailOnly += 1;
+  }
+  return {
+    total: withTotp + noTotp + emailOnly,
+    withTotp,
+    noTotp,
+    emailOnly,
+    duplicates,
+    invalid,
+  };
+}
+
+function renderBulkCreateBar() {
+  if (!el.bulkCreateBar) return;
+  const b = state.bulkCreate;
+  if (!b || (!b.running && (!b.results || b.results.length === 0) && b.total === 0)) {
+    el.bulkCreateBar.classList.add("hidden");
+    el.bulkCreateBar.innerHTML = "";
+    return;
+  }
+  const pct = b.total > 0 ? Math.min(100, Math.round((b.completed / b.total) * 100)) : 0;
+  const activeText = b.running
+    ? `${b.paused ? "Dijeda" : `Memproses ${b.currentIndex}/${b.total}`}${b.currentEmail ? ` — ${b.currentEmail}` : ""}`
+    : `Bulk Buat Profil Selesai (${b.completed}/${b.total})`;
+
+  const controls = b.running
+    ? `
+      <button type="button" class="btn-secondary" id="btnBulkPause">${b.paused ? "Lanjut" : "Pause"}</button>
+      <button type="button" class="btn-secondary" id="btnBulkSkip">Skip Akun Ini</button>
+      <button type="button" class="btn-secondary" id="btnBulkRecap">Rekap</button>
+      <button type="button" class="btn-danger" id="btnBulkStop">Stop</button>
+    `
+    : `
+      <button type="button" class="btn-primary" id="btnBulkRecap">Lihat Rekap &amp; Salin</button>
+      <button type="button" class="btn-secondary" id="btnBulkDismiss">Tutup</button>
+    `;
+
+  el.bulkCreateBar.innerHTML = `
+    <div class="scan-bar-head">
+      <div class="scan-stats">
+        <strong>${esc(activeText)}</strong>
+        <span>Progres: <strong>${b.completed} / ${b.total}</strong> (${pct}%)</span>
+        <span class="scan-stat-green">Sukses: ${b.successCount || 0}</span>
+        <span class="scan-stat-amber">Verif QR: ${b.qrCount || 0}</span>
+        <span class="scan-stat-red">Gagal: ${b.failedCount || 0}</span>
+        ${b.skippedCount ? `<span>Skip: ${b.skippedCount}</span>` : ""}
+      </div>
+      <div style="display:flex;gap:6px;flex-wrap:wrap;">${controls}</div>
+    </div>
+    <div class="scan-progress-track">
+      <div class="scan-progress-fill" style="width:${pct}%"></div>
+    </div>
+    ${b.currentStep ? `<div style="margin-top:6px;font-size:12px;color:var(--text-secondary);">${esc(b.currentStep)}</div>` : ""}
+  `;
+  el.bulkCreateBar.classList.remove("hidden");
+}
+
+function openBulkRecapModal() {
+  const b = state.bulkCreate || { results: [] };
+  const results = Array.isArray(b.results) ? b.results : [];
+  let activeFilter = "all";
+
+  const copyByStatus = async (status, label) => {
+    const lines = results.filter((r) => r.status === status).map((r) => r.rawLine || r.email);
+    if (lines.length === 0) {
+      showToast(`Tidak ada akun pada kategori ${label}`, "info");
+      return;
+    }
+    if (await copyTextToClipboard(lines.join("\n"))) {
+      showToast(`${lines.length} akun (${label}) disalin ke clipboard`, "success");
+    }
+  };
+
+  const renderModal = () => {
+    const filtered = activeFilter === "all" ? results : results.filter((r) => r.status === activeFilter);
+    const badgeMeta = (st) => {
+      if (st === "success") return { cls: "ok", label: "Sukses" };
+      if (st === "needs_qr") return { cls: "qr", label: "Verif QR" };
+      if (st === "failed") return { cls: "fail", label: "Gagal" };
+      return { cls: "skip", label: "Skip" };
+    };
+
+    const listHtml =
+      filtered.length === 0
+        ? `<div class="log-empty">Belum ada hasil pada filter ini.</div>`
+        : filtered
+            .map((r) => {
+              const bm = badgeMeta(r.status);
+              const meta = [r.directory || "-", r.groupAssigned ? `Grup: ${r.groupAssigned}` : "", r.reason || ""]
+                .filter(Boolean)
+                .join(" • ");
+              return `
+                <div class="bulk-recap-row">
+                  <div class="bulk-recap-main">
+                    <div class="bulk-recap-email">#${r.index} ${esc(r.email)}</div>
+                    <div class="bulk-recap-sub">${esc(meta)}</div>
+                  </div>
+                  <span class="bulk-status-badge ${bm.cls}">${bm.label}</span>
+                </div>
+              `;
+            })
+            .join("");
+
+    openModal(`
+      <div class="modal-header">
+        <h2>Rekap Bulk Buat Profil (${results.length}/${b.total || results.length})</h2>
+        <button type="button" class="icon-btn-sm" data-close-modal aria-label="Tutup modal">${ICONS.close}</button>
+      </div>
+      <div class="modal-body">
+        <div class="bulk-recap-filters" id="bulkRecapFilters">
+          <button type="button" class="log-filter-chip ${activeFilter === "all" ? "active" : ""}" data-bulk-filter="all">Semua (${results.length})</button>
+          <button type="button" class="log-filter-chip ${activeFilter === "needs_qr" ? "active" : ""}" data-bulk-filter="needs_qr">Perlu Verif QR (${b.qrCount || 0})</button>
+          <button type="button" class="log-filter-chip ${activeFilter === "failed" ? "active" : ""}" data-bulk-filter="failed">Gagal (${b.failedCount || 0})</button>
+          <button type="button" class="log-filter-chip ${activeFilter === "success" ? "active" : ""}" data-bulk-filter="success">Sukses (${b.successCount || 0})</button>
+          <button type="button" class="log-filter-chip ${activeFilter === "skipped" ? "active" : ""}" data-bulk-filter="skipped">Skip (${b.skippedCount || 0})</button>
+        </div>
+        <div class="bulk-recap-list">${listHtml}</div>
+      </div>
+      <div class="modal-footer modal-footer-split">
+        <div style="display:flex;gap:6px;flex-wrap:wrap;">
+          <button type="button" class="mini-pill-btn gray" id="btnRecapCopyQr">Salin Verif QR</button>
+          <button type="button" class="mini-pill-btn gray" id="btnRecapCopyFailed">Salin Gagal</button>
+          <button type="button" class="mini-pill-btn green" id="btnRecapCopySuccess">Salin Sukses</button>
+        </div>
+        <button type="button" class="btn-secondary" data-close-modal>Tutup</button>
+      </div>
+    `);
+    el.modalDialog.classList.add("modal-dialog-wide");
+
+    el.modalDialog.querySelector("#bulkRecapFilters")?.addEventListener("click", (ev) => {
+      const btn = ev.target.closest("[data-bulk-filter]");
+      if (!btn) return;
+      activeFilter = btn.getAttribute("data-bulk-filter") || "all";
+      renderModal();
+    });
+    el.modalDialog.querySelector("#btnRecapCopyQr")?.addEventListener("click", () => copyByStatus("needs_qr", "Verif QR"));
+    el.modalDialog.querySelector("#btnRecapCopyFailed")?.addEventListener("click", () => copyByStatus("failed", "Gagal"));
+    el.modalDialog.querySelector("#btnRecapCopySuccess")?.addEventListener("click", () => copyByStatus("success", "Sukses"));
+  };
+
+  renderModal();
+}
+
+function openNewChromeProfileModal(initialTab = "single") {
+  let activeTab = initialTab === "bulk" ? "bulk" : "single";
   const configured = isProxyConfigured();
   const defaultUseProxy = Boolean(state.proxyConfig?.defaultEnabled && configured);
   const sourceSummary = getProxySourceSummary();
+  const groupOptions = (state.groups || []).map((g) => `<option value="${esc(g)}"></option>`).join("");
 
   openModal(`
     <div class="modal-header">
       <h2>Buat Profil Chrome Baru</h2>
-      <button class="icon-btn-sm" data-close-modal>${ICONS.close}</button>
+      <button type="button" class="icon-btn-sm" data-close-modal aria-label="Tutup modal">${ICONS.close}</button>
     </div>
-    <form id="formNewChromeProfile">
+    <div class="modal-tabs" role="tablist">
+      <button type="button" class="modal-tab-btn ${activeTab === "single" ? "active" : ""}" data-new-prof-tab="single" role="tab" aria-selected="${activeTab === "single"}">Satu Profil</button>
+      <button type="button" class="modal-tab-btn ${activeTab === "bulk" ? "active" : ""}" data-new-prof-tab="bulk" role="tab" aria-selected="${activeTab === "bulk"}">Bulk (50+ Akun)</button>
+    </div>
+
+    <form id="formNewChromeProfile" class="${activeTab === "single" ? "" : "hidden"}">
       <div class="modal-body">
         <div class="form-field">
-          <label>Email atau Akun Auto-Login (opsional)</label>
+          <label for="newProfileAccountInput">Email atau Akun Auto-Login (opsional)</label>
           <input
             type="text"
             name="accountInput"
@@ -3324,7 +3551,7 @@ function openNewChromeProfileModal() {
           <span class="form-hint">Isi email saja untuk simpan label tanpa login. Isi <code>email|password|totp</code> untuk auto-login ke Gmail beserta kode 2FA TOTP otomatis.</span>
         </div>
         <div class="form-field">
-          <label>Nama Folder Profil (opsional)</label>
+          <label for="newProfileFolderInput">Nama Folder Profil (opsional)</label>
           <input type="text" name="folderName" id="newProfileFolderInput" placeholder="Kosongkan untuk otomatis (Profile N berikutnya)" />
         </div>
         <div class="proxy-inline-card">
@@ -3356,8 +3583,90 @@ function openNewChromeProfileModal() {
         </div>
       </div>
     </form>
+
+    <form id="formBulkCreateProfiles" class="${activeTab === "bulk" ? "" : "hidden"}">
+      <div class="modal-body">
+        <div class="form-field">
+          <label for="bulkAccountsTextarea">Daftar Akun (1 baris per akun — bisa 50+, 100+, dst.)</label>
+          <span id="bulkAccountsHint" class="form-hint">Mendukung <code>email|password|2fa</code>, <code>----</code>, atau email saja. Nama profil otomatis diubah sesuai email masing-masing.</span>
+          <textarea
+            id="bulkAccountsTextarea"
+            class="proxy-textarea bulk-textarea"
+            rows="8"
+            aria-describedby="bulkAccountsHint"
+            spellcheck="false"
+            placeholder="akun01@gmail.com|Password123|JBSWY3DPEHPK3PXP&#10;akun02@gmail.com|Password456|JBSWY3DPEHPK3PXP&#10;akun03@gmail.com"
+          ></textarea>
+          <div id="bulkPreviewPill" class="mode-preview-pill mode-blank">
+            0 akun siap diproses (proses antrean 1-per-1)
+          </div>
+        </div>
+
+        <div class="form-field">
+          <label for="bulkGroupInput">Grup untuk akun sukses (opsional)</label>
+          <input type="text" id="bulkGroupInput" list="bulkGroupDatalist" placeholder="Contoh: Batch 1, Akun Gmail Baru" />
+          <datalist id="bulkGroupDatalist">${groupOptions}</datalist>
+        </div>
+
+        <div class="proxy-inline-card">
+          <div class="proxy-inline-head">
+            <label class="checkbox-row" style="margin:0;">
+              <input type="checkbox" id="bulkUseProxy" ${defaultUseProxy ? "checked" : ""} />
+              <span>Gunakan Proxy (rotasi per profil dari Pengaturan)</span>
+            </label>
+            <button type="button" class="mini-pill-btn gray" id="btnBulkOpenSettingsProxy">Atur Proxy</button>
+          </div>
+          <div class="form-hint" style="margin-top:6px;">${esc(sourceSummary)}</div>
+        </div>
+
+        <div class="bulk-options-grid">
+          <label class="checkbox-row">
+            <input type="checkbox" id="bulkAutoSkipManual" checked />
+            <span>Auto-skip cepat jika kena Verif QR / Barcode / HP / CAPTCHA</span>
+          </label>
+          <label class="checkbox-row">
+            <input type="checkbox" id="bulkAutoTagGroups" checked />
+            <span>Tandai grup otomatis (<code>Perlu Verif QR</code> &amp; <code>Login Gagal</code>) — nama profil tetap sesuai email</span>
+          </label>
+          <label class="checkbox-row">
+            <input type="checkbox" id="bulkCloseOnFinish" checked />
+            <span>Tutup jendela Chrome setelah 1 akun selesai / skip (hemat RAM untuk 50+ akun)</span>
+          </label>
+          <label class="checkbox-row">
+            <input type="checkbox" id="bulkDeleteHardFail" />
+            <span>Hapus profil otomatis jika gagal permanen (password salah / akun dinonaktifkan)</span>
+          </label>
+        </div>
+      </div>
+      <div class="modal-footer modal-footer-split">
+        <span class="form-hint" style="margin:0;">Berjalan 1-per-1 agar aman &amp; stabil.</span>
+        <div style="display:flex;gap:8px;">
+          <button type="button" class="btn-secondary" data-close-modal>Batal</button>
+          <button type="submit" id="btnSubmitBulkCreate" class="btn-primary" disabled>Mulai Bulk (0 Akun)</button>
+        </div>
+      </div>
+    </form>
   `);
 
+  const formSingle = document.getElementById("formNewChromeProfile");
+  const formBulk = document.getElementById("formBulkCreateProfiles");
+  const syncTabs = (tab) => {
+    activeTab = tab;
+    el.modalDialog.classList.toggle("modal-dialog-wide", tab === "bulk");
+    el.modalDialog.querySelectorAll("[data-new-prof-tab]").forEach((btn) => {
+      const on = btn.getAttribute("data-new-prof-tab") === tab;
+      btn.classList.toggle("active", on);
+      btn.setAttribute("aria-selected", on ? "true" : "false");
+    });
+    formSingle?.classList.toggle("hidden", tab !== "single");
+    formBulk?.classList.toggle("hidden", tab !== "bulk");
+  };
+  el.modalDialog.querySelectorAll("[data-new-prof-tab]").forEach((btn) => {
+    btn.addEventListener("click", () => syncTabs(btn.getAttribute("data-new-prof-tab") || "single"));
+  });
+  syncTabs(activeTab);
+
+  // Single profile wiring
   const accInput = document.getElementById("newProfileAccountInput");
   const folderInput = document.getElementById("newProfileFolderInput");
   const modeHint = document.getElementById("newProfileModeHint");
@@ -3444,9 +3753,88 @@ function openNewChromeProfileModal() {
   };
 
   createGmailBtn.addEventListener("click", () => submitNewProfile(true));
-  document.getElementById("formNewChromeProfile").addEventListener("submit", (e) => {
+  formSingle.addEventListener("submit", (e) => {
     e.preventDefault();
     submitNewProfile(false);
+  });
+
+  // Bulk profile wiring
+  const bulkTextarea = document.getElementById("bulkAccountsTextarea");
+  const bulkPreviewPill = document.getElementById("bulkPreviewPill");
+  const bulkSubmitBtn = document.getElementById("btnSubmitBulkCreate");
+  const bulkGroupInput = document.getElementById("bulkGroupInput");
+  const bulkUseProxyChk = document.getElementById("bulkUseProxy");
+  const bulkAutoSkipChk = document.getElementById("bulkAutoSkipManual");
+  const bulkAutoTagChk = document.getElementById("bulkAutoTagGroups");
+  const bulkCloseChk = document.getElementById("bulkCloseOnFinish");
+  const bulkDeleteFailChk = document.getElementById("bulkDeleteHardFail");
+
+  document.getElementById("btnBulkOpenSettingsProxy")?.addEventListener("click", () => {
+    openSettingsModal("proxy");
+  });
+
+  const updateBulkPreview = () => {
+    const s = parseBulkPreviewStats(bulkTextarea?.value || "");
+    if (bulkSubmitBtn) {
+      bulkSubmitBtn.disabled = s.total === 0;
+      bulkSubmitBtn.textContent = `Mulai Bulk (${s.total} Akun)`;
+    }
+    if (!bulkPreviewPill) return;
+    if (s.total === 0) {
+      bulkPreviewPill.className = "mode-preview-pill mode-blank";
+      bulkPreviewPill.textContent =
+        s.invalid > 0
+          ? `0 akun valid (${s.invalid} baris tidak dikenali)`
+          : "0 akun siap diproses (proses antrean 1-per-1)";
+      return;
+    }
+    const parts = [];
+    if (s.withTotp) parts.push(`${s.withTotp} Auto-Login + 2FA`);
+    if (s.noTotp) parts.push(`${s.noTotp} Auto-Login tanpa 2FA`);
+    if (s.emailOnly) parts.push(`${s.emailOnly} Email saja`);
+    if (s.duplicates) parts.push(`${s.duplicates} duplikat dilewati`);
+    if (s.invalid) parts.push(`${s.invalid} baris tidak valid`);
+    bulkPreviewPill.className = `mode-preview-pill ${s.withTotp ? "mode-auto-totp" : "mode-auto"}`;
+    bulkPreviewPill.textContent = `${s.total} akun siap: ${parts.join(" • ")}`;
+  };
+
+  bulkTextarea?.addEventListener("input", updateBulkPreview);
+  updateBulkPreview();
+
+  formBulk?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const useProxy = Boolean(bulkUseProxyChk?.checked);
+    if (useProxy && !isProxyConfigured()) {
+      const msg =
+        state.proxyConfig?.source === "flashproxy_api"
+          ? "API Key & Plan FlashProxy belum diatur di Pengaturan → Proxy"
+          : "Daftar proxy di Pengaturan masih kosong. Isi daftar proxy atau pilih FlashProxy API.";
+      showToast(msg, "error");
+      openSettingsModal("proxy");
+      return;
+    }
+    bulkSubmitBtn.disabled = true;
+    try {
+      const snap = await invoke("start_bulk_create_profiles", {
+        options: {
+          rawLines: bulkTextarea.value,
+          group: bulkGroupInput?.value.trim() || "",
+          useProxy,
+          autoSkipManual: Boolean(bulkAutoSkipChk?.checked),
+          closeWindowOnFinish: Boolean(bulkCloseChk?.checked),
+          autoTagGroups: Boolean(bulkAutoTagChk?.checked),
+          deleteOnHardFail: Boolean(bulkDeleteFailChk?.checked),
+          delayBetweenSecs: 2,
+        },
+      });
+      state.bulkCreate = snap;
+      closeModal();
+      renderBulkCreateBar();
+      showToast(`Bulk dimulai: ${snap.total} akun diproses 1-per-1`, "success");
+    } catch (err) {
+      updateBulkPreview();
+      showToast(String(err), "error");
+    }
   });
 }
 
@@ -4282,7 +4670,7 @@ function bindEvents() {
   syncMaximizeIcon();
 
   el.btnAddGroup.addEventListener("click", openAddGroupModal);
-  el.btnNewProfile.addEventListener("click", openNewChromeProfileModal);
+  el.btnNewProfile.addEventListener("click", () => openNewChromeProfileModal("single"));
   el.btnSettings.addEventListener("click", () => openSettingsModal("general"));
   el.btnCheckUpdate?.addEventListener("click", () => {
     if (state.updateInfo && state.updateInfo.hasUpdate) {
@@ -4412,6 +4800,32 @@ function bindEvents() {
       const jobId = dismissBtn.getAttribute("data-dismiss-forwarder");
       state.forwarderJobs = await invoke("dismiss_forwarder_job", { jobId });
       renderForwarderBar();
+    }
+  });
+
+  el.bulkCreateBar?.addEventListener("click", async (e) => {
+    if (e.target.closest("#btnBulkPause")) {
+      state.bulkCreate = await invoke("pause_bulk_create");
+      renderBulkCreateBar();
+      return;
+    }
+    if (e.target.closest("#btnBulkSkip")) {
+      state.bulkCreate = await invoke("skip_bulk_create_current");
+      renderBulkCreateBar();
+      return;
+    }
+    if (e.target.closest("#btnBulkStop")) {
+      state.bulkCreate = await invoke("stop_bulk_create");
+      renderBulkCreateBar();
+      return;
+    }
+    if (e.target.closest("#btnBulkRecap")) {
+      openBulkRecapModal();
+      return;
+    }
+    if (e.target.closest("#btnBulkDismiss")) {
+      state.bulkCreate = await invoke("dismiss_bulk_create");
+      renderBulkCreateBar();
     }
   });
 
@@ -4649,6 +5063,23 @@ function bindEvents() {
       } else if (job.status === "failed" && prev?.status !== "failed") {
         showToast(`Auto-login gagal (${job.email}): ${job.step}`, "error");
       }
+    }
+  });
+
+  listen("bulk-create-updated", (event) => {
+    const next = event?.payload;
+    if (!next) return;
+    const prev = state.bulkCreate || {};
+    state.bulkCreate = next;
+    renderBulkCreateBar();
+    if (next.completed !== prev.completed || (prev.running && !next.running)) {
+      scheduleDashboardRefresh();
+    }
+    if (prev.running && !next.running) {
+      showToast(
+        `Bulk selesai: ${next.successCount || 0} sukses, ${next.qrCount || 0} verif QR, ${next.failedCount || 0} gagal`,
+        (next.failedCount || 0) > 0 && (next.successCount || 0) === 0 ? "error" : "success"
+      );
     }
   });
 

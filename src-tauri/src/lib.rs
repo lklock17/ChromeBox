@@ -1,4 +1,5 @@
 mod auto_login;
+mod bulk_create;
 mod chrome;
 mod forwarder;
 mod logger;
@@ -12,6 +13,7 @@ use auto_login::{
     generate_totp_now, looks_like_account_input, parse_profile_account_input, parse_totp_input,
     AutoLoginCredentials, AutoLoginJobSnapshot, AutoLoginState, ParsedAccountInput,
 };
+use bulk_create::{BulkCreateOptions, BulkCreateSnapshot, BulkCreateState};
 use forwarder::{
     mail_check_inbox_summary, mail_create_inbox, mail_list_domains, normalize_mail_base_url,
     CreatedInbox, ForwarderJobParams, ForwarderJobSnapshot, ForwarderState, InboxCheckResult,
@@ -147,6 +149,7 @@ pub struct DashboardPayload {
     pub mail_api_config: MailApiConfig,
     pub scanner: ScanQueueSnapshot,
     pub auto_login_jobs: Vec<AutoLoginJobSnapshot>,
+    pub bulk_create: BulkCreateSnapshot,
     pub forwarder_jobs: Vec<ForwarderJobSnapshot>,
     pub app_version: String,
     pub extension_dir: String,
@@ -198,7 +201,7 @@ pub struct CreateProfileResult {
     pub proxy_label: String,
 }
 
-fn now_unix_secs() -> u64 {
+pub(crate) fn now_unix_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -331,7 +334,7 @@ fn merge_custom_profile(cp: CustomProfile) -> CustomProfileEntry {
     }
 }
 
-fn format_relay_proxy_arg(local_port: u16) -> String {
+pub(crate) fn format_relay_proxy_arg(local_port: u16) -> String {
     format!("--proxy-server=http://127.0.0.1:{local_port} --proxy-bypass-list=localhost;127.0.0.1")
 }
 
@@ -419,7 +422,7 @@ fn sanitize_profile_dir_slug(raw: &str, fallback: &str) -> String {
     }
 }
 
-fn next_proxy_profile_dir(root: &PathBuf, preferred: Option<&str>, fallback_prefix: &str) -> PathBuf {
+pub(crate) fn next_proxy_profile_dir(root: &PathBuf, preferred: Option<&str>, fallback_prefix: &str) -> PathBuf {
     let _ = fs::create_dir_all(root);
     if let Some(pref) = preferred {
         let slug = sanitize_profile_dir_slug(pref, fallback_prefix);
@@ -451,6 +454,7 @@ async fn get_dashboard_data(
     store: State<'_, Arc<StoreState>>,
     scanner: State<'_, Arc<ScannerState>>,
     auto_login: State<'_, Arc<AutoLoginState>>,
+    bulk_create: State<'_, Arc<BulkCreateState>>,
     forwarder: State<'_, Arc<ForwarderState>>,
     relay: State<'_, Arc<ProxyRelayManager>>,
 ) -> Result<DashboardPayload, String> {
@@ -463,6 +467,7 @@ async fn get_dashboard_data(
     };
     let scan_snap = scanner.snapshot();
     let login_snap = auto_login.snapshot();
+    let bulk_snap = bulk_create.snapshot();
     let fwd_snap = forwarder.snapshot();
     let active_relays = relay.active_relay_count();
 
@@ -541,6 +546,7 @@ async fn get_dashboard_data(
             mail_api_config: snapshot.mail_api_config,
             scanner: scan_snap,
             auto_login_jobs: login_snap,
+            bulk_create: bulk_snap,
             forwarder_jobs: fwd_snap,
             app_version: updater::CURRENT_VERSION.to_string(),
             extension_dir: resolve_extension_dir().to_string_lossy().to_string(),
@@ -1391,7 +1397,7 @@ fn delete_custom_profile(
     Ok(remaining)
 }
 
-async fn acquire_proxy_from_settings(store: Arc<StoreState>) -> Result<String, String> {
+pub(crate) async fn acquire_proxy_from_settings(store: Arc<StoreState>) -> Result<String, String> {
     let cfg = {
         let state = store
             .data
@@ -1821,6 +1827,39 @@ fn dismiss_auto_login_job(
     job_id: String,
 ) -> Vec<AutoLoginJobSnapshot> {
     auto_login.dismiss_job(&job_id)
+}
+
+#[tauri::command]
+fn start_bulk_create_profiles(
+    bulk_create: State<Arc<BulkCreateState>>,
+    options: BulkCreateOptions,
+) -> Result<BulkCreateSnapshot, String> {
+    bulk_create.start(options)
+}
+
+#[tauri::command]
+fn get_bulk_create_status(bulk_create: State<Arc<BulkCreateState>>) -> BulkCreateSnapshot {
+    bulk_create.snapshot()
+}
+
+#[tauri::command]
+fn pause_bulk_create(bulk_create: State<Arc<BulkCreateState>>) -> BulkCreateSnapshot {
+    bulk_create.toggle_pause()
+}
+
+#[tauri::command]
+fn skip_bulk_create_current(bulk_create: State<Arc<BulkCreateState>>) -> BulkCreateSnapshot {
+    bulk_create.skip_current()
+}
+
+#[tauri::command]
+fn stop_bulk_create(bulk_create: State<Arc<BulkCreateState>>) -> BulkCreateSnapshot {
+    bulk_create.stop()
+}
+
+#[tauri::command]
+fn dismiss_bulk_create(bulk_create: State<Arc<BulkCreateState>>) -> BulkCreateSnapshot {
+    bulk_create.dismiss()
 }
 
 #[tauri::command]
@@ -2867,16 +2906,24 @@ pub fn run() {
             logger.info("system", format!("ChromeBox v{} siap digunakan", updater::CURRENT_VERSION));
             let scanner = ScannerState::start(app.handle().clone(), Arc::clone(&store));
             let auto_login = AutoLoginState::new(app.handle().clone(), Arc::clone(&logger));
+            let relay = ProxyRelayManager::new();
+            let bulk_create = BulkCreateState::new(
+                app.handle().clone(),
+                Arc::clone(&store),
+                Arc::clone(&auto_login),
+                Arc::clone(&relay),
+                Arc::clone(&logger),
+            );
             let forwarder = ForwarderState::new(
                 app.handle().clone(),
                 Arc::clone(&store),
                 Arc::clone(&logger),
             );
-            let relay = ProxyRelayManager::new();
             app.manage(store);
             app.manage(logger);
             app.manage(scanner);
             app.manage(auto_login);
+            app.manage(bulk_create);
             app.manage(forwarder);
             app.manage(relay);
             Ok(())
@@ -2909,6 +2956,12 @@ pub fn run() {
             get_auto_login_jobs,
             cancel_auto_login_job,
             dismiss_auto_login_job,
+            start_bulk_create_profiles,
+            get_bulk_create_status,
+            pause_bulk_create,
+            skip_bulk_create_current,
+            stop_bulk_create,
+            dismiss_bulk_create,
             get_totp_live_codes,
             preview_totp_input,
             save_totp_entry,
