@@ -884,13 +884,13 @@ mod win_forwarder {
         UIA_ButtonControlTypeId, UIA_ComboBoxControlTypeId, UIA_ControlTypePropertyId,
         UIA_DocumentControlTypeId, UIA_EditControlTypeId, UIA_HyperlinkControlTypeId,
         UIA_InvokePatternId, UIA_LegacyIAccessiblePatternId, UIA_ListItemControlTypeId,
-        UIA_RadioButtonControlTypeId, UIA_SelectionItemPatternId, UIA_TextControlTypeId,
-        UIA_ValuePatternId,
+        UIA_RadioButtonControlTypeId, UIA_SelectionItemPatternId, UIA_TabItemControlTypeId,
+        UIA_TextControlTypeId, UIA_ValuePatternId,
     };
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_KEYUP,
         KEYEVENTF_UNICODE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEINPUT, VIRTUAL_KEY,
-        VK_BACK, VK_CONTROL, VK_NEXT, VK_RETURN, VK_TAB,
+        VK_BACK, VK_CONTROL, VK_NEXT, VK_RETURN,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         EnumWindows, GetClassNameW, GetWindowRect, GetWindowTextW, IsWindow, IsWindowVisible,
@@ -934,6 +934,7 @@ mod win_forwarder {
         radio: IUIAutomationCondition,
         link: IUIAutomationCondition,
         list_item: IUIAutomationCondition,
+        tab_item: IUIAutomationCondition,
         text: IUIAutomationCondition,
     }
 
@@ -946,6 +947,7 @@ mod win_forwarder {
             let v_radio = OwnedVariant::from_i32(UIA_RadioButtonControlTypeId.0);
             let v_link = OwnedVariant::from_i32(UIA_HyperlinkControlTypeId.0);
             let v_li = OwnedVariant::from_i32(UIA_ListItemControlTypeId.0);
+            let v_tab = OwnedVariant::from_i32(UIA_TabItemControlTypeId.0);
             let v_text = OwnedVariant::from_i32(UIA_TextControlTypeId.0);
             Ok(Self {
                 doc: uia
@@ -969,11 +971,148 @@ mod win_forwarder {
                 list_item: uia
                     .CreatePropertyCondition(UIA_ControlTypePropertyId, v_li.as_ref())
                     .map_err(|e| e.to_string())?,
+                tab_item: uia
+                    .CreatePropertyCondition(UIA_ControlTypePropertyId, v_tab.as_ref())
+                    .map_err(|e| e.to_string())?,
                 text: uia
                     .CreatePropertyCondition(UIA_ControlTypePropertyId, v_text.as_ref())
                     .map_err(|e| e.to_string())?,
             })
         }
+    }
+
+    unsafe fn click_settings_tab(
+        hwnd: isize,
+        root: &IUIAutomationElement,
+        conds: &FwdUiaConds,
+        needles_lc: &[&str],
+    ) -> bool {
+        for cond in [&conds.tab_item, &conds.link] {
+            let Ok(els) = root.FindAll(TreeScope_Descendants, cond) else {
+                continue;
+            };
+            let Ok(cnt) = els.Length() else {
+                continue;
+            };
+            for i in 0..cnt.min(80) {
+                let Ok(el) = els.GetElement(i) else {
+                    continue;
+                };
+                if !el.CurrentIsEnabled().map(|b| b.as_bool()).unwrap_or(false) {
+                    continue;
+                }
+                let Ok(name) = el.CurrentName() else {
+                    continue;
+                };
+                let nm = norm(name.to_string().trim());
+                if needles_lc.iter().any(|&n| nm == n || nm.contains(n)) {
+                    if let Ok(sel) = el.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(
+                        UIA_SelectionItemPatternId,
+                    ) {
+                        if sel.Select().is_ok() {
+                            return true;
+                        }
+                    }
+                    if invoke_el(&el) {
+                        return true;
+                    }
+                    let hwnd_win = HWND(hwnd as *mut core::ffi::c_void);
+                    let _ = ShowWindow(hwnd_win, SW_RESTORE);
+                    let _ = SetForegroundWindow(hwnd_win);
+                    thread::sleep(Duration::from_millis(160));
+                    click_center(&el);
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    unsafe fn find_last_enabled_text_edit(
+        root: &IUIAutomationElement,
+        conds: &FwdUiaConds,
+    ) -> Option<IUIAutomationElement> {
+        let els = root.FindAll(TreeScope_Descendants, &conds.edit).ok()?;
+        let cnt = els.Length().ok()?;
+        let mut last: Option<IUIAutomationElement> = None;
+        for i in 0..cnt.min(40) {
+            let Ok(ed) = els.GetElement(i) else {
+                continue;
+            };
+            if !ed.CurrentIsEnabled().map(|b| b.as_bool()).unwrap_or(false) {
+                continue;
+            }
+            if ed.CurrentIsPassword().map(|b| b.as_bool()).unwrap_or(false) {
+                continue;
+            }
+            let name = ed
+                .CurrentName()
+                .map(|b| norm(&b.to_string()))
+                .unwrap_or_default();
+            if is_address_bar(&name) || is_search_box(&name) {
+                continue;
+            }
+            last = Some(ed);
+        }
+        last
+    }
+
+    unsafe fn find_edit_near_button(
+        root: &IUIAutomationElement,
+        conds: &FwdUiaConds,
+        btn_names_lc: &[&str],
+    ) -> Option<IUIAutomationElement> {
+        let btns = root.FindAll(TreeScope_Descendants, &conds.button).ok()?;
+        let bcnt = btns.Length().ok()?;
+        let mut target_rect: Option<RECT> = None;
+        for i in 0..bcnt.min(140) {
+            let Ok(b) = btns.GetElement(i) else {
+                continue;
+            };
+            let nm = b
+                .CurrentName()
+                .map(|x| norm(x.to_string().trim()))
+                .unwrap_or_default();
+            if btn_names_lc.iter().any(|&t| nm == t) {
+                target_rect = b.CurrentBoundingRectangle().ok();
+                break;
+            }
+        }
+        let br = target_rect?;
+        let b_cy = (br.top + br.bottom) / 2;
+
+        let edits = root.FindAll(TreeScope_Descendants, &conds.edit).ok()?;
+        let ecnt = edits.Length().ok()?;
+        let mut best: Option<(i32, IUIAutomationElement)> = None;
+        for i in 0..ecnt.min(40) {
+            let Ok(ed) = edits.GetElement(i) else {
+                continue;
+            };
+            if !ed.CurrentIsEnabled().map(|b| b.as_bool()).unwrap_or(false) {
+                continue;
+            }
+            if ed.CurrentIsPassword().map(|b| b.as_bool()).unwrap_or(false) {
+                continue;
+            }
+            let name = ed
+                .CurrentName()
+                .map(|b| norm(&b.to_string()))
+                .unwrap_or_default();
+            if is_address_bar(&name) || is_search_box(&name) {
+                continue;
+            }
+            let Ok(er) = ed.CurrentBoundingRectangle() else {
+                continue;
+            };
+            let e_cy = (er.top + er.bottom) / 2;
+            let dy = (e_cy - b_cy).abs();
+            if dy <= 55 {
+                if best.as_ref().map(|(d, _)| dy < *d).unwrap_or(true) {
+                    best = Some((dy, ed));
+                }
+            }
+        }
+        best.map(|(_, ed)| ed)
     }
 
     fn norm(s: &str) -> String {
@@ -1834,8 +1973,8 @@ mod win_forwarder {
             ),
         );
 
-        let fwd_url = format!(
-            "https://mail.google.com/mail/u/{}/#settings/fwdandpop",
+        let general_url = format!(
+            "https://mail.google.com/mail/u/{}/#settings/general",
             params.authuser
         );
 
@@ -1859,7 +1998,7 @@ mod win_forwarder {
                     &params.custom_user_data_dir,
                     false,
                     &params.extra_launch_args,
-                    &fwd_url,
+                    &general_url,
                 )
             } else {
                 spawn_standard_profile(
@@ -1868,7 +2007,7 @@ mod win_forwarder {
                     &params.directory,
                     false,
                     &params.extra_launch_args,
-                    &fwd_url,
+                    &general_url,
                 )
             };
             if let Err(err) = spawn_res {
@@ -1911,13 +2050,12 @@ mod win_forwarder {
         let max_wait = Duration::from_secs(210);
 
         let mut clicked_add_btn = false;
+        let mut bounced_via_general = false;
         let mut entered_target_email = false;
         let mut clicked_proceed_popup = false;
         let mut entered_code = false;
         let mut navigated_confirm_link = false;
         let mut selected_forward_radio = false;
-        let mut inline_submitted = false;
-        let mut inline_submitted_at: Option<Instant> = None;
         let mut last_poll = Instant::now() - Duration::from_secs(10);
         let mut last_diag = Instant::now() - Duration::from_secs(12);
         let mut waiting_otp_since: Option<Instant> = None;
@@ -1947,7 +2085,7 @@ mod win_forwarder {
                 continue;
             };
 
-            // 1. Check separate confirmation popup window ("Proceed" / "Lanjutkan")
+            // 1. Check confirmation popup ("Proceed" / "Lanjutkan") in ANY Chrome window or inline modal
             if entered_target_email && !clicked_proceed_popup {
                 if unsafe { try_click_confirm_popup(&uia, &conds, &target_email_lc) } {
                     clicked_proceed_popup = true;
@@ -1995,7 +2133,7 @@ mod win_forwarder {
                 if unsafe { click_exact(root, &conds, &["confirm", "konfirmasi"]) } {
                     mgr.update_job(&job_id, "running", "Link konfirmasi disetujui — kembali ke pengaturan Gmail...");
                     thread::sleep(Duration::from_millis(2000));
-                    let _ = unsafe { navigate_url(target_hwnd, &win, &conds, &fwd_url) };
+                    let _ = unsafe { navigate_url(target_hwnd, &win, &conds, &general_url) };
                     navigated_confirm_link = false;
                     entered_code = true;
                     thread::sleep(Duration::from_millis(2600));
@@ -2119,21 +2257,56 @@ mod win_forwarder {
                 continue;
             }
 
-            // 5. Handle "Add a forwarding address" dialog (enter target email + click Next)
+            // 4.5. Flow resmi Gmail: buka #settings/general -> klik tab "Forwarding and POP/IMAP"
+            if cur_url.contains("mail.google.com") && !navigated_confirm_link {
+                if cur_url.contains("#settings") && !cur_url.contains("#settings/fwdandpop") {
+                    if unsafe {
+                        click_settings_tab(
+                            target_hwnd,
+                            root,
+                            &conds,
+                            &["forwarding and pop/imap", "penerusan dan pop/imap"],
+                        )
+                    } {
+                        mgr.update_job(
+                            &job_id,
+                            "running",
+                            "Mengklik tab 'Forwarding and POP/IMAP' dari General...",
+                        );
+                        thread::sleep(Duration::from_millis(1800));
+                        continue;
+                    }
+                } else if !cur_url.contains("#settings") && !entered_target_email {
+                    if unsafe { navigate_url(target_hwnd, &win, &conds, &general_url) } {
+                        mgr.update_job(
+                            &job_id,
+                            "running",
+                            "Membuka Gmail Settings → General...",
+                        );
+                        thread::sleep(Duration::from_millis(2400));
+                        continue;
+                    }
+                }
+            }
+
+            // 5. Handle "Add a forwarding address" modal (enter target email + click Next)
             let is_add_dialog = page_text.contains("please enter a new forwarding email address")
                 || page_text.contains("masukkan alamat email penerusan baru")
                 || page_text.contains("enter a new forwarding email address")
                 || page_text.contains("tambahkan alamat penerusan baru");
             if is_add_dialog && !entered_target_email {
-                if let Some(ed) = unsafe {
-                    find_edit(
-                        root,
-                        &conds,
-                        false,
-                        &["forwarding", "penerusan", "email", "address", "alamat"],
-                        false,
-                    )
-                } {
+                let ed_opt = unsafe {
+                    find_last_enabled_text_edit(root, &conds).or_else(|| {
+                        find_edit(
+                            root,
+                            &conds,
+                            false,
+                            &["forwarding", "penerusan", "email", "address", "alamat"],
+                            false,
+                        )
+                    })
+                };
+                if let Some(ed) = ed_opt {
                     let existing_val = unsafe {
                         ed.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
                             .ok()
@@ -2152,13 +2325,20 @@ mod win_forwarder {
                         };
                         thread::sleep(Duration::from_millis(500));
                     }
-                    if unsafe { click_exact_with_fallback(target_hwnd, root, &conds, &["next", "berikutnya"]) } {
+                    if unsafe {
+                        click_exact_with_fallback(
+                            target_hwnd,
+                            root,
+                            &conds,
+                            &["next", "berikutnya"],
+                        )
+                    } {
                         entered_target_email = true;
                         waiting_otp_since = Some(Instant::now());
                         mgr.update_job(
                             &job_id,
                             "running",
-                            "Mengklik konfirmasi alamat forwarding...",
+                            "Mengklik Next → menunggu popup konfirmasi 'Proceed'...",
                         );
                         thread::sleep(Duration::from_millis(1800));
                         continue;
@@ -2166,12 +2346,38 @@ mod win_forwarder {
                 }
             }
 
+            // 5.5. In-page confirmation prompt ("Proceed" / "Lanjutkan")
+            if entered_target_email
+                && !clicked_proceed_popup
+                && (page_text.contains("forwarding mail to")
+                    || page_text.contains("meneruskan email ke")
+                    || page_text.contains("proceed"))
+                && unsafe {
+                    click_exact_with_fallback(
+                        target_hwnd,
+                        root,
+                        &conds,
+                        &["proceed", "lanjutkan"],
+                    )
+                }
+            {
+                clicked_proceed_popup = true;
+                waiting_otp_since = Some(Instant::now());
+                mgr.update_job(
+                    &job_id,
+                    "waiting_otp",
+                    "Konfirmasi 'Proceed' diklik — menunggu OTP / link dari mail.devcurl.me...",
+                );
+                thread::sleep(Duration::from_millis(1600));
+                continue;
+            }
+
             // 6. Poll mail.devcurl.me when waiting for confirmation code/link
             let has_code_box = page_text.contains("confirmation code")
                 || page_text.contains("kode konfirmasi")
                 || page_text.contains("verify")
                 || page_text.contains("verifikasi");
-            if (clicked_proceed_popup || inline_submitted || (entered_target_email && has_code_box)) && !entered_code {
+            if (clicked_proceed_popup || (entered_target_email && has_code_box)) && !entered_code {
                 if (last_otp.is_empty() && last_link.is_empty())
                     && last_poll.elapsed() >= Duration::from_millis(2500)
                 {
@@ -2204,15 +2410,20 @@ mod win_forwarder {
                 }
 
                 if !last_otp.is_empty() {
-                    if let Some(code_ed) = unsafe {
-                        find_edit(
-                            root,
-                            &conds,
-                            false,
-                            &["confirmation code", "kode konfirmasi", "code", "kode"],
-                            false,
+                    let code_ed_opt = unsafe {
+                        find_edit_near_button(root, &conds, &["verify", "verifikasi"]).or_else(
+                            || {
+                                find_edit(
+                                    root,
+                                    &conds,
+                                    false,
+                                    &["confirmation code", "kode konfirmasi", "code", "kode"],
+                                    false,
+                                )
+                            },
                         )
-                    } {
+                    };
+                    if let Some(code_ed) = code_ed_opt {
                         let _ = unsafe { fill_input(target_hwnd, &code_ed, &last_otp, false, true) };
                         thread::sleep(Duration::from_millis(400));
                         if unsafe { click_exact_with_fallback(target_hwnd, root, &conds, &["verify", "verifikasi"]) } {
@@ -2241,172 +2452,76 @@ mod win_forwarder {
                 }
             }
 
-            // 6.5. Inline Forwarding UI (Gmail Workspace/mode tanpa tombol "Add a forwarding address")
-            if cur_url.contains("mail.google.com") && !is_add_dialog {
-                let inline_radio_opt =
-                    unsafe { find_forward_radio_element(root, &conds, &target_email_lc) };
-                if let Some(inline_radio) = inline_radio_opt {
-                    if let Some(inline_ed) =
-                        unsafe { find_inline_forward_edit(root, &conds, &inline_radio) }
-                    {
-                        let current_val = unsafe {
-                            inline_ed
-                                .GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
-                                .ok()
-                                .and_then(|vp| vp.CurrentValue().ok())
-                                .map(|b| b.to_string().trim().to_lowercase())
-                                .unwrap_or_default()
+            // 6.5. Recovery jika Gmail sempat merender inline glitch (:2p) tanpa tombol "Add a forwarding address"
+            if cur_url.contains("#settings/fwdandpop")
+                && !is_add_dialog
+                && !entered_target_email
+                && !clicked_add_btn
+                && !bounced_via_general
+            {
+                let has_add_btn = page_text.contains("add a forwarding address")
+                    || page_text.contains("tambahkan alamat penerusan");
+                if !has_add_btn {
+                    let has_inline_glitch = unsafe {
+                        find_forward_radio_element(root, &conds, &target_email_lc)
+                            .and_then(|r| find_inline_forward_edit(root, &conds, &r))
+                            .is_some()
+                    };
+                    if has_inline_glitch {
+                        mgr.logger.info(
+                            "forwarder",
+                            format!(
+                                "[{job_id}] Terdeteksi inline glitch (#settings/fwdandpop) — beralih lewat tab General dulu..."
+                            ),
+                        );
+                        bounced_via_general = true;
+                        let clicked_gen = unsafe {
+                            click_settings_tab(
+                                target_hwnd,
+                                root,
+                                &conds,
+                                &["general", "umum"],
+                            )
                         };
-
-                        if !inline_submitted {
-                            mgr.logger.info(
-                                "forwarder",
-                                format!(
-                                    "[{job_id}] Mode Inline Forwarding terdeteksi (val saat ini: '{}')",
-                                    current_val
-                                ),
-                            );
-                            let _ = unsafe { select_radio_el(target_hwnd, &inline_radio) };
-                            thread::sleep(Duration::from_millis(250));
-                            if current_val != target_email_lc {
-                                mgr.update_job(
-                                    &job_id,
-                                    "running",
-                                    format!(
-                                        "Mengisi email tujuan langsung di kotak Inline Forwarding: {}...",
-                                        params.target_email
-                                    ),
-                                );
-                                let _ = unsafe {
-                                    fill_input(
-                                        target_hwnd,
-                                        &inline_ed,
-                                        &params.target_email,
-                                        false,
-                                        true,
-                                    )
-                                };
-                                thread::sleep(Duration::from_millis(350));
-                                send_single_vk(VK_TAB);
-                                thread::sleep(Duration::from_millis(300));
-                            }
-                            let readback_val = unsafe {
-                                inline_ed
-                                    .GetCurrentPatternAs::<IUIAutomationValuePattern>(
-                                        UIA_ValuePatternId,
-                                    )
-                                    .ok()
-                                    .and_then(|vp| vp.CurrentValue().ok())
-                                    .map(|b| b.to_string().trim().to_string())
-                                    .unwrap_or_default()
-                            };
-                            mgr.logger.info(
-                                "forwarder",
-                                format!(
-                                    "[{job_id}] Readback kotak inline sebelum Save: '{readback_val}'"
-                                ),
-                            );
-                            if !unsafe { is_radio_selected(&inline_radio) } {
-                                let _ = unsafe { select_radio_el(target_hwnd, &inline_radio) };
-                                thread::sleep(Duration::from_millis(300));
-                            }
-                            if unsafe {
-                                is_button_enabled_exact(
-                                    root,
-                                    &conds,
-                                    &["save changes", "simpan perubahan"],
-                                )
-                            } && unsafe {
-                                click_exact_with_fallback(
-                                    target_hwnd,
-                                    root,
-                                    &conds,
-                                    &["save changes", "simpan perubahan"],
-                                )
-                            } {
-                                inline_submitted = true;
-                                inline_submitted_at = Some(Instant::now());
-                                entered_target_email = true;
-                                waiting_otp_since = Some(Instant::now());
-                                mgr.update_job(
-                                    &job_id,
-                                    "running",
-                                    "Klik 'Save Changes' pada Inline Forwarding — memverifikasi...",
-                                );
-                                thread::sleep(Duration::from_millis(2200));
-                                continue;
-                            } else {
-                                mgr.logger.warn(
-                                    "forwarder",
-                                    format!(
-                                        "[{job_id}] Tombol Save Changes belum aktif setelah isi inline — mencoba ulang"
-                                    ),
-                                );
-                            }
-                        } else {
-                            if page_text.contains("invalid forwarding address")
-                                || page_text.contains("alamat penerusan tidak valid")
-                                || page_text.contains("your preferences have not been saved")
-                                || page_text.contains("preferensi anda belum disimpan")
-                                || page_text.contains("invalid email")
-                                || page_text.contains("alamat email tidak valid")
-                                || page_text.contains("cannot forward")
-                                || page_text.contains("tidak dapat meneruskan")
-                            {
-                                let _ = unsafe {
-                                    click_exact_with_fallback(
-                                        target_hwnd,
-                                        root,
-                                        &conds,
-                                        &["ok", "oke"],
-                                    )
-                                };
-                                mgr.update_job(
-                                    &job_id,
-                                    "failed",
-                                    "Gmail menolak: 'Invalid forwarding address'. Akun ini memakai mode inline lama tanpa tombol 'Add a forwarding address' — pastikan alamat tujuan diizinkan/terverifikasi atau coba pakai filter/akun Gmail dengan tombol 'Add a forwarding address'.",
-                                );
-                                return;
-                            }
-                            let save_enabled = unsafe {
-                                is_button_enabled_exact(
-                                    root,
-                                    &conds,
-                                    &["save changes", "simpan perubahan"],
-                                )
-                            };
-                            let radio_on = unsafe { is_radio_selected(&inline_radio) };
-                            let elapsed_since_save = inline_submitted_at
-                                .map(|t| t.elapsed().as_secs())
-                                .unwrap_or(0);
-                            if page_text.contains("you are forwarding your email")
-                                || page_text.contains("anda meneruskan email")
-                                || (cur_url.contains("#inbox") && !cur_url.contains("#settings"))
-                                || (elapsed_since_save >= 4
-                                    && !save_enabled
-                                    && radio_on
-                                    && current_val == target_email_lc
-                                    && !has_code_box)
-                            {
-                                mgr.persist_forwarder_result(
-                                    &params.directory,
-                                    &params.source_email,
-                                    &params.target_email,
-                                    "configured",
-                                    &last_otp,
-                                    &last_link,
-                                    &params.share_token,
-                                );
-                                mgr.update_job(
-                                    &job_id,
-                                    "success",
-                                    format!("Auto-forward aktif ke {}", params.target_email),
-                                );
-                                return;
-                            }
+                        if !clicked_gen {
+                            let _ = unsafe { navigate_url(target_hwnd, &win, &conds, &general_url) };
                         }
+                        thread::sleep(Duration::from_millis(1800));
+                        continue;
                     }
                 }
+            }
+
+            // 6.8. Detect if forwarding is already active to target email
+            let banner_already_active = (page_text.contains("you are forwarding your email to")
+                || page_text.contains("anda meneruskan email anda ke"))
+                && !target_email_lc.is_empty()
+                && page_text.contains(&target_email_lc);
+            if banner_already_active
+                && entered_code
+                && !unsafe {
+                    is_button_enabled_exact(
+                        root,
+                        &conds,
+                        &["save changes", "simpan perubahan"],
+                    )
+                }
+            {
+                mgr.persist_forwarder_result(
+                    &params.directory,
+                    &params.source_email,
+                    &params.target_email,
+                    "configured",
+                    &last_otp,
+                    &last_link,
+                    &params.share_token,
+                );
+                mgr.update_job(
+                    &job_id,
+                    "success",
+                    format!("Auto-forward aktif ke {}", params.target_email),
+                );
+                return;
             }
 
             // 7. Verified target email present -> select "Forward a copy" radio & click "Save Changes"
@@ -2469,8 +2584,15 @@ mod win_forwarder {
             }
 
             // 8. Initial click: "Add a forwarding address"
-            if !clicked_add_btn && !entered_target_email {
+            if cur_url.contains("#settings/fwdandpop") && !clicked_add_btn && !entered_target_email {
                 if unsafe {
+                    click_exact_with_fallback(
+                        target_hwnd,
+                        root,
+                        &conds,
+                        &["add a forwarding address", "tambahkan alamat penerusan"],
+                    )
+                } || unsafe {
                     click_contains(
                         root,
                         &conds,
@@ -2496,7 +2618,7 @@ mod win_forwarder {
                 mgr.logger.info(
                     "forwarder",
                     format!(
-                        "[{job_id}] Diag: url={} | btn={btn_cnt} edit={edit_cnt} radio={radio_cnt} | add={clicked_add_btn} inline={inline_submitted} email={entered_target_email} proceed={clicked_proceed_popup}",
+                        "[{job_id}] Diag: url={} | btn={btn_cnt} edit={edit_cnt} radio={radio_cnt} | add={clicked_add_btn} bounce={bounced_via_general} email={entered_target_email} proceed={clicked_proceed_popup}",
                         if cur_url.is_empty() { "(kosong)" } else { &cur_url }
                     ),
                 );
@@ -2558,7 +2680,7 @@ fn run_forwarder_worker(
     .collect();
 
     let fwd_url = format!(
-        "https://mail.google.com/mail/u/{}/#settings/fwdandpop",
+        "https://mail.google.com/mail/u/{}/#settings/general",
         params.authuser
     );
     let spawn_res = if params.is_custom {

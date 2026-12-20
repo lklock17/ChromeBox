@@ -67,6 +67,7 @@ impl AppLogger {
         self.log("success", category, message);
     }
 
+    #[allow(dead_code)]
     pub fn warn(&self, category: &str, message: impl Into<String>) {
         self.log("warn", category, message);
     }
