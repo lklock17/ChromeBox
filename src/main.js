@@ -9,6 +9,14 @@ const state = {
   groups: [],
   agStatuses: {},
   accountPlans: {},
+  accountCredentials: {},
+  forwarders: {},
+  mailApiConfig: {
+    baseUrl: "https://mail.devcurl.me",
+    apiKey: "",
+    defaultTargetEmail: "",
+  },
+  forwarderJobs: [],
   scanner: {
     running: false,
     serverPort: 47823,
@@ -111,6 +119,7 @@ const el = {
   updateBar: document.getElementById("updateBar"),
   scanBar: document.getElementById("scanBar"),
   loginBar: document.getElementById("loginBar"),
+  forwarderBar: document.getElementById("forwarderBar"),
   contextBanner: document.getElementById("contextBanner"),
   errorBanner: document.getElementById("errorBanner"),
   profileContainer: document.getElementById("profileContainer"),
@@ -157,6 +166,33 @@ function getAccountAgRecord(directory, email) {
 function getAccountAgStatus(directory, email) {
   const rec = getAccountAgRecord(directory, email);
   return rec ? rec.status : "";
+}
+
+function getSavedCredentialPipe(directory, email) {
+  const exact = state.accountCredentials[agKey(directory, email)];
+  if (exact) return exact;
+  const prof = state.accountCredentials[agKey(directory, "")];
+  if (prof) return prof;
+  const em = String(email || "").trim().toLowerCase();
+  if (em) {
+    const prefix = `${em}|`;
+    for (const val of Object.values(state.accountCredentials || {})) {
+      if (typeof val === "string" && val.toLowerCase().startsWith(prefix)) {
+        return val;
+      }
+    }
+  }
+  return "";
+}
+
+function getAccountForwarder(directory, email) {
+  const exact = state.forwarders[agKey(directory, email)];
+  if (exact && exact.targetEmail) return exact;
+  if (email) {
+    const prof = state.forwarders[agKey(directory, "")];
+    if (prof && prof.targetEmail) return prof;
+  }
+  return null;
 }
 
 function isAccountAppealed(directory, email) {
@@ -335,11 +371,20 @@ async function loadDashboard(showNotify = false) {
     state.groups = data.groups || [];
     state.agStatuses = data.agStatuses || {};
     state.accountPlans = data.accountPlans || {};
+    state.accountCredentials = data.accountCredentials || {};
+    state.forwarders = data.forwarders || {};
+    state.mailApiConfig = {
+      baseUrl: "https://mail.devcurl.me",
+      apiKey: "",
+      defaultTargetEmail: "",
+      ...(data.mailApiConfig || {}),
+    };
+    state.forwarderJobs = data.forwarderJobs || [];
     state.scanner = data.scanner || state.scanner;
     state.autoLoginJobs = data.autoLoginJobs || [];
     state.proxyConfig = { ...state.proxyConfig, ...(data.proxyConfig || {}) };
     state.activeRelays = data.activeRelays || 0;
-    state.appVersion = data.appVersion || state.appVersion || "1.3.2";
+    state.appVersion = data.appVersion || state.appVersion || "1.4.0";
     state.extensionDir = data.extensionDir || "";
     state.settings = data.settings || state.settings;
     state.chromeExe = data.chromeExe || "";
@@ -361,6 +406,7 @@ async function loadDashboard(showNotify = false) {
     renderUpdateBar();
     renderScanBar();
     renderLoginBar();
+    renderForwarderBar();
     renderSidebarCountsAndGroups();
     renderProfiles();
 
@@ -670,6 +716,64 @@ function renderLoginBar() {
 
   el.loginBar.innerHTML = `<div class="login-jobs-list">${rowsHtml}</div>`;
   el.loginBar.classList.remove("hidden");
+}
+
+function renderForwarderBar() {
+  if (!el.forwarderBar) return;
+  const jobs = state.forwarderJobs || [];
+  if (jobs.length === 0) {
+    el.forwarderBar.classList.add("hidden");
+    el.forwarderBar.innerHTML = "";
+    return;
+  }
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  const statusMeta = (status) => {
+    if (status === "success") return { cls: "login-status-success", label: "Aktif" };
+    if (status === "waiting_otp") return { cls: "login-status-waiting", label: "Cek OTP" };
+    if (status === "waiting_manual") return { cls: "login-status-waiting", label: "Butuh Aksi" };
+    if (status === "failed") return { cls: "login-status-failed", label: "Gagal" };
+    if (status === "cancelled") return { cls: "login-status-cancelled", label: "Dihentikan" };
+    return { cls: "login-status-running", label: "Forwarding" };
+  };
+
+  const rowsHtml = jobs
+    .map((job) => {
+      const active =
+        job.status === "launching" ||
+        job.status === "running" ||
+        job.status === "waiting_otp" ||
+        job.status === "waiting_manual";
+      const elapsed = Math.max(0, nowSec - (job.startedAt || nowSec));
+      const sm = statusMeta(job.status);
+      const otpBtn = job.confirmationCode
+        ? `<button class="mini-pill-btn green" data-copy-otp="${esc(job.confirmationCode)}" title="Salin OTP verifikasi Gmail">OTP: ${esc(job.confirmationCode)}</button>`
+        : "";
+      const linkBtn = job.confirmationLink
+        ? `<button class="mini-pill-btn gray" data-open-fwd-link="${esc(job.confirmationLink)}" title="Buka link verifikasi forwarding di browser">Buka Link</button>`
+        : "";
+      const actionBtn = active
+        ? `<button class="mini-pill-btn red" data-cancel-forwarder="${esc(job.jobId)}" title="Hentikan proses forwarder">Stop</button>`
+        : `<button class="mini-pill-btn gray" data-dismiss-forwarder="${esc(job.jobId)}" title="Tutup notifikasi">Tutup</button>`;
+
+      return `
+        <div class="login-job-pill ${sm.cls}">
+          <div class="login-job-main">
+            <div class="login-job-head">
+              <span class="login-status-badge ${sm.cls}">${sm.label}</span>
+              <strong>${esc(job.sourceEmail || job.directory)} → ${esc(job.targetEmail)}</strong>
+              <span class="login-job-meta">(${esc(job.directory)} /u/${esc(job.authuser ?? 0)}${job.hasCreds ? " + Auth" : ""}) • ${elapsed}d</span>
+            </div>
+            <div class="login-job-step">${esc(job.step || "")}</div>
+          </div>
+          <div class="scan-job-btns">${otpBtn}${linkBtn}${actionBtn}</div>
+        </div>
+      `;
+    })
+    .join("");
+
+  el.forwarderBar.innerHTML = `<div class="login-jobs-list">${rowsHtml}</div>`;
+  el.forwarderBar.classList.remove("hidden");
 }
 
 function buildDisplayItems() {
@@ -1171,8 +1275,13 @@ function renderBadgeStripHtml(item) {
     !item.splitAccount && item.accounts.length >= 2
       ? `<span class="multi-badge" title="Profil ini memuat ${item.accounts.length} akun Google">${item.accounts.length} Akun</span>`
       : "";
+  const fwd = getAccountForwarder(item.directory, item.targetEmail);
+  const fwdPill =
+    fwd && fwd.targetEmail
+      ? `<button class="fwd-pill ${fwd.status === "configured" ? "fwd-pill-ok" : "fwd-pill-pending"}" data-action="forwarder" data-kind="${item.kind}" data-id="${esc(item.directory)}" data-email="${esc(item.targetEmail || "")}" data-slot="${esc(item.targetAuthuser ?? 0)}" title="Forwarder Gmail: ${esc(fwd.targetEmail)} (${fwd.status === "configured" ? "Aktif" : "Menunggu konfirmasi"}) — klik untuk buka panel">→ ${esc(fwd.targetEmail)}</button>`
+      : "";
 
-  return `<div class="badge-strip">${statusPill}${agPill}${planPill}${multiPill}</div>`;
+  return `<div class="badge-strip">${statusPill}${agPill}${planPill}${multiPill}${fwdPill}</div>`;
 }
 
 function renderAccountItemHtml(directory, profileName, acc, idx, showSplitPhysical) {
@@ -1316,6 +1425,16 @@ function renderActionsHtml(item) {
       ? `<button class="card-action-btn" data-action="scan-item" data-id="${esc(item.id)}" title="Cek Antigravity akun login ini">${ICONS.radar}</button>`
       : "";
 
+  const fwd = getAccountForwarder(item.directory, item.targetEmail);
+  const forwardBtn =
+    item.authStatus === "logged_in"
+      ? `<button class="card-action-btn ${fwd?.status === "configured" ? "forwarder-on" : ""}" data-action="forwarder" data-kind="${item.kind}" data-id="${esc(item.directory)}" data-email="${esc(item.targetEmail || "")}" data-slot="${esc(item.targetAuthuser ?? 0)}" title="${
+          fwd?.targetEmail
+            ? `Auto-Forward Gmail ke ${esc(fwd.targetEmail)} (${fwd.status === "configured" ? "Aktif" : "Pending"})`
+            : "Auto-Forward Gmail (OTP & link via mail.devcurl.me)"
+        }">${ICONS.forward}</button>`
+      : "";
+
   const splitBtn =
     item.kind === "standard" && item.splitAccount && item.targetEmail
       ? `<button class="card-action-btn" data-action="split-physical" data-email="${esc(item.targetEmail)}" title="Pisahkan akun ini ke folder Profil Chrome baru">${ICONS.split}</button>`
@@ -1338,6 +1457,7 @@ function renderActionsHtml(item) {
     <div class="card-actions">
       ${proxyBtn}
       ${scanBtn}
+      ${forwardBtn}
       ${splitBtn}
       <button class="card-action-btn ${pinClass}" data-action="pin" data-kind="${item.kind}" data-id="${esc(item.directory)}" title="${pinTitle}">${pinIcon}</button>
       <button class="card-action-btn" data-action="incognito" data-kind="${item.kind}" data-id="${esc(item.directory)}" title="Buka Mode Incognito">${ICONS.incognito}</button>
@@ -1626,6 +1746,261 @@ function closeModal() {
   el.modalBackdrop.classList.add("hidden");
   el.modalDialog.classList.remove("modal-dialog-wide");
   el.modalDialog.innerHTML = "";
+}
+
+function openForwarderModal(kind, id, sourceEmail = "", authuser = 0) {
+  const stdProf = kind === "standard" ? state.profiles.find((p) => p.directory === id) : null;
+  const customProf = kind === "custom" ? state.customProfiles.find((p) => p.id === id) : null;
+  const displayName = stdProf ? stdProf.alias || stdProf.name : customProf?.name || id;
+  const effectiveSource =
+    String(sourceEmail || "").trim() ||
+    stdProf?.accounts?.[0]?.email ||
+    stdProf?.email ||
+    customProf?.email ||
+    "";
+  const slotNum = Number(authuser) || 0;
+  const existingFwd = getAccountForwarder(id, effectiveSource);
+  const savedCredPipe = getSavedCredentialPipe(id, effectiveSource);
+  const defaultTarget =
+    existingFwd?.targetEmail || state.mailApiConfig?.defaultTargetEmail || "";
+  let createdShareToken = existingFwd?.shareToken || "";
+
+  openModal(`
+    <div class="modal-header">
+      <h2>Auto-Forwarder Gmail: ${esc(displayName)}</h2>
+      <button class="icon-btn-sm" data-close-modal>${ICONS.close}</button>
+    </div>
+    <form id="formForwarder">
+      <div class="modal-body">
+        <div class="form-field">
+          <label>Akun Gmail Sumber</label>
+          <input type="text" value="${esc(effectiveSource || `${id} (/u/${slotNum})`)} ${effectiveSource ? `(/u/${slotNum})` : ""}" disabled />
+          <span class="form-hint">Profil: ${esc(id)} • API Mail: ${esc(state.mailApiConfig?.baseUrl || "https://mail.devcurl.me")}</span>
+        </div>
+
+        <div class="form-field">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+            <label style="margin:0;">Email Tujuan Forward</label>
+            <div style="display:flex;gap:6px;">
+              <button type="button" class="mini-pill-btn gray" id="btnFwdGenerateInbox">Generate Inbox</button>
+              <button type="button" class="mini-pill-btn green" id="btnFwdCheckInbox">Cek OTP / Link</button>
+            </div>
+          </div>
+          <input
+            type="email"
+            id="fwdTargetEmail"
+            name="targetEmail"
+            required
+            value="${esc(defaultTarget)}"
+            placeholder="Contoh: ryandiaz@dropdeck.biz.id"
+          />
+          <span class="form-hint">OTP &amp; link konfirmasi Gmail diambil otomatis dari <code>${esc(state.mailApiConfig?.baseUrl || "https://mail.devcurl.me")}</code>.</span>
+        </div>
+
+        <div id="fwdInboxResultBox" class="fwd-inbox-box hidden"></div>
+
+        <div class="form-field">
+          <label>Kredensial Akun Sumber (<code>email|password|2fa</code>) — Opsional</label>
+          <input
+            type="text"
+            id="fwdCredentialInput"
+            name="rawCredential"
+            autocomplete="off"
+            spellcheck="false"
+            value="${esc(savedCredPipe)}"
+            placeholder="Kosongkan jika tidak perlu, atau isi: email@gmail.com|password|SECRET2FA"
+          />
+          <span class="form-hint" style="${savedCredPipe ? "color:#4ade80;" : ""}">
+            ${
+              savedCredPipe
+                ? "Kredensial sudah tersimpan lokal — otomatis ditampilkan untuk auto re-auth Google."
+                : "Opsional: jika diisi, ChromeBox otomatis melewati layar verifikasi Password / 2FA TOTP Gmail. Jika dikosongkan, Anda bisa verifikasi manual di Chrome."
+            }
+          </span>
+        </div>
+
+        <label class="checkbox-row">
+          <input type="checkbox" id="fwdSaveCredChk" checked />
+          <span>Simpan <code>email|password|2fa</code> secara lokal untuk profil ini</span>
+        </label>
+
+        <div style="display:flex;justify-content:space-between;align-items:center;font-size:12px;color:#94a3b8;">
+          <span>${state.mailApiConfig?.apiKey ? "Admin API Key mail.devcurl.me aktif" : "Mode publik (tanpa Admin API Key — cukup untuk cek OTP & buat inbox 24 jam)"}</span>
+          <button type="button" class="mini-pill-btn gray" id="btnFwdOpenMailSettings">Atur Mail API</button>
+        </div>
+      </div>
+      <div class="modal-footer modal-footer-split">
+        <button type="button" class="btn-secondary" id="btnFwdSaveOnly">Simpan Data Saja</button>
+        <div style="display:flex;gap:8px;">
+          <button type="button" class="btn-secondary" data-close-modal>Batal</button>
+          <button type="submit" class="btn-primary">${ICONS.forward}<span>Mulai Auto Forwarder</span></button>
+        </div>
+      </div>
+    </form>
+  `);
+
+  const targetInput = document.getElementById("fwdTargetEmail");
+  const credInput = document.getElementById("fwdCredentialInput");
+  const saveCredChk = document.getElementById("fwdSaveCredChk");
+  const inboxBox = document.getElementById("fwdInboxResultBox");
+
+  document.getElementById("btnFwdOpenMailSettings")?.addEventListener("click", () => {
+    openSettingsModal("mail");
+  });
+
+  document.getElementById("btnFwdGenerateInbox")?.addEventListener("click", async () => {
+    const btn = document.getElementById("btnFwdGenerateInbox");
+    btn.disabled = true;
+    const prev = btn.textContent;
+    btn.textContent = "Membuat...";
+    try {
+      const makePermanent = Boolean(state.mailApiConfig?.apiKey);
+      const created = await invoke("mail_create_inbox_cmd", {
+        username: null,
+        domain: null,
+        makePermanent,
+      });
+      if (targetInput) targetInput.value = created.address;
+      createdShareToken = created.shareToken || "";
+      inboxBox.classList.remove("hidden");
+      inboxBox.innerHTML = `<div><strong>Inbox baru dibuat:</strong> <code>${esc(created.address)}</code>${
+        created.shareToken ? ' <span class="fwd-otp-chip">Permanen</span>' : " (aktif 24 jam)"
+      }</div>`;
+      showToast(`Inbox dibuat: ${created.address}`, "success");
+    } catch (err) {
+      showToast(String(err), "error");
+    } finally {
+      btn.disabled = false;
+      btn.textContent = prev;
+    }
+  });
+
+  const renderInboxCheck = (res) => {
+    const confirm = res?.gmailConfirm;
+    const otp = confirm?.code || res?.latestOtp || "";
+    const link = confirm?.link || res?.latestLink || "";
+    inboxBox.classList.remove("hidden");
+    if (!otp && !link) {
+      inboxBox.innerHTML = `<div><strong>${esc(res.address)}</strong> — ${res.count} pesan ditemukan, belum ada OTP / link konfirmasi Gmail.</div>`;
+      return;
+    }
+    inboxBox.innerHTML = `
+      <div class="fwd-inbox-head">
+        <strong>${confirm ? "Konfirmasi Forwarding Gmail Ditemukan" : "OTP / Link Terbaru Ditemukan"}</strong>
+        <span style="color:#94a3b8;font-size:11px;">${esc(confirm?.from || res.address)}</span>
+      </div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:6px;">
+        ${
+          otp
+            ? `<button type="button" class="mini-pill-btn green" data-modal-copy-otp="${esc(otp)}">Salin OTP: ${esc(otp)}</button>`
+            : ""
+        }
+        ${
+          link
+            ? `<button type="button" class="mini-pill-btn gray" data-modal-open-link="${esc(link)}">Buka Link Verifikasi</button>`
+            : ""
+        }
+      </div>
+    `;
+  };
+
+  inboxBox?.addEventListener("click", async (e) => {
+    const copyBtn = e.target.closest("[data-modal-copy-otp]");
+    if (copyBtn) {
+      const code = copyBtn.getAttribute("data-modal-copy-otp") || "";
+      if (await copyTextToClipboard(code)) {
+        showToast(`OTP disalin: ${code}`, "success");
+      }
+      return;
+    }
+    const openBtn = e.target.closest("[data-modal-open-link]");
+    if (openBtn) {
+      const url = openBtn.getAttribute("data-modal-open-link") || "";
+      try {
+        await invoke("open_external_url", { url });
+      } catch (err) {
+        showToast(String(err), "error");
+      }
+    }
+  });
+
+  document.getElementById("btnFwdCheckInbox")?.addEventListener("click", async () => {
+    const addr = (targetInput?.value || "").trim();
+    if (!addr || !addr.includes("@")) {
+      showToast("Masukkan email tujuan terlebih dahulu", "error");
+      return;
+    }
+    const btn = document.getElementById("btnFwdCheckInbox");
+    btn.disabled = true;
+    const prev = btn.textContent;
+    btn.textContent = "Mengecek...";
+    try {
+      const res = await invoke("mail_check_inbox_cmd", { address: addr });
+      renderInboxCheck(res);
+    } catch (err) {
+      inboxBox.classList.remove("hidden");
+      inboxBox.innerHTML = `<div style="color:#fca5a5;">Gagal mengecek inbox: ${esc(err)}</div>`;
+    } finally {
+      btn.disabled = false;
+      btn.textContent = prev;
+    }
+  });
+
+  document.getElementById("btnFwdSaveOnly")?.addEventListener("click", async () => {
+    const targetEmail = (targetInput?.value || "").trim();
+    const rawCredential = (credInput?.value || "").trim();
+    try {
+      if (rawCredential && saveCredChk?.checked) {
+        await invoke("save_account_credential", {
+          directory: id,
+          email: effectiveSource,
+          rawCredential,
+        });
+      }
+      if (targetEmail) {
+        await invoke("save_forwarder_manual", {
+          directory: id,
+          sourceEmail: effectiveSource,
+          targetEmail,
+          status: existingFwd?.status || "pending_confirm",
+        });
+      }
+      showToast("Data forwarder & kredensial disimpan lokal", "success");
+      await loadDashboard(false);
+    } catch (err) {
+      showToast(String(err), "error");
+    }
+  });
+
+  document.getElementById("formForwarder").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const targetEmail = (targetInput?.value || "").trim();
+    const rawCredential = (credInput?.value || "").trim();
+    const saveCredential = Boolean(saveCredChk?.checked);
+    try {
+      const snap = await invoke("start_gmail_forwarder", {
+        kind,
+        id,
+        sourceEmail: effectiveSource,
+        authuser: slotNum,
+        targetEmail,
+        rawCredential,
+        saveCredential,
+        shareToken: createdShareToken || null,
+      });
+      closeModal();
+      if (snap) {
+        const list = (state.forwarderJobs || []).filter((j) => j.jobId !== snap.jobId);
+        list.push(snap);
+        state.forwarderJobs = list;
+        renderForwarderBar();
+      }
+      showToast(`Auto-Forwarder dijalankan ke ${targetEmail}`, "success");
+      await loadDashboard(false);
+    } catch (err) {
+      showToast(String(err), "error");
+    }
+  });
 }
 
 function openScanModal() {
@@ -2530,6 +2905,9 @@ function openSettingsModal(initialTab = "general") {
       <button type="button" class="modal-tab-btn ${activeTab === "proxy" ? "active" : ""}" data-settings-tab="proxy">
         ${ICONS.globe}<span>Proxy &amp; API</span>
       </button>
+      <button type="button" class="modal-tab-btn ${activeTab === "mail" ? "active" : ""}" data-settings-tab="mail">
+        ${ICONS.forward}<span>Mail API</span>
+      </button>
     </div>
     <form id="formSettings">
       <div class="modal-body">
@@ -2669,6 +3047,28 @@ function openSettingsModal(initialTab = "general") {
             <span>Otomatis centang "Gunakan Proxy" saat membuat profil baru</span>
           </label>
         </div>
+
+        <div id="settingsTabMail" class="${activeTab === "mail" ? "" : "hidden"}" style="display:flex;flex-direction:column;gap:12px;">
+          <div class="form-field">
+            <label>Base URL Mail API</label>
+            <input type="text" id="mailBaseUrlInput" value="${esc(state.mailApiConfig?.baseUrl || "https://mail.devcurl.me")}" placeholder="https://mail.devcurl.me" />
+            <span class="form-hint">Server Tempmail untuk auto-ambil OTP &amp; link verifikasi Gmail Forwarding.</span>
+          </div>
+          <div class="form-field">
+            <label>Admin API Key (<code>cm_...</code>, opsional — disimpan lokal saja)</label>
+            <div style="display:flex;gap:6px;">
+              <input type="password" id="mailApiKeyInput" value="${esc(state.mailApiConfig?.apiKey || "")}" autocomplete="off" spellcheck="false" placeholder="cm_..." style="flex:1;" />
+              <button type="button" class="btn-secondary" id="btnMailToggleKey">Lihat</button>
+              <button type="button" class="btn-primary" id="btnMailTestDomains">Tes Domain</button>
+            </div>
+            <span class="form-hint">Dipakai untuk endpoint admin seperti share inbox agar permanen (tidak expired 24 jam).</span>
+          </div>
+          <div class="form-field">
+            <label>Default Email Tujuan Forward (opsional)</label>
+            <input type="email" id="mailDefaultTargetInput" value="${esc(state.mailApiConfig?.defaultTargetEmail || "")}" placeholder="Contoh: ryandiaz@dropdeck.biz.id" />
+          </div>
+          <div id="mailTestBox" class="proxy-test-box hidden"></div>
+        </div>
       </div>
       <div class="modal-footer modal-footer-split">
         <button type="button" class="btn-secondary" id="btnSettingsCheckUpdate">Cek Update Sekarang</button>
@@ -2687,6 +3087,7 @@ function openSettingsModal(initialTab = "general") {
 
   const tabGeneralEl = document.getElementById("settingsTabGeneral");
   const tabProxyEl = document.getElementById("settingsTabProxy");
+  const tabMailEl = document.getElementById("settingsTabMail");
   document.querySelectorAll("[data-settings-tab]").forEach((btn) => {
     btn.addEventListener("click", () => {
       activeTab = btn.getAttribute("data-settings-tab");
@@ -2695,8 +3096,38 @@ function openSettingsModal(initialTab = "general") {
       });
       tabGeneralEl.classList.toggle("hidden", activeTab !== "general");
       tabProxyEl.classList.toggle("hidden", activeTab !== "proxy");
+      tabMailEl?.classList.toggle("hidden", activeTab !== "mail");
       syncModalWidth();
     });
+  });
+
+  document.getElementById("btnMailToggleKey")?.addEventListener("click", (e) => {
+    const inp = document.getElementById("mailApiKeyInput");
+    if (!inp) return;
+    const isPw = inp.type === "password";
+    inp.type = isPw ? "text" : "password";
+    e.currentTarget.textContent = isPw ? "Sembunyi" : "Lihat";
+  });
+
+  document.getElementById("btnMailTestDomains")?.addEventListener("click", async () => {
+    const baseUrl = document.getElementById("mailBaseUrlInput")?.value.trim() || "https://mail.devcurl.me";
+    const box = document.getElementById("mailTestBox");
+    const btn = document.getElementById("btnMailTestDomains");
+    btn.disabled = true;
+    btn.textContent = "Mengecek...";
+    box.className = "proxy-test-box";
+    box.textContent = "Menghubungi mail API & mengambil daftar domain...";
+    try {
+      const domains = await invoke("mail_list_domains_cmd", { baseUrl });
+      box.className = "proxy-test-box ok";
+      box.innerHTML = `<strong>Terhubung!</strong> ${domains.length} domain aktif: <code>${esc(domains.slice(0, 6).join(", "))}${domains.length > 6 ? ", ..." : ""}</code>`;
+    } catch (err) {
+      box.className = "proxy-test-box err";
+      box.textContent = `Gagal: ${err}`;
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "Tes Domain";
+    }
   });
 
   const listPanel = document.getElementById("proxySourceListPanel");
@@ -2961,13 +3392,21 @@ function openSettingsModal(initialTab = "general") {
       flashproxyStickyMinutes: Math.max(1, Math.min(120, Number(document.getElementById("fpStickyMinInput")?.value) || 30)),
     };
 
+    const updatedMailApiConfig = {
+      baseUrl: document.getElementById("mailBaseUrlInput")?.value.trim() || "https://mail.devcurl.me",
+      apiKey: document.getElementById("mailApiKeyInput")?.value.trim() || "",
+      defaultTargetEmail: document.getElementById("mailDefaultTargetInput")?.value.trim() || "",
+    };
+
     try {
       const savedProxy = await invoke("save_proxy_config", { config: updatedProxyConfig });
+      const savedMail = await invoke("save_mail_api_config", { config: updatedMailApiConfig });
       await invoke("update_settings", { settings: updatedSettings });
       state.proxyConfig = { ...state.proxyConfig, ...savedProxy };
+      state.mailApiConfig = { ...state.mailApiConfig, ...savedMail };
       state.avatars.clear();
       closeModal();
-      showToast("Pengaturan ChromeBox & Proxy disimpan", "success");
+      showToast("Pengaturan ChromeBox, Proxy & Mail API disimpan", "success");
       await loadDashboard(false);
     } catch (err) {
       showToast(String(err), "error");
@@ -3328,6 +3767,40 @@ function bindEvents() {
     }
   });
 
+  el.forwarderBar?.addEventListener("click", async (e) => {
+    const otpBtn = e.target.closest("[data-copy-otp]");
+    if (otpBtn) {
+      const code = otpBtn.getAttribute("data-copy-otp") || "";
+      if (await copyTextToClipboard(code)) {
+        showToast(`OTP verifikasi disalin: ${code}`, "success");
+      }
+      return;
+    }
+    const linkBtn = e.target.closest("[data-open-fwd-link]");
+    if (linkBtn) {
+      const url = linkBtn.getAttribute("data-open-fwd-link") || "";
+      try {
+        await invoke("open_external_url", { url });
+      } catch (err) {
+        showToast(String(err), "error");
+      }
+      return;
+    }
+    const cancelBtn = e.target.closest("[data-cancel-forwarder]");
+    if (cancelBtn) {
+      const jobId = cancelBtn.getAttribute("data-cancel-forwarder");
+      state.forwarderJobs = await invoke("cancel_forwarder_job", { jobId });
+      renderForwarderBar();
+      return;
+    }
+    const dismissBtn = e.target.closest("[data-dismiss-forwarder]");
+    if (dismissBtn) {
+      const jobId = dismissBtn.getAttribute("data-dismiss-forwarder");
+      state.forwarderJobs = await invoke("dismiss_forwarder_job", { jobId });
+      renderForwarderBar();
+    }
+  });
+
   el.contextBanner.addEventListener("click", async (e) => {
     const launchGroupBtn = e.target.closest("[data-launch-group]");
     if (launchGroupBtn) {
@@ -3408,6 +3881,11 @@ function bindEvents() {
           ],
           state.settings.scanThreads || 3
         );
+      } else if (action === "forwarder") {
+        const email = actionBtn.getAttribute("data-email") || "";
+        const slotRaw = actionBtn.getAttribute("data-slot");
+        const slot = slotRaw !== null && slotRaw !== "" ? Number(slotRaw) : 0;
+        openForwarderModal(kind || "standard", id, email, slot);
       } else if (action === "scan-item") {
         const item = getCombinedItems().find((it) => it.id === id);
         if (item) {
@@ -3560,12 +4038,34 @@ function bindEvents() {
     }
   });
 
+  listen("forwarder-updated", (event) => {
+    const nextJobs = Array.isArray(event?.payload) ? event.payload : [];
+    const prevById = new Map((state.forwarderJobs || []).map((j) => [j.jobId, j]));
+    state.forwarderJobs = nextJobs;
+    renderForwarderBar();
+
+    for (const job of nextJobs) {
+      const prev = prevById.get(job.jobId);
+      if (job.status === "success" && prev?.status !== "success") {
+        showToast(`Auto-Forward aktif: ${job.sourceEmail || job.directory} → ${job.targetEmail}`, "success");
+        scheduleDashboardRefresh();
+      } else if (job.status === "failed" && prev?.status !== "failed") {
+        showToast(`Forwarder gagal (${job.targetEmail}): ${job.step}`, "error");
+      } else if (job.confirmationCode && !prev?.confirmationCode) {
+        showToast(`OTP Gmail Forwarding diterima: ${job.confirmationCode}`, "success");
+      }
+    }
+  });
+
   setInterval(() => {
     if (state.scanner && state.scanner.running) {
       renderScanBar();
     }
     if ((state.autoLoginJobs || []).some((j) => j.status === "launching" || j.status === "running" || j.status === "waiting_manual")) {
       renderLoginBar();
+    }
+    if ((state.forwarderJobs || []).some((j) => j.status === "launching" || j.status === "running" || j.status === "waiting_otp" || j.status === "waiting_manual")) {
+      renderForwarderBar();
     }
   }, 1000);
 

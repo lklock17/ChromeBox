@@ -2455,3 +2455,79 @@ button {
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 10px;
 }
+
+/* Gmail Auto-Forwarder */
+.card-action-btn.forwarder-on {
+  color: #34d399;
+  border-color: rgba(52, 211, 153, 0.48);
+  background: rgba(16, 185, 129, 0.16);
+}
+
+.card-action-btn.forwarder-on:hover {
+  background: rgba(16, 185, 129, 0.26);
+  color: #6ee7b7;
+}
+
+.fwd-pill {
+  display: inline-flex;
+  align-items: center;
+  max-width: 185px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 600;
+  border: 1px solid transparent;
+  cursor: pointer;
+  background: transparent;
+}
+
+.fwd-pill-ok {
+  color: #6ee7b7;
+  background: rgba(16, 185, 129, 0.14);
+  border-color: rgba(16, 185, 129, 0.38);
+}
+
+.fwd-pill-ok:hover {
+  background: rgba(16, 185, 129, 0.24);
+}
+
+.fwd-pill-pending {
+  color: #fcd34d;
+  background: rgba(245, 158, 11, 0.14);
+  border-color: rgba(245, 158, 11, 0.38);
+}
+
+.fwd-pill-pending:hover {
+  background: rgba(245, 158, 11, 0.24);
+}
+
+.fwd-inbox-box {
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid rgba(52, 211, 153, 0.35);
+  background: rgba(6, 78, 59, 0.22);
+  font-size: 12px;
+  color: #e2e8f0;
+}
+
+.fwd-inbox-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.fwd-otp-chip {
+  display: inline-block;
+  margin-left: 6px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(16, 185, 129, 0.22);
+  color: #6ee7b7;
+  font-size: 10.5px;
+  font-weight: 600;
+}

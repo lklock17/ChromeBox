@@ -1880,6 +1880,32 @@ pub fn find_open_chrome_profiles(
     }
 }
 
+#[cfg(windows)]
+pub fn find_existing_standard_profile_hwnd(
+    real_udd: &Path,
+    profile_dir: &str,
+    custom_udds: &[String],
+) -> Option<isize> {
+    let windows = list_visible_chrome_windows();
+    for win in windows {
+        if aumid_matches_standard_profile(&win.aumid, real_udd, profile_dir, custom_udds) {
+            return Some(win.hwnd);
+        }
+    }
+    None
+}
+
+#[cfg(windows)]
+pub fn find_existing_custom_profile_hwnd(custom_udd_dir: &str) -> Option<isize> {
+    let windows = list_visible_chrome_windows();
+    for win in windows {
+        if aumid_matches_custom_udd(&win.aumid, custom_udd_dir) {
+            return Some(win.hwnd);
+        }
+    }
+    None
+}
+
 pub fn focus_existing_standard_profile(
     real_udd: &Path,
     profile_dir: &str,
@@ -1887,11 +1913,9 @@ pub fn focus_existing_standard_profile(
 ) -> bool {
     #[cfg(windows)]
     {
-        let windows = list_visible_chrome_windows();
-        for win in windows {
-            if aumid_matches_standard_profile(&win.aumid, real_udd, profile_dir, custom_udds) {
-                return focus_hwnd(win.hwnd);
-            }
+        if let Some(hwnd) = find_existing_standard_profile_hwnd(real_udd, profile_dir, custom_udds)
+        {
+            return focus_hwnd(hwnd);
         }
         false
     }
@@ -1905,11 +1929,8 @@ pub fn focus_existing_standard_profile(
 pub fn focus_existing_custom_profile(custom_udd_dir: &str) -> bool {
     #[cfg(windows)]
     {
-        let windows = list_visible_chrome_windows();
-        for win in windows {
-            if aumid_matches_custom_udd(&win.aumid, custom_udd_dir) {
-                return focus_hwnd(win.hwnd);
-            }
+        if let Some(hwnd) = find_existing_custom_profile_hwnd(custom_udd_dir) {
+            return focus_hwnd(hwnd);
         }
         false
     }

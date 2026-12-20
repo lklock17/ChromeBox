@@ -1,5 +1,6 @@
 mod auto_login;
 mod chrome;
+mod forwarder;
 mod proxy;
 mod scanner;
 mod store;
@@ -7,8 +8,12 @@ mod uia_scanner;
 mod updater;
 
 use auto_login::{
-    looks_like_account_input, parse_profile_account_input, AutoLoginJobSnapshot, AutoLoginState,
-    ParsedAccountInput,
+    looks_like_account_input, parse_profile_account_input, AutoLoginCredentials,
+    AutoLoginJobSnapshot, AutoLoginState, ParsedAccountInput,
+};
+use forwarder::{
+    mail_check_inbox_summary, mail_create_inbox, mail_list_domains, normalize_mail_base_url,
+    CreatedInbox, ForwarderJobParams, ForwarderJobSnapshot, ForwarderState, InboxCheckResult,
 };
 
 use chrome::{
@@ -34,7 +39,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use store::{AgStatusRecord, AppSettings, CustomProfile, ProfileMeta, ProxyConfig, StoreState};
+use store::{
+    ag_status_key, AccountCredential, AgStatusRecord, AppSettings, CustomProfile, ForwarderRecord,
+    MailApiConfig, ProfileMeta, ProxyConfig, StoreState,
+};
 use tauri::{Manager, State};
 
 const GMAIL_SIGNUP_URL: &str =
@@ -131,8 +139,12 @@ pub struct DashboardPayload {
     pub active_relays: usize,
     pub ag_statuses: HashMap<String, AgStatusRecord>,
     pub account_plans: HashMap<String, String>,
+    pub account_credentials: HashMap<String, String>,
+    pub forwarders: HashMap<String, ForwarderRecord>,
+    pub mail_api_config: MailApiConfig,
     pub scanner: ScanQueueSnapshot,
     pub auto_login_jobs: Vec<AutoLoginJobSnapshot>,
+    pub forwarder_jobs: Vec<ForwarderJobSnapshot>,
     pub app_version: String,
     pub extension_dir: String,
     pub chrome_exe: String,
@@ -436,6 +448,7 @@ async fn get_dashboard_data(
     store: State<'_, Arc<StoreState>>,
     scanner: State<'_, Arc<ScannerState>>,
     auto_login: State<'_, Arc<AutoLoginState>>,
+    forwarder: State<'_, Arc<ForwarderState>>,
     relay: State<'_, Arc<ProxyRelayManager>>,
 ) -> Result<DashboardPayload, String> {
     let snapshot = {
@@ -447,6 +460,7 @@ async fn get_dashboard_data(
     };
     let scan_snap = scanner.snapshot();
     let login_snap = auto_login.snapshot();
+    let fwd_snap = forwarder.snapshot();
     let active_relays = relay.active_relay_count();
 
     tauri::async_runtime::spawn_blocking(move || {
@@ -496,6 +510,19 @@ async fn get_dashboard_data(
             .map(merge_custom_profile)
             .collect();
 
+        let account_credentials: HashMap<String, String> = snapshot
+            .account_credentials
+            .into_iter()
+            .filter_map(|(k, v)| {
+                let formatted = v.format_pipe();
+                if formatted.is_empty() {
+                    None
+                } else {
+                    Some((k, formatted))
+                }
+            })
+            .collect();
+
         DashboardPayload {
             profiles,
             custom_profiles,
@@ -505,8 +532,12 @@ async fn get_dashboard_data(
             active_relays,
             ag_statuses: snapshot.ag_statuses,
             account_plans: snapshot.account_plans,
+            account_credentials,
+            forwarders: snapshot.forwarders,
+            mail_api_config: snapshot.mail_api_config,
             scanner: scan_snap,
             auto_login_jobs: login_snap,
+            forwarder_jobs: fwd_snap,
             app_version: updater::CURRENT_VERSION.to_string(),
             extension_dir: resolve_extension_dir().to_string_lossy().to_string(),
             chrome_exe,
@@ -1343,6 +1374,8 @@ fn delete_custom_profile(
     state.custom_profiles.retain(|p| p.id != id);
     let prefix = format!("{id}::");
     state.ag_statuses.retain(|k, _| !k.starts_with(&prefix));
+    state.account_credentials.retain(|k, _| !k.starts_with(&prefix));
+    state.forwarders.retain(|k, _| !k.starts_with(&prefix));
     store.save_locked(&state)?;
     let remaining = state.custom_profiles.clone();
     drop(state);
@@ -1602,6 +1635,19 @@ async fn create_new_chrome_profile(
             }
             ParsedAccountInput::AutoLogin(creds) => {
                 let email = creds.email.clone();
+                if let Ok(mut state) = store.data.lock() {
+                    let key = ag_status_key(&custom_entry.id, &email);
+                    state.account_credentials.insert(
+                        key,
+                        AccountCredential {
+                            email: creds.email.clone(),
+                            password: creds.password.clone(),
+                            totp_secret: creds.totp_secret.clone(),
+                            updated_at: now_unix_secs(),
+                        },
+                    );
+                    let _ = store.save_locked(&state);
+                }
                 let snap = auto_login.start_job(
                     chrome_exe,
                     user_data_override,
@@ -1644,6 +1690,16 @@ async fn create_new_chrome_profile(
                 if meta.alias.trim().is_empty() {
                     meta.alias = creds.email.clone();
                 }
+                let cred_key = ag_status_key(&target_dir, &creds.email);
+                state.account_credentials.insert(
+                    cred_key,
+                    AccountCredential {
+                        email: creds.email.clone(),
+                        password: creds.password.clone(),
+                        totp_secret: creds.totp_secret.clone(),
+                        updated_at: now_unix_secs(),
+                    },
+                );
                 store.save_locked(&state)?;
             }
             ParsedAccountInput::Empty => {
@@ -1764,6 +1820,410 @@ fn dismiss_auto_login_job(
 }
 
 #[tauri::command]
+fn save_mail_api_config(
+    store: State<Arc<StoreState>>,
+    mut config: MailApiConfig,
+) -> Result<MailApiConfig, String> {
+    config.base_url = normalize_mail_base_url(&config.base_url);
+    config.api_key = config.api_key.trim().to_string();
+    config.default_target_email = config.default_target_email.trim().to_string();
+    let mut state = store
+        .data
+        .lock()
+        .map_err(|_| "Gagal mengunci state aplikasi".to_string())?;
+    state.mail_api_config = config.clone();
+    store.save_locked(&state)?;
+    Ok(config)
+}
+
+#[tauri::command]
+fn save_account_credential(
+    store: State<Arc<StoreState>>,
+    directory: String,
+    email: String,
+    raw_credential: String,
+) -> Result<String, String> {
+    let dir = directory.trim();
+    if dir.is_empty() {
+        return Err("Folder profil tidak valid".to_string());
+    }
+    let clean_raw = raw_credential.trim();
+    let mut state = store
+        .data
+        .lock()
+        .map_err(|_| "Gagal mengunci state aplikasi".to_string())?;
+
+    if clean_raw.is_empty() {
+        let key = ag_status_key(dir, &email);
+        state.account_credentials.remove(&key);
+        store.save_locked(&state)?;
+        return Ok(String::new());
+    }
+
+    match parse_profile_account_input(clean_raw) {
+        ParsedAccountInput::AutoLogin(creds) => {
+            let eff_email = if !creds.email.trim().is_empty() {
+                creds.email.clone()
+            } else {
+                email.trim().to_string()
+            };
+            let saved = AccountCredential {
+                email: eff_email.clone(),
+                password: creds.password,
+                totp_secret: creds.totp_secret,
+                updated_at: now_unix_secs(),
+            };
+            let formatted = saved.format_pipe();
+            let key = ag_status_key(dir, &eff_email);
+            state.account_credentials.insert(key, saved);
+            store.save_locked(&state)?;
+            Ok(formatted)
+        }
+        _ => Err("Format kredensial tidak valid. Gunakan: email|password|2fa (atau email|password)".to_string()),
+    }
+}
+
+#[tauri::command]
+async fn mail_list_domains_cmd(
+    store: State<'_, Arc<StoreState>>,
+    base_url: Option<String>,
+) -> Result<Vec<String>, String> {
+    let resolved_base = match base_url.filter(|s| !s.trim().is_empty()) {
+        Some(b) => normalize_mail_base_url(&b),
+        None => {
+            let state = store
+                .data
+                .lock()
+                .map_err(|_| "Gagal mengunci state aplikasi".to_string())?;
+            normalize_mail_base_url(&state.mail_api_config.base_url)
+        }
+    };
+    tauri::async_runtime::spawn_blocking(move || mail_list_domains(&resolved_base))
+        .await
+        .map_err(|e| format!("Gagal memuat domain mail API: {e}"))?
+}
+
+#[tauri::command]
+async fn mail_create_inbox_cmd(
+    store: State<'_, Arc<StoreState>>,
+    username: Option<String>,
+    domain: Option<String>,
+    make_permanent: bool,
+) -> Result<CreatedInbox, String> {
+    let (base_url, api_key) = {
+        let state = store
+            .data
+            .lock()
+            .map_err(|_| "Gagal mengunci state aplikasi".to_string())?;
+        (
+            normalize_mail_base_url(&state.mail_api_config.base_url),
+            state.mail_api_config.api_key.clone(),
+        )
+    };
+    let u = username.unwrap_or_default();
+    let d = domain.unwrap_or_default();
+    tauri::async_runtime::spawn_blocking(move || {
+        mail_create_inbox(&base_url, &api_key, &u, &d, make_permanent)
+    })
+    .await
+    .map_err(|e| format!("Gagal membuat inbox baru: {e}"))?
+}
+
+#[tauri::command]
+async fn mail_check_inbox_cmd(
+    store: State<'_, Arc<StoreState>>,
+    address: String,
+) -> Result<InboxCheckResult, String> {
+    let (base_url, api_key) = {
+        let state = store
+            .data
+            .lock()
+            .map_err(|_| "Gagal mengunci state aplikasi".to_string())?;
+        (
+            normalize_mail_base_url(&state.mail_api_config.base_url),
+            state.mail_api_config.api_key.clone(),
+        )
+    };
+    tauri::async_runtime::spawn_blocking(move || {
+        mail_check_inbox_summary(&base_url, &api_key, &address)
+    })
+    .await
+    .map_err(|e| format!("Gagal memeriksa inbox: {e}"))?
+}
+
+#[tauri::command]
+fn save_forwarder_manual(
+    store: State<Arc<StoreState>>,
+    directory: String,
+    source_email: String,
+    target_email: String,
+    status: Option<String>,
+) -> Result<(), String> {
+    let dir = directory.trim();
+    let target = target_email.trim();
+    if dir.is_empty() {
+        return Err("Folder profil tidak valid".to_string());
+    }
+    let mut state = store
+        .data
+        .lock()
+        .map_err(|_| "Gagal mengunci state aplikasi".to_string())?;
+    let key = ag_status_key(dir, &source_email);
+    if target.is_empty() {
+        state.forwarders.remove(&key);
+    } else {
+        let existing = state.forwarders.get(&key).cloned().unwrap_or_default();
+        state.forwarders.insert(
+            key,
+            ForwarderRecord {
+                target_email: target.to_string(),
+                status: status
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| {
+                        if existing.status.is_empty() {
+                            "pending_confirm".to_string()
+                        } else {
+                            existing.status
+                        }
+                    }),
+                updated_at: now_unix_secs(),
+                last_otp: existing.last_otp,
+                last_link: existing.last_link,
+                share_token: existing.share_token,
+            },
+        );
+    }
+    store.save_locked(&state)?;
+    Ok(())
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+fn start_gmail_forwarder(
+    store: State<Arc<StoreState>>,
+    relay: State<Arc<ProxyRelayManager>>,
+    forwarder: State<Arc<ForwarderState>>,
+    kind: String,
+    id: String,
+    source_email: String,
+    authuser: u32,
+    target_email: String,
+    raw_credential: String,
+    save_credential: bool,
+    share_token: Option<String>,
+) -> Result<ForwarderJobSnapshot, String> {
+    let target = target_email.trim().to_string();
+    if target.is_empty() || !target.contains('@') {
+        return Err("Masukkan alamat email tujuan forward yang valid (contoh: ryandiaz@dropdeck.biz.id)".to_string());
+    }
+    let is_custom = kind == "custom";
+    let clean_raw_cred = raw_credential.trim().to_string();
+
+    let (
+        chrome_exe,
+        user_data_override,
+        real_udd,
+        custom_udds,
+        custom_user_data_dir,
+        extra_args,
+        creds,
+        mail_base_url,
+        mail_api_key,
+    ) = {
+        let mut state = store
+            .data
+            .lock()
+            .map_err(|_| "Gagal mengunci state aplikasi".to_string())?;
+        let chrome_exe = resolve_chrome_exe(&state.settings.chrome_exe_override)?;
+        let udd_override = state.settings.user_data_dir_override.clone();
+        let real_udd = resolve_user_data_dir(&udd_override)?;
+        let custom_udds: Vec<String> = state
+            .custom_profiles
+            .iter()
+            .map(|c| c.user_data_dir.clone())
+            .collect();
+        let pool_snapshot = state.proxy_config.pool.clone();
+
+        let (custom_udd, base_args, proxy_enabled, proxy_raw) = if is_custom {
+            let cp = state
+                .custom_profiles
+                .iter()
+                .find(|c| c.id == id)
+                .ok_or_else(|| "Profil custom tidak ditemukan".to_string())?;
+            (
+                cp.user_data_dir.clone(),
+                cp.extra_args.clone(),
+                cp.proxy_enabled,
+                cp.proxy_raw.clone(),
+            )
+        } else {
+            let meta = state.profiles.entry(id.clone()).or_default();
+            (
+                String::new(),
+                meta.extra_args.clone(),
+                meta.proxy_enabled,
+                meta.proxy_raw.clone(),
+            )
+        };
+
+        let mut extra_launch_args = base_args.clone();
+        if proxy_enabled {
+            let profile_key = if is_custom {
+                format!("custom::{id}")
+            } else {
+                format!("standard::{id}")
+            };
+            if is_custom {
+                let proxy_arg = resolve_profile_proxy_arg(
+                    &relay,
+                    &profile_key,
+                    true,
+                    &proxy_raw,
+                    &pool_snapshot,
+                )?;
+                extra_launch_args = combine_extra_args(&base_args, proxy_arg.as_deref());
+            } else if let Some(port) =
+                resolve_profile_relay_port(&relay, &profile_key, true, &proxy_raw, &pool_snapshot)?
+            {
+                let _ = set_profile_preferences_proxy(&real_udd, &id, port);
+                relay.mark_profile_attached(&profile_key);
+            }
+        }
+
+        let resolved_creds: Option<AutoLoginCredentials> = if !clean_raw_cred.is_empty() {
+            match parse_profile_account_input(&clean_raw_cred) {
+                ParsedAccountInput::AutoLogin(c) => {
+                    if save_credential {
+                        let key = ag_status_key(&id, &source_email);
+                        state.account_credentials.insert(
+                            key,
+                            AccountCredential {
+                                email: if !c.email.is_empty() {
+                                    c.email.clone()
+                                } else {
+                                    source_email.trim().to_string()
+                                },
+                                password: c.password.clone(),
+                                totp_secret: c.totp_secret.clone(),
+                                updated_at: now_unix_secs(),
+                            },
+                        );
+                    }
+                    Some(c)
+                }
+                _ => {
+                    return Err("Format kredensial opsional tidak valid. Gunakan: email|password|2fa (atau kosongkan)".to_string());
+                }
+            }
+        } else {
+            let key = ag_status_key(&id, &source_email);
+            let prof_key = ag_status_key(&id, "");
+            let src_lc = source_email.trim().to_lowercase();
+            let found = state
+                .account_credentials
+                .get(&key)
+                .or_else(|| state.account_credentials.get(&prof_key))
+                .or_else(|| {
+                    if src_lc.is_empty() {
+                        None
+                    } else {
+                        state
+                            .account_credentials
+                            .values()
+                            .find(|c| c.email.trim().eq_ignore_ascii_case(&src_lc))
+                    }
+                });
+            found.and_then(|c| {
+                if c.password.trim().is_empty() {
+                    None
+                } else {
+                    Some(AutoLoginCredentials {
+                        email: c.email.clone(),
+                        password: c.password.clone(),
+                        totp_secret: c.totp_secret.clone(),
+                    })
+                }
+            })
+        };
+
+        let fwd_key = ag_status_key(&id, &source_email);
+        let prev_share = state
+            .forwarders
+            .get(&fwd_key)
+            .map(|r| r.share_token.clone())
+            .unwrap_or_default();
+        let next_share = share_token
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(prev_share);
+        state.forwarders.insert(
+            fwd_key,
+            ForwarderRecord {
+                target_email: target.clone(),
+                status: "pending_confirm".to_string(),
+                updated_at: now_unix_secs(),
+                last_otp: String::new(),
+                last_link: String::new(),
+                share_token: next_share,
+            },
+        );
+        let mail_base = normalize_mail_base_url(&state.mail_api_config.base_url);
+        let mail_key = state.mail_api_config.api_key.clone();
+        store.save_locked(&state)?;
+
+        (
+            chrome_exe,
+            udd_override,
+            real_udd,
+            custom_udds,
+            custom_udd,
+            extra_launch_args,
+            resolved_creds,
+            mail_base,
+            mail_key,
+        )
+    };
+
+    forwarder.start_job(ForwarderJobParams {
+        chrome_exe,
+        user_data_override,
+        real_udd,
+        custom_udds,
+        directory: id,
+        is_custom,
+        custom_user_data_dir,
+        extra_launch_args: extra_args,
+        source_email: source_email.trim().to_string(),
+        authuser,
+        target_email: target,
+        creds,
+        mail_base_url,
+        mail_api_key,
+        share_token: String::new(),
+    })
+}
+
+#[tauri::command]
+fn get_forwarder_jobs(forwarder: State<Arc<ForwarderState>>) -> Vec<ForwarderJobSnapshot> {
+    forwarder.snapshot()
+}
+
+#[tauri::command]
+fn cancel_forwarder_job(
+    forwarder: State<Arc<ForwarderState>>,
+    job_id: String,
+) -> Vec<ForwarderJobSnapshot> {
+    forwarder.cancel_job(&job_id)
+}
+
+#[tauri::command]
+fn dismiss_forwarder_job(
+    forwarder: State<Arc<ForwarderState>>,
+    job_id: String,
+) -> Vec<ForwarderJobSnapshot> {
+    forwarder.dismiss_job(&job_id)
+}
+
+#[tauri::command]
 fn delete_chrome_profile(store: State<Arc<StoreState>>, directory: String) -> Result<(), String> {
     let dir_clean = directory.trim().to_string();
     let user_data_dir = {
@@ -1787,6 +2247,12 @@ fn delete_chrome_profile(store: State<Arc<StoreState>>, directory: String) -> Re
         .retain(|k, _| !k.starts_with(&prefix));
     state
         .account_plans
+        .retain(|k, _| !k.starts_with(&prefix));
+    state
+        .account_credentials
+        .retain(|k, _| !k.starts_with(&prefix));
+    state
+        .forwarders
         .retain(|k, _| !k.starts_with(&prefix));
     store.save_locked(&state)?;
     Ok(())
@@ -2144,10 +2610,12 @@ pub fn run() {
             }
             let scanner = ScannerState::start(app.handle().clone(), Arc::clone(&store));
             let auto_login = AutoLoginState::new(app.handle().clone());
+            let forwarder = ForwarderState::new(app.handle().clone(), Arc::clone(&store));
             let relay = ProxyRelayManager::new();
             app.manage(store);
             app.manage(scanner);
             app.manage(auto_login);
+            app.manage(forwarder);
             app.manage(relay);
             Ok(())
         })
@@ -2179,6 +2647,16 @@ pub fn run() {
             get_auto_login_jobs,
             cancel_auto_login_job,
             dismiss_auto_login_job,
+            save_mail_api_config,
+            save_account_credential,
+            mail_list_domains_cmd,
+            mail_create_inbox_cmd,
+            mail_check_inbox_cmd,
+            save_forwarder_manual,
+            start_gmail_forwarder,
+            get_forwarder_jobs,
+            cancel_forwarder_job,
+            dismiss_forwarder_job,
             update_settings,
             open_profile_folder,
             check_for_updates,

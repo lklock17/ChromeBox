@@ -199,6 +199,78 @@ impl Default for AppSettings {
     }
 }
 
+fn default_mail_api_base() -> String {
+    "https://mail.devcurl.me".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountCredential {
+    #[serde(default)]
+    pub email: String,
+    #[serde(default)]
+    pub password: String,
+    #[serde(default)]
+    pub totp_secret: String,
+    #[serde(default)]
+    pub updated_at: u64,
+}
+
+impl AccountCredential {
+    pub fn format_pipe(&self) -> String {
+        let e = self.email.trim();
+        let p = self.password.trim();
+        let t = self.totp_secret.trim();
+        if e.is_empty() && p.is_empty() {
+            return String::new();
+        }
+        if !t.is_empty() {
+            format!("{e}|{p}|{t}")
+        } else {
+            format!("{e}|{p}")
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ForwarderRecord {
+    #[serde(default)]
+    pub target_email: String,
+    /// "configured" | "pending_confirm" | "failed"
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub updated_at: u64,
+    #[serde(default)]
+    pub last_otp: String,
+    #[serde(default)]
+    pub last_link: String,
+    #[serde(default)]
+    pub share_token: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MailApiConfig {
+    #[serde(default = "default_mail_api_base")]
+    pub base_url: String,
+    #[serde(default)]
+    pub api_key: String,
+    #[serde(default)]
+    pub default_target_email: String,
+}
+
+impl Default for MailApiConfig {
+    fn default() -> Self {
+        Self {
+            base_url: default_mail_api_base(),
+            api_key: String::new(),
+            default_target_email: String::new(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct PanelState {
@@ -214,6 +286,12 @@ pub struct PanelState {
     pub ag_statuses: HashMap<String, AgStatusRecord>,
     #[serde(default)]
     pub account_plans: HashMap<String, String>,
+    #[serde(default)]
+    pub account_credentials: HashMap<String, AccountCredential>,
+    #[serde(default)]
+    pub forwarders: HashMap<String, ForwarderRecord>,
+    #[serde(default)]
+    pub mail_api_config: MailApiConfig,
     #[serde(default)]
     pub proxy_config: ProxyConfig,
 }
