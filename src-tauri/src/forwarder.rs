@@ -5,7 +5,6 @@ use crate::auto_login::AutoLoginCredentials;
 use crate::chrome::{find_existing_custom_profile_hwnd, find_existing_standard_profile_hwnd};
 use crate::chrome::{spawn_custom_profile, spawn_standard_profile};
 use crate::logger::AppLogger;
-use crate::scanner::percent_encode_query;
 use crate::store::{ag_status_key, ForwarderRecord, StoreState};
 use serde::Serialize;
 use serde_json::Value;
@@ -369,6 +368,25 @@ pub fn mail_create_inbox(
     })
 }
 
+pub fn encode_inbox_address_path(addr: &str) -> String {
+    let mut out = String::with_capacity(addr.len() + 8);
+    for b in addr.bytes() {
+        match b {
+            b'A'..=b'Z'
+            | b'a'..=b'z'
+            | b'0'..=b'9'
+            | b'-'
+            | b'_'
+            | b'.'
+            | b'~'
+            | b'+'
+            | b'@' => out.push(b as char),
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
 pub fn mail_fetch_messages(
     base_url: &str,
     api_key: &str,
@@ -383,7 +401,7 @@ pub fn mail_fetch_messages(
     let capped = limit.clamp(1, 50);
     let url = format!(
         "{base}/api/public/v1/inboxes/{}?limit={capped}",
-        percent_encode_query(addr)
+        encode_inbox_address_path(addr)
     );
     let (status, body) = curl_http_request("GET", &url, api_key, None, 15)?;
     if status == 404 || status == 410 {
@@ -850,19 +868,37 @@ fn find_new_confirm_message(
     base_url: &str,
     api_key: &str,
     target_email: &str,
+    source_email: &str,
     baseline_ids: &HashSet<String>,
-) -> Option<GmailForwardConfirm> {
-    let msgs = mail_fetch_messages(base_url, api_key, target_email, 12).ok()?;
-    // Prefer messages not present in baseline snapshot
-    for msg in &msgs {
-        if !msg.id.is_empty() && baseline_ids.contains(&msg.id) {
-            continue;
-        }
-        if let Some(confirm) = extract_gmail_forwarding_confirmation(msg) {
-            return Some(confirm);
+) -> Result<Option<GmailForwardConfirm>, String> {
+    let msgs = mail_fetch_messages(base_url, api_key, target_email, 12)?;
+    let source_email_lc = source_email.trim().to_lowercase();
+    let new_msgs: Vec<&MailMessage> = msgs
+        .iter()
+        .filter(|msg| msg.id.is_empty() || !baseline_ids.contains(&msg.id))
+        .collect();
+
+    // Pass 1: prefer confirmation message explicitly referencing source_email (for shared inboxes)
+    if !source_email_lc.is_empty() {
+        for msg in &new_msgs {
+            let mentions_source = msg.subject.to_lowercase().contains(&source_email_lc)
+                || msg.text.to_lowercase().contains(&source_email_lc)
+                || msg.html.to_lowercase().contains(&source_email_lc);
+            if mentions_source {
+                if let Some(confirm) = extract_gmail_forwarding_confirmation(msg) {
+                    return Ok(Some(confirm));
+                }
+            }
         }
     }
-    None
+
+    // Pass 2: fallback to any new Gmail forwarding confirmation message
+    for msg in &new_msgs {
+        if let Some(confirm) = extract_gmail_forwarding_confirmation(msg) {
+            return Ok(Some(confirm));
+        }
+    }
+    Ok(None)
 }
 
 #[cfg(windows)]
@@ -878,8 +914,9 @@ mod win_forwarder {
         VariantClear, VARIANT, VARIANT_0, VARIANT_0_0, VARIANT_0_0_0, VT_I4,
     };
     use windows::Win32::UI::Accessibility::{
-        CUIAutomation, ExpandCollapseState_Collapsed, IUIAutomation, IUIAutomationCondition,
-        IUIAutomationElement, IUIAutomationExpandCollapsePattern, IUIAutomationInvokePattern,
+        CUIAutomation, ExpandCollapseState_Collapsed, ExpandCollapseState_Expanded,
+        IUIAutomation, IUIAutomationCondition, IUIAutomationElement,
+        IUIAutomationExpandCollapsePattern, IUIAutomationInvokePattern,
         IUIAutomationLegacyIAccessiblePattern, IUIAutomationSelectionItemPattern,
         IUIAutomationValuePattern, TreeScope_Descendants, UIA_ButtonControlTypeId,
         UIA_ComboBoxControlTypeId, UIA_ControlTypePropertyId, UIA_DocumentControlTypeId,
@@ -1148,6 +1185,165 @@ mod win_forwarder {
                 if needles_lc.iter().any(|&n| nm.contains(n)) && background_click_el(&el) {
                     return true;
                 }
+            }
+        }
+        false
+    }
+
+    unsafe fn handle_vf_confirm_page(
+        root: &IUIAutomationElement,
+        conds: &FwdUiaConds,
+        cur_url: &str,
+        page_text: &str,
+    ) -> Option<bool> {
+        let is_vf_page = cur_url.contains("vf-")
+            || cur_url.contains("mail-settings.google.com")
+            || page_text.contains("please confirm forwarding")
+            || page_text.contains("harap konfirmasi penerusan")
+            || page_text.contains("konfirmasi penerusan")
+            || page_text.contains("confirmation success")
+            || page_text.contains("may now forward mail")
+            || page_text.contains("konfirmasi berhasil")
+            || page_text.contains("sekarang dapat meneruskan email");
+        if !is_vf_page {
+            return None;
+        }
+        let already_confirmed = page_text.contains("confirmation success")
+            || page_text.contains("may now forward mail")
+            || page_text.contains("konfirmasi berhasil")
+            || page_text.contains("sekarang dapat meneruskan email");
+        if already_confirmed {
+            return Some(true);
+        }
+        let clicked = background_click_button(root, conds, &["confirm", "konfirmasi"])
+            || background_click_contains(root, conds, &["confirm", "konfirmasi"]);
+        Some(clicked)
+    }
+
+    unsafe fn select_list_item_exact(
+        scope: &IUIAutomationElement,
+        conds: &FwdUiaConds,
+        target_email_lc: &str,
+    ) -> bool {
+        let Ok(items) = scope.FindAll(TreeScope_Descendants, &conds.list_item) else {
+            return false;
+        };
+        let Ok(cnt) = items.Length() else {
+            return false;
+        };
+        for i in 0..cnt.min(100) {
+            let Ok(item) = items.GetElement(i) else {
+                continue;
+            };
+            let nm = item
+                .CurrentName()
+                .map(|b| norm(b.to_string().trim()))
+                .unwrap_or_default();
+            if nm.is_empty() || nm.starts_with("remove ") || nm.starts_with("hapus ") {
+                continue;
+            }
+            if nm == target_email_lc {
+                if let Ok(sel) = item
+                    .GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(
+                        UIA_SelectionItemPatternId,
+                    )
+                {
+                    if sel.Select().is_ok() {
+                        return true;
+                    }
+                }
+                if background_click_el(&item) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// 100% Zero-Mouse ComboBox selector for Gmail's forwarding target dropdown.
+    /// Explicitly excludes "Remove <email>" / "Hapus <email>" entries.
+    unsafe fn select_forward_target_dropdown(
+        root: &IUIAutomationElement,
+        conds: &FwdUiaConds,
+        target_email_lc: &str,
+    ) -> bool {
+        if target_email_lc.is_empty() {
+            return false;
+        }
+        let Ok(combos) = root.FindAll(TreeScope_Descendants, &conds.combo_box) else {
+            return false;
+        };
+        let Ok(cnt) = combos.Length() else {
+            return false;
+        };
+        for i in 0..cnt.min(30) {
+            let Ok(cb) = combos.GetElement(i) else {
+                continue;
+            };
+            if !cb.CurrentIsEnabled().map(|b| b.as_bool()).unwrap_or(false) {
+                continue;
+            }
+            let cur_val = cb
+                .GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+                .ok()
+                .and_then(|vp| vp.CurrentValue().ok())
+                .map(|b| norm(b.to_string().trim()))
+                .unwrap_or_default();
+            let mut has_target_item = false;
+            if let Ok(items) = cb.FindAll(TreeScope_Descendants, &conds.list_item) {
+                if let Ok(icnt) = items.Length() {
+                    for j in 0..icnt.min(100) {
+                        if let Ok(it) = items.GetElement(j) {
+                            let nm = it
+                                .CurrentName()
+                                .map(|b| norm(b.to_string().trim()))
+                                .unwrap_or_default();
+                            if nm == target_email_lc {
+                                has_target_item = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            if !cur_val.contains('@') && !has_target_item {
+                continue;
+            }
+            if cur_val == target_email_lc {
+                return true;
+            }
+            if select_list_item_exact(&cb, conds, target_email_lc) {
+                return true;
+            }
+            let ec_opt = cb
+                .GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(
+                    UIA_ExpandCollapsePatternId,
+                )
+                .ok();
+            let mut expanded_here = false;
+            if let Some(ref ec) = ec_opt {
+                if matches!(ec.CurrentExpandCollapseState(), Ok(s) if s == ExpandCollapseState_Collapsed)
+                {
+                    if ec.Expand().is_ok() {
+                        expanded_here = true;
+                        thread::sleep(Duration::from_millis(250));
+                    }
+                }
+            }
+            let mut selected = select_list_item_exact(&cb, conds, target_email_lc);
+            if !selected {
+                selected = select_list_item_exact(root, conds, target_email_lc);
+            }
+            if expanded_here {
+                if let Some(ref ec) = ec_opt {
+                    if matches!(ec.CurrentExpandCollapseState(), Ok(s) if s == ExpandCollapseState_Expanded)
+                    {
+                        let _ = ec.Collapse();
+                    }
+                }
+            }
+            if selected {
+                return true;
             }
         }
         false
@@ -1985,9 +2181,9 @@ mod win_forwarder {
         let mut entered_code = false;
         let mut navigated_confirm_link = false;
         let mut selected_forward_radio = false;
+        let mut selected_target_dropdown = false;
         let mut last_poll = Instant::now() - Duration::from_secs(10);
         let mut last_diag = Instant::now() - Duration::from_secs(12);
-        let mut waiting_otp_since: Option<Instant> = None;
         let mut last_otp = String::new();
         let mut last_link = String::new();
         let mut last_totp_at = Instant::now() - Duration::from_secs(20);
@@ -2036,7 +2232,6 @@ mod win_forwarder {
             if entered_target_email && !clicked_proceed_popup {
                 if unsafe { try_click_confirm_popup(&uia, &conds, &target_email_lc) } {
                     clicked_proceed_popup = true;
-                    waiting_otp_since = Some(Instant::now());
                     mgr.update_job(
                         &job_id,
                         "waiting_otp",
@@ -2080,23 +2275,54 @@ mod win_forwarder {
                 continue;
             }
 
-            // 2. Verification link confirmation page
-            if navigated_confirm_link
-                && (cur_url.contains("vf-") || page_text.contains("please confirm forwarding"))
-            {
-                if unsafe { background_click_button(root, &conds, &["confirm", "konfirmasi"]) } {
+            // 2. Verification link confirmation page (current window or another Chrome window)
+            if navigated_confirm_link {
+                let mut vf_status =
+                    unsafe { handle_vf_confirm_page(root, &conds, &cur_url, &page_text) };
+                if vf_status.is_none() {
+                    for (wh, _) in enum_chrome_hwnds() {
+                        if wh == target_hwnd {
+                            continue;
+                        }
+                        let Ok(other_win) = (unsafe {
+                            uia.ElementFromHandle(HWND(wh as *mut core::ffi::c_void))
+                        }) else {
+                            continue;
+                        };
+                        let Some((other_doc, other_raw_url)) =
+                            (unsafe { find_best_doc(&other_win, &conds) })
+                        else {
+                            continue;
+                        };
+                        let other_url =
+                            unsafe { read_url(&other_win, &other_raw_url, &conds) }.to_lowercase();
+                        if !other_url.contains("mail-settings.google.com")
+                            && !other_url.contains("vf-")
+                        {
+                            continue;
+                        }
+                        let other_text = unsafe { read_root_text(&other_doc, &conds) };
+                        vf_status = unsafe {
+                            handle_vf_confirm_page(&other_doc, &conds, &other_url, &other_text)
+                        };
+                        if vf_status.is_some() {
+                            break;
+                        }
+                    }
+                }
+                if vf_status == Some(true) {
                     mgr.update_job(
                         &job_id,
                         "running",
                         "Link konfirmasi disetujui — kembali ke Gmail...",
                     );
-                    thread::sleep(Duration::from_millis(1800));
+                    thread::sleep(Duration::from_millis(2000));
                     clicked_gear = false;
                     clicked_see_all = false;
                     clicked_fwd_tab = false;
-                    let _ = spawn_profile_url(&params, &inbox_url);
                     navigated_confirm_link = false;
                     entered_code = true;
+                    let _ = spawn_profile_url(&params, &inbox_url);
                     thread::sleep(Duration::from_millis(3200));
                     continue;
                 }
@@ -2109,7 +2335,6 @@ mod win_forwarder {
                 && unsafe { background_click_button(root, &conds, &["ok", "oke"]) }
             {
                 clicked_proceed_popup = true;
-                waiting_otp_since.get_or_insert_with(Instant::now);
                 mgr.update_job(
                     &job_id,
                     "waiting_otp",
@@ -2121,7 +2346,7 @@ mod win_forwarder {
 
             // 4.5. Golden flow zero-mouse: #inbox -> Expand Gear "Settings" -> Invoke "See all settings" -> Select tab "Forwarding and POP/IMAP"
             if cur_url.contains("mail.google.com") && !navigated_confirm_link {
-                if !cur_url.contains("#settings") && !entered_target_email {
+                if !cur_url.contains("#settings") && (!entered_target_email || entered_code) {
                     if unsafe {
                         background_click_button(
                             root,
@@ -2201,7 +2426,6 @@ mod win_forwarder {
                     }
                     if unsafe { background_click_button(root, &conds, &["next", "berikutnya"]) } {
                         entered_target_email = true;
-                        waiting_otp_since = Some(Instant::now());
                         mgr.update_job(
                             &job_id,
                             "running",
@@ -2222,7 +2446,6 @@ mod win_forwarder {
                 && unsafe { background_click_button(root, &conds, &["proceed", "lanjutkan"]) }
             {
                 clicked_proceed_popup = true;
-                waiting_otp_since = Some(Instant::now());
                 mgr.update_job(
                     &job_id,
                     "waiting_otp",
@@ -2237,35 +2460,56 @@ mod win_forwarder {
                 || page_text.contains("kode konfirmasi")
                 || page_text.contains("verify")
                 || page_text.contains("verifikasi");
-            if (clicked_proceed_popup || (entered_target_email && has_code_box)) && !entered_code {
+            if (clicked_proceed_popup || (entered_target_email && has_code_box))
+                && !entered_code
+                && !navigated_confirm_link
+            {
                 if (last_otp.is_empty() && last_link.is_empty())
                     && last_poll.elapsed() >= Duration::from_millis(2500)
                 {
                     last_poll = Instant::now();
-                    if let Some(confirm) = find_new_confirm_message(
+                    match find_new_confirm_message(
                         &params.mail_base_url,
                         &params.mail_api_key,
                         &params.target_email,
+                        &params.source_email,
                         &baseline_ids,
                     ) {
-                        last_otp = confirm.code.clone();
-                        last_link = confirm.link.clone();
-                        mgr.update_job_verification(&job_id, &last_otp, &last_link);
-                        mgr.persist_forwarder_result(
-                            &params.directory,
-                            &params.source_email,
-                            &params.target_email,
-                            "pending_confirm",
-                            &last_otp,
-                            &last_link,
-                            &params.share_token,
-                        );
-                        let msg = if !last_otp.is_empty() {
-                            format!("OTP diterima: {last_otp} — memasukkan ke Gmail...")
-                        } else {
-                            "Link konfirmasi diterima — membuka link verifikasi...".to_string()
-                        };
-                        mgr.update_job(&job_id, "running", msg);
+                        Ok(Some(confirm)) => {
+                            last_otp = confirm.code.clone();
+                            last_link = confirm.link.clone();
+                            mgr.logger.info(
+                                "forwarder",
+                                format!(
+                                    "[{job_id}] Konfirmasi ditemukan: otp={} link={}",
+                                    if last_otp.is_empty() { "(kosong)" } else { &last_otp },
+                                    if last_link.is_empty() { "(kosong)" } else { "ada" }
+                                ),
+                            );
+                            mgr.update_job_verification(&job_id, &last_otp, &last_link);
+                            mgr.persist_forwarder_result(
+                                &params.directory,
+                                &params.source_email,
+                                &params.target_email,
+                                "pending_confirm",
+                                &last_otp,
+                                &last_link,
+                                &params.share_token,
+                            );
+                            let msg = if !last_otp.is_empty() {
+                                format!("OTP diterima: {last_otp} — memasukkan ke Gmail...")
+                            } else {
+                                "Link konfirmasi diterima — membuka link verifikasi...".to_string()
+                            };
+                            mgr.update_job(&job_id, "running", msg);
+                        }
+                        Ok(None) => {}
+                        Err(e) => {
+                            mgr.logger.warn(
+                                "forwarder",
+                                format!("[{job_id}] Gagal poll inbox {}: {e}", params.target_email),
+                            );
+                        }
                     }
                 }
 
@@ -2301,13 +2545,14 @@ mod win_forwarder {
                     }
                 }
 
-                let waited_secs = waiting_otp_since
-                    .map(|t| t.elapsed().as_secs())
-                    .unwrap_or(0);
-                if !last_link.is_empty() && last_otp.is_empty() && waited_secs >= 8 {
+                if !last_link.is_empty() && last_otp.is_empty() {
                     if spawn_profile_url(&params, &last_link).is_ok() {
                         navigated_confirm_link = true;
-                        mgr.update_job(&job_id, "running", "Membuka link verifikasi forwarding...");
+                        mgr.update_job(
+                            &job_id,
+                            "running",
+                            "Membuka link verifikasi forwarding (tanpa mouse)...",
+                        );
                         thread::sleep(Duration::from_millis(2600));
                         continue;
                     }
@@ -2389,7 +2634,7 @@ mod win_forwarder {
                 || page_text.contains("nonaktifkan penerusan");
             if cur_url.contains("#settings/fwdandpop")
                 && !is_add_dialog
-                && !has_code_box
+                && (!has_code_box || entered_code)
                 && !has_inline_glitch_edit
                 && has_fwd_radio
                 && (entered_code || (has_target_on_page && !clicked_add_btn))
@@ -2407,6 +2652,20 @@ mod win_forwarder {
                             );
                             thread::sleep(Duration::from_millis(600));
                         }
+                    }
+                }
+                if selected_forward_radio && !selected_target_dropdown {
+                    if unsafe { select_forward_target_dropdown(root, &conds, &target_email_lc) } {
+                        selected_target_dropdown = true;
+                        mgr.update_job(
+                            &job_id,
+                            "running",
+                            format!("Memilih alamat tujuan {} di dropdown (tanpa mouse)...", params.target_email),
+                        );
+                        thread::sleep(Duration::from_millis(400));
+                    } else {
+                        // Single-address accounts may not render a <select> dropdown
+                        selected_target_dropdown = true;
                     }
                 }
                 if selected_forward_radio {
@@ -2587,28 +2846,38 @@ fn run_forwarder_worker(
         if mgr.is_cancelled(&job_id) {
             return;
         }
-        if let Some(confirm) = find_new_confirm_message(
+        match find_new_confirm_message(
             &params.mail_base_url,
             &params.mail_api_key,
             &params.target_email,
+            &params.source_email,
             &baseline_ids,
         ) {
-            mgr.update_job_verification(&job_id, &confirm.code, &confirm.link);
-            mgr.persist_forwarder_result(
-                &params.directory,
-                &params.source_email,
-                &params.target_email,
-                "pending_confirm",
-                &confirm.code,
-                &confirm.link,
-                &params.share_token,
-            );
-            mgr.update_job(
-                &job_id,
-                "waiting_manual",
-                "OTP / link diterima! Klik Salin OTP atau Buka Link lalu klik Simpan Perubahan di Gmail.",
-            );
-            return;
+            Ok(Some(confirm)) => {
+                mgr.update_job_verification(&job_id, &confirm.code, &confirm.link);
+                mgr.persist_forwarder_result(
+                    &params.directory,
+                    &params.source_email,
+                    &params.target_email,
+                    "pending_confirm",
+                    &confirm.code,
+                    &confirm.link,
+                    &params.share_token,
+                );
+                mgr.update_job(
+                    &job_id,
+                    "waiting_manual",
+                    "OTP / link diterima! Klik Salin OTP atau Buka Link lalu klik Simpan Perubahan di Gmail.",
+                );
+                return;
+            }
+            Ok(None) => {}
+            Err(e) => {
+                mgr.logger.warn(
+                    "forwarder",
+                    format!("[{job_id}] Gagal poll inbox {}: {e}", params.target_email),
+                );
+            }
         }
         thread::sleep(Duration::from_millis(2500));
     }
@@ -2681,6 +2950,46 @@ mod tests {
         assert_eq!(msgs[0].otp, "555666777");
         let parsed = extract_gmail_forwarding_confirmation(&msgs[0]).expect("should match");
         assert_eq!(parsed.code, "555666777");
+    }
+
+    #[test]
+    fn test_encode_inbox_address_path_preserves_at() {
+        assert_eq!(
+            encode_inbox_address_path("ryandiaz@dropdeck.biz.id"),
+            "ryandiaz@dropdeck.biz.id"
+        );
+        assert_eq!(
+            encode_inbox_address_path("user+tag@example.com"),
+            "user+tag@example.com"
+        );
+        assert_eq!(
+            encode_inbox_address_path("a b?c#d%e@example.com"),
+            "a%20b%3Fc%23d%25e@example.com"
+        );
+    }
+
+    #[test]
+    fn test_extract_gmail_forwarding_link_only_real_format() {
+        let vf_url = "https://mail-settings.google.com/mail/vf-%5BANGjdJ8iuIegHwCTZ4T_FUbYvbnBWaHmnbZHzzk24yQEI2mBuGK4ycQDVBvygZKYC4FmPyQ02SdRLlx4q5jvbpI9IhUmE6d5R9o_F8iv6g%5D-eDNqn_RD5T04AKB13shrrTf5Cyw";
+        let uf_url = "https://mail-settings.google.com/mail/uf-%5BANGjdJ9JcWwLTaMNS031sGNZ5utdbNQ0yI3KHFq2ReEbeaL7ixo6MF12uqwLwzmddRuIZ-l8BTGcaFxeF6AQ5-9udzqFDY9dXuNajBkLSA%5D-eDNqn_RD5T04AKB13shrrTf5Cyw";
+        let msg = MailMessage {
+            id: "a1f90eb1-1a8d-4480-baff-5529dda52833".to_string(),
+            from_address: "forwarding-noreply@google.com".to_string(),
+            from_name: "Gmail Team".to_string(),
+            subject: "(Gmail Forwarding Confirmation - Receive Mail from oh293919@gmail.com".to_string(),
+            otp: String::new(),
+            verification_link: String::new(),
+            links: Vec::new(),
+            text: format!(
+                "oh293919@gmail.com has requested to automatically forward mail to your email\r\naddress ryandiaz@dropdeck.biz.id.\r\n\r\nTo allow oh293919@gmail.com to automatically forward mail to your address,\r\nplease click the link below to confirm the request:\r\n\r\n{vf_url}\r\n\r\nIf you accidentally clicked the link, click this link to cancel this verification:\r\n{uf_url}\r\n"
+            ),
+            html: String::new(),
+            received_at: "2026-12-20T16:22:57.303Z".to_string(),
+        };
+        let res = extract_gmail_forwarding_confirmation(&msg).expect("should parse link-only email");
+        assert!(res.code.is_empty(), "expected empty OTP code for link-only email");
+        assert_eq!(res.link, vf_url);
+        assert!(!res.link.contains("/uf-"));
     }
 
     #[cfg(windows)]
