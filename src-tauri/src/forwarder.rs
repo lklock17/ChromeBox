@@ -1247,6 +1247,7 @@ mod win_forwarder {
         let hwnd_win = HWND(hwnd as *mut core::ffi::c_void);
         let _ = ShowWindow(hwnd_win, SW_RESTORE);
         let _ = SetForegroundWindow(hwnd_win);
+        thread::sleep(Duration::from_millis(160));
         click_center(el);
         let _ = el.SetFocus();
         thread::sleep(Duration::from_millis(90));
@@ -1521,6 +1522,7 @@ mod win_forwarder {
                     let hwnd_win = HWND(hwnd as *mut core::ffi::c_void);
                     let _ = ShowWindow(hwnd_win, SW_RESTORE);
                     let _ = SetForegroundWindow(hwnd_win);
+                    thread::sleep(Duration::from_millis(160));
                     click_center(&el);
                     return true;
                 }
@@ -1589,6 +1591,9 @@ mod win_forwarder {
     ) -> Option<IUIAutomationElement> {
         let radios = root.FindAll(TreeScope_Descendants, &conds.radio).ok()?;
         let cnt = radios.Length().ok()?;
+
+        // Pass 1: named radio match
+        let mut disable_rect: Option<RECT> = None;
         for i in 0..cnt.min(50) {
             let Ok(el) = radios.GetElement(i) else {
                 continue;
@@ -1603,7 +1608,47 @@ mod win_forwarder {
             {
                 return Some(el);
             }
+            if disable_rect.is_none()
+                && (nm.contains("disable forwarding") || nm.contains("nonaktifkan penerusan"))
+            {
+                disable_rect = el.CurrentBoundingRectangle().ok();
+            }
         }
+
+        // Pass 2: unnamed Gmail radio directly below "Disable forwarding" (e.g., id=":2o" with name="")
+        if let Some(dis_rect) = disable_rect {
+            let mut best: Option<(i32, IUIAutomationElement)> = None;
+            for i in 0..cnt.min(50) {
+                let Ok(el) = radios.GetElement(i) else {
+                    continue;
+                };
+                let nm = el
+                    .CurrentName()
+                    .map(|b| norm(&b.to_string()))
+                    .unwrap_or_default();
+                if nm.contains("pop")
+                    || nm.contains("imap")
+                    || nm.contains("disable")
+                    || nm.contains("nonaktif")
+                {
+                    continue;
+                }
+                let Ok(r) = el.CurrentBoundingRectangle() else {
+                    continue;
+                };
+                let dy = r.top - dis_rect.top;
+                let dx = (r.left - dis_rect.left).abs();
+                if (8..=65).contains(&dy) && dx <= 35 {
+                    if best.as_ref().map(|(d, _)| dy < *d).unwrap_or(true) {
+                        best = Some((dy, el));
+                    }
+                }
+            }
+            if let Some((_, el)) = best {
+                return Some(el);
+            }
+        }
+
         None
     }
 
@@ -1668,15 +1713,22 @@ mod win_forwarder {
             el.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId)
         {
             if sel.Select().is_ok() {
-                return true;
+                thread::sleep(Duration::from_millis(120));
+                if is_radio_selected(el) {
+                    return true;
+                }
             }
         }
         if invoke_el(el) {
-            return true;
+            thread::sleep(Duration::from_millis(120));
+            if is_radio_selected(el) {
+                return true;
+            }
         }
         let hwnd_win = HWND(hwnd as *mut core::ffi::c_void);
         let _ = ShowWindow(hwnd_win, SW_RESTORE);
         let _ = SetForegroundWindow(hwnd_win);
+        thread::sleep(Duration::from_millis(160));
         click_center(el);
         true
     }
@@ -2119,7 +2171,7 @@ mod win_forwarder {
                 || page_text.contains("kode konfirmasi")
                 || page_text.contains("verify")
                 || page_text.contains("verifikasi");
-            if (clicked_proceed_popup || (entered_target_email && has_code_box)) && !entered_code {
+            if (clicked_proceed_popup || inline_submitted || (entered_target_email && has_code_box)) && !entered_code {
                 if (last_otp.is_empty() && last_link.is_empty())
                     && last_poll.elapsed() >= Duration::from_millis(2500)
                 {
@@ -2238,6 +2290,22 @@ mod win_forwarder {
                                 send_single_vk(VK_TAB);
                                 thread::sleep(Duration::from_millis(300));
                             }
+                            let readback_val = unsafe {
+                                inline_ed
+                                    .GetCurrentPatternAs::<IUIAutomationValuePattern>(
+                                        UIA_ValuePatternId,
+                                    )
+                                    .ok()
+                                    .and_then(|vp| vp.CurrentValue().ok())
+                                    .map(|b| b.to_string().trim().to_string())
+                                    .unwrap_or_default()
+                            };
+                            mgr.logger.info(
+                                "forwarder",
+                                format!(
+                                    "[{job_id}] Readback kotak inline sebelum Save: '{readback_val}'"
+                                ),
+                            );
                             if !unsafe { is_radio_selected(&inline_radio) } {
                                 let _ = unsafe { select_radio_el(target_hwnd, &inline_radio) };
                                 thread::sleep(Duration::from_millis(300));
@@ -2276,15 +2344,27 @@ mod win_forwarder {
                                 );
                             }
                         } else {
-                            if page_text.contains("invalid email")
+                            if page_text.contains("invalid forwarding address")
+                                || page_text.contains("alamat penerusan tidak valid")
+                                || page_text.contains("your preferences have not been saved")
+                                || page_text.contains("preferensi anda belum disimpan")
+                                || page_text.contains("invalid email")
                                 || page_text.contains("alamat email tidak valid")
                                 || page_text.contains("cannot forward")
                                 || page_text.contains("tidak dapat meneruskan")
                             {
+                                let _ = unsafe {
+                                    click_exact_with_fallback(
+                                        target_hwnd,
+                                        root,
+                                        &conds,
+                                        &["ok", "oke"],
+                                    )
+                                };
                                 mgr.update_job(
                                     &job_id,
                                     "failed",
-                                    "Gmail menolak alamat email tujuan (tidak valid / dibatasi policy).",
+                                    "Gmail menolak: 'Invalid forwarding address'. Akun ini memakai mode inline lama tanpa tombol 'Add a forwarding address' — pastikan alamat tujuan diizinkan/terverifikasi atau coba pakai filter/akun Gmail dengan tombol 'Add a forwarding address'.",
                                 );
                                 return;
                             }
@@ -2333,7 +2413,9 @@ mod win_forwarder {
             let has_target_on_page =
                 !target_email_lc.is_empty() && page_text.contains(&target_email_lc);
             let has_fwd_radio = page_text.contains("forward a copy of incoming mail")
-                || page_text.contains("teruskan salinan email masuk");
+                || page_text.contains("teruskan salinan email masuk")
+                || page_text.contains("disable forwarding")
+                || page_text.contains("nonaktifkan penerusan");
             if has_target_on_page && has_fwd_radio && !is_add_dialog {
                 if !selected_forward_radio {
                     if unsafe {
@@ -2610,5 +2692,164 @@ mod tests {
         assert_eq!(msgs[0].otp, "555666777");
         let parsed = extract_gmail_forwarding_confirmation(&msgs[0]).expect("should match");
         assert_eq!(parsed.code, "555666777");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore]
+    fn test_live_gmail_fwd_uia_finder() {
+        use windows::core::BOOL;
+        use windows::Win32::Foundation::{HWND, LPARAM};
+        use windows::Win32::System::Com::{
+            CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
+        };
+        use windows::Win32::UI::Accessibility::{
+            CUIAutomation, IUIAutomation, IUIAutomationValuePattern, TreeScope_Descendants,
+            UIA_ButtonControlTypeId, UIA_ControlTypePropertyId, UIA_DocumentControlTypeId,
+            UIA_EditControlTypeId, UIA_RadioButtonControlTypeId, UIA_ValuePatternId,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::{
+            EnumWindows, GetClassNameW, GetWindowTextW, IsWindowVisible,
+        };
+
+        unsafe extern "system" fn cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+            if !IsWindowVisible(hwnd).as_bool() {
+                return BOOL(1);
+            }
+            let mut cls = [0u16; 64];
+            let clen = GetClassNameW(hwnd, &mut cls);
+            if clen <= 0 || String::from_utf16_lossy(&cls[..clen as usize]) != "Chrome_WidgetWin_1" {
+                return BOOL(1);
+            }
+            let mut title = [0u16; 256];
+            let tlen = GetWindowTextW(hwnd, &mut title);
+            let t = if tlen > 0 {
+                String::from_utf16_lossy(&title[..tlen as usize])
+            } else {
+                String::new()
+            };
+            let out = &mut *(lparam.0 as *mut Vec<(isize, String)>);
+            out.push((hwnd.0 as isize, t));
+            BOOL(1)
+        }
+
+        let mut wins: Vec<(isize, String)> = Vec::new();
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let _ = EnumWindows(Some(cb), LPARAM(&mut wins as *mut _ as isize));
+        }
+
+        let uia = unsafe {
+            CoCreateInstance::<_, IUIAutomation>(&CUIAutomation, None, CLSCTX_INPROC_SERVER)
+        }
+        .expect("UIA init");
+        let conds = unsafe {
+            let v_doc = windows::Win32::System::Variant::VARIANT::from(UIA_DocumentControlTypeId.0);
+            let v_edit = windows::Win32::System::Variant::VARIANT::from(UIA_EditControlTypeId.0);
+            let v_btn = windows::Win32::System::Variant::VARIANT::from(UIA_ButtonControlTypeId.0);
+            let v_radio = windows::Win32::System::Variant::VARIANT::from(UIA_RadioButtonControlTypeId.0);
+            (
+                uia.CreatePropertyCondition(UIA_ControlTypePropertyId, &v_doc).unwrap(),
+                uia.CreatePropertyCondition(UIA_ControlTypePropertyId, &v_edit).unwrap(),
+                uia.CreatePropertyCondition(UIA_ControlTypePropertyId, &v_btn).unwrap(),
+                uia.CreatePropertyCondition(UIA_ControlTypePropertyId, &v_radio).unwrap(),
+            )
+        };
+        let mut found_gmail = false;
+        for (h, t) in wins {
+            if !t.to_lowercase().contains("gmail") || !t.to_lowercase().contains("google chrome") {
+                continue;
+            }
+            let Ok(win) = (unsafe { uia.ElementFromHandle(HWND(h as *mut _)) }) else {
+                continue;
+            };
+            let Ok(docs) = (unsafe { win.FindAll(TreeScope_Descendants, &conds.0) }) else {
+                continue;
+            };
+            let dcnt = unsafe { docs.Length().unwrap_or(0) };
+            for i in 0..dcnt {
+                let Ok(doc) = (unsafe { docs.GetElement(i) }) else {
+                    continue;
+                };
+                let url = unsafe {
+                    doc.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+                        .ok()
+                        .and_then(|vp| vp.CurrentValue().ok())
+                        .map(|b| b.to_string())
+                        .unwrap_or_default()
+                };
+                if !url.contains("fwdandpop") {
+                    continue;
+                }
+                found_gmail = true;
+                println!("LIVE_GMAIL_URL={url}");
+                let rcnt = unsafe {
+                    doc.FindAll(TreeScope_Descendants, &conds.3)
+                        .ok()
+                        .and_then(|a| a.Length().ok())
+                        .unwrap_or(0)
+                };
+                let ecnt = unsafe {
+                    doc.FindAll(TreeScope_Descendants, &conds.1)
+                        .ok()
+                        .and_then(|a| a.Length().ok())
+                        .unwrap_or(0)
+                };
+                let bcnt = unsafe {
+                    doc.FindAll(TreeScope_Descendants, &conds.2)
+                        .ok()
+                        .and_then(|a| a.Length().ok())
+                        .unwrap_or(0)
+                };
+                println!("COUNTS radio={rcnt} edit={ecnt} button={bcnt}");
+                let mut dis_rect = None;
+                let mut target_radio_rect = None;
+                if let Ok(radios) = unsafe { doc.FindAll(TreeScope_Descendants, &conds.3) } {
+                    for ri in 0..rcnt {
+                        if let Ok(el) = unsafe { radios.GetElement(ri) } {
+                            let nm = unsafe { el.CurrentName().map(|b| b.to_string()).unwrap_or_default() };
+                            let aid = unsafe { el.CurrentAutomationId().map(|b| b.to_string()).unwrap_or_default() };
+                            let r = unsafe { el.CurrentBoundingRectangle().unwrap_or_default() };
+                            if nm.to_lowercase().contains("disable forwarding") {
+                                dis_rect = Some(r);
+                                println!("FOUND_DISABLE aid={aid} rect={},{}", r.left, r.top);
+                            } else if let Some(dr) = dis_rect {
+                                let dy = r.top - dr.top;
+                                let dx = (r.left - dr.left).abs();
+                                if (8..=65).contains(&dy) && dx <= 35 {
+                                    target_radio_rect = Some(r);
+                                    println!("FOUND_TARGET_RADIO aid={aid} name='{nm}' dy={dy} dx={dx} rect={},{}", r.left, r.top);
+                                }
+                            }
+                        }
+                    }
+                }
+                if let (Some(tr), Ok(edits)) = (target_radio_rect, unsafe { doc.FindAll(TreeScope_Descendants, &conds.1) }) {
+                    let r_cy = (tr.top + tr.bottom) / 2;
+                    for ei in 0..ecnt {
+                        if let Ok(ed) = unsafe { edits.GetElement(ei) } {
+                            let er = unsafe { ed.CurrentBoundingRectangle().unwrap_or_default() };
+                            let aid = unsafe { ed.CurrentAutomationId().map(|b| b.to_string()).unwrap_or_default() };
+                            let e_cy = (er.top + er.bottom) / 2;
+                            if (e_cy - r_cy).abs() <= 60 && er.left >= tr.left - 20 {
+                                println!("FOUND_INLINE_EDIT aid={aid} rect={},{},{}x{}", er.left, er.top, er.right - er.left, er.bottom - er.top);
+                            }
+                        }
+                    }
+                }
+                if let Ok(btns) = unsafe { doc.FindAll(TreeScope_Descendants, &conds.2) } {
+                    for bi in 0..bcnt {
+                        if let Ok(b) = unsafe { btns.GetElement(bi) } {
+                            let nm = unsafe { b.CurrentName().map(|x| x.to_string()).unwrap_or_default() };
+                            if nm.eq_ignore_ascii_case("save changes") || nm.eq_ignore_ascii_case("simpan perubahan") {
+                                let en = unsafe { b.CurrentIsEnabled().map(|v| v.as_bool()).unwrap_or(false) };
+                                println!("FOUND_SAVE_BTN name='{nm}' enabled={en}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(found_gmail, "No open Chrome Gmail #settings/fwdandpop tab found");
     }
 }
