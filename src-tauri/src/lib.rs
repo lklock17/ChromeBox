@@ -3,6 +3,7 @@ mod bulk_create;
 mod chrome;
 mod forwarder;
 mod logger;
+mod otpcepat;
 mod proxy;
 mod scanner;
 mod store;
@@ -19,6 +20,11 @@ use forwarder::{
     CreatedInbox, ForwarderJobParams, ForwarderJobSnapshot, ForwarderState, InboxCheckResult,
 };
 use logger::{AppLogger, LogEntry};
+use otpcepat::{
+    otpcepat_create_order, otpcepat_get_balance, otpcepat_get_countries, otpcepat_get_operators,
+    otpcepat_get_services, otpcepat_get_status, otpcepat_set_status, OtpCepatCountry,
+    OtpCepatOrder, OtpCepatOrderStatus, OtpCepatProfile, OtpCepatService,
+};
 
 use chrome::{
     cleanup_all_shadow_proxy_dirs, clear_all_chromebox_profile_proxies,
@@ -45,7 +51,7 @@ use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use store::{
     ag_status_key, AccountCredential, AgStatusRecord, AppSettings, CustomProfile, ForwarderRecord,
-    MailApiConfig, ProfileMeta, ProxyConfig, StoreState, TotpEntry,
+    MailApiConfig, OtpCepatConfig, ProfileMeta, ProxyConfig, StoreState, TotpEntry,
 };
 use tauri::{Manager, State};
 
@@ -147,6 +153,7 @@ pub struct DashboardPayload {
     pub totp_entries: Vec<TotpEntry>,
     pub forwarders: HashMap<String, ForwarderRecord>,
     pub mail_api_config: MailApiConfig,
+    pub otpcepat_config: OtpCepatConfig,
     pub scanner: ScanQueueSnapshot,
     pub auto_login_jobs: Vec<AutoLoginJobSnapshot>,
     pub bulk_create: BulkCreateSnapshot,
@@ -544,6 +551,7 @@ async fn get_dashboard_data(
             totp_entries: snapshot.totp_entries,
             forwarders: snapshot.forwarders,
             mail_api_config: snapshot.mail_api_config,
+            otpcepat_config: snapshot.otpcepat_config,
             scanner: scan_snap,
             auto_login_jobs: login_snap,
             bulk_create: bulk_snap,
@@ -2589,6 +2597,104 @@ async fn test_proxy(proxy_raw: String) -> Result<ProxyTestResult, String> {
 }
 
 #[tauri::command]
+fn save_otpcepat_config(
+    store: State<'_, Arc<StoreState>>,
+    config: OtpCepatConfig,
+) -> Result<OtpCepatConfig, String> {
+    let mut state = store
+        .data
+        .lock()
+        .map_err(|_| "Gagal mengunci state aplikasi".to_string())?;
+    let cleaned = OtpCepatConfig {
+        auto_enabled: config.auto_enabled,
+        api_key: config.api_key.trim().to_string(),
+        country_id: config.country_id.trim().to_string(),
+        country_name: config.country_name.trim().to_string(),
+        service_id: config.service_id.trim().to_string(),
+        service_name: config.service_name.trim().to_string(),
+        operator_id: if config.operator_id.trim().is_empty() {
+            "random".to_string()
+        } else {
+            config.operator_id.trim().to_string()
+        },
+    };
+    state.otpcepat_config = cleaned.clone();
+    store.save_locked(&state)?;
+    Ok(cleaned)
+}
+
+#[tauri::command]
+async fn otpcepat_check_balance(api_key: String) -> Result<OtpCepatProfile, String> {
+    tauri::async_runtime::spawn_blocking(move || otpcepat_get_balance(&api_key))
+        .await
+        .map_err(|e| format!("Gagal mengecek saldo OTPCepat: {e}"))?
+}
+
+#[tauri::command]
+async fn otpcepat_list_countries(api_key: String) -> Result<Vec<OtpCepatCountry>, String> {
+    tauri::async_runtime::spawn_blocking(move || otpcepat_get_countries(&api_key))
+        .await
+        .map_err(|e| format!("Gagal memuat daftar negara OTPCepat: {e}"))?
+}
+
+#[tauri::command]
+async fn otpcepat_list_operators(
+    api_key: String,
+    country_id: String,
+) -> Result<Vec<String>, String> {
+    tauri::async_runtime::spawn_blocking(move || otpcepat_get_operators(&api_key, &country_id))
+        .await
+        .map_err(|e| format!("Gagal memuat daftar operator OTPCepat: {e}"))?
+}
+
+#[tauri::command]
+async fn otpcepat_list_services(
+    api_key: String,
+    country_id: String,
+) -> Result<Vec<OtpCepatService>, String> {
+    tauri::async_runtime::spawn_blocking(move || otpcepat_get_services(&api_key, &country_id))
+        .await
+        .map_err(|e| format!("Gagal memuat daftar layanan OTPCepat: {e}"))?
+}
+
+#[tauri::command]
+async fn otpcepat_order_number(
+    api_key: String,
+    country_id: String,
+    service_id: String,
+    operator_id: String,
+) -> Result<OtpCepatOrder, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        otpcepat_create_order(&api_key, &country_id, &service_id, &operator_id)
+    })
+    .await
+    .map_err(|e| format!("Gagal order nomor OTPCepat: {e}"))?
+}
+
+#[tauri::command]
+async fn otpcepat_check_order(
+    api_key: String,
+    order_id: String,
+) -> Result<OtpCepatOrderStatus, String> {
+    tauri::async_runtime::spawn_blocking(move || otpcepat_get_status(&api_key, &order_id))
+        .await
+        .map_err(|e| format!("Gagal mengecek status order OTPCepat: {e}"))?
+}
+
+#[tauri::command]
+async fn otpcepat_update_order_status(
+    api_key: String,
+    order_id: String,
+    status_code: u8,
+) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        otpcepat_set_status(&api_key, &order_id, status_code)
+    })
+    .await
+    .map_err(|e| format!("Gagal mengubah status order OTPCepat: {e}"))?
+}
+
+#[tauri::command]
 async fn flashproxy_overview(api_key: String) -> Result<FlashProxyOverview, String> {
     tauri::async_runtime::spawn_blocking(move || flashproxy_get_overview(&api_key))
         .await
@@ -2905,7 +3011,11 @@ pub fn run() {
             let logger = AppLogger::new(app.handle().clone());
             logger.info("system", format!("ChromeBox v{} siap digunakan", updater::CURRENT_VERSION));
             let scanner = ScannerState::start(app.handle().clone(), Arc::clone(&store));
-            let auto_login = AutoLoginState::new(app.handle().clone(), Arc::clone(&logger));
+            let auto_login = AutoLoginState::new(
+                app.handle().clone(),
+                Arc::clone(&store),
+                Arc::clone(&logger),
+            );
             let relay = ProxyRelayManager::new();
             let bulk_create = BulkCreateState::new(
                 app.handle().clone(),
@@ -2968,6 +3078,14 @@ pub fn run() {
             delete_totp_entry,
             toggle_pin_totp_entry,
             import_totp_from_credentials,
+            save_otpcepat_config,
+            otpcepat_check_balance,
+            otpcepat_list_countries,
+            otpcepat_list_operators,
+            otpcepat_list_services,
+            otpcepat_order_number,
+            otpcepat_check_order,
+            otpcepat_update_order_status,
             save_mail_api_config,
             save_account_credential,
             mail_list_domains_cmd,

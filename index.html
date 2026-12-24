@@ -15,7 +15,7 @@
             <span id="titlebarLogo" class="titlebar-logo" data-tauri-drag-region></span>
             <span class="titlebar-title" data-tauri-drag-region>ChromeBox</span>
             <span class="titlebar-sub" data-tauri-drag-region>Chrome Profile Panel</span>
-            <span id="titlebarVersion" class="titlebar-ver" data-tauri-drag-region>v1.4.8</span>
+            <span id="titlebarVersion" class="titlebar-ver" data-tauri-drag-region>v1.4.9</span>
           </div>
         </div>
         <div class="titlebar-drag-spacer" data-tauri-drag-region></div>
@@ -72,6 +72,11 @@
               <span class="nav-icon icon-auth2fa" data-icon="key"></span>
               <span class="nav-title">2FA Authenticator</span>
               <span class="nav-badge" id="countAuth2fa">0</span>
+            </button>
+            <button class="nav-item" data-filter="otpcepat" title="SMS OTP (OTPCepat API)">
+              <span class="nav-icon icon-otpcepat" data-icon="smartphone"></span>
+              <span class="nav-title">SMS OTP</span>
+              <span class="nav-badge" id="countOtpOrders">0</span>
             </button>
           </nav>
 
@@ -145,7 +150,7 @@
             <button id="btnSettings" class="icon-btn" title="Pengaturan"></button>
           </div>
           <div class="app-version-row">
-            <span id="appVersionLabel">ChromeBox v1.4.8</span>
+            <span id="appVersionLabel">ChromeBox v1.4.9</span>
             <button id="btnCheckUpdate" class="version-update-btn" title="Cek pembaruan dari GitHub">
               <span class="btn-icon" data-icon="arrowUpCircle"></span>
               <span class="btn-label">Cek Update</span>
@@ -218,6 +223,7 @@
         <section class="content-scroll">
           <div id="profileContainer" class="profile-grid"></div>
           <div id="auth2faView" class="auth2fa-view hidden"></div>
+          <div id="otpCepatView" class="auth2fa-view hidden"></div>
           <div id="emptyState" class="empty-state hidden"></div>
         </section>
       </main>

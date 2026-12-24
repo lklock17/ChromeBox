@@ -203,6 +203,43 @@ fn default_mail_api_base() -> String {
     "https://mail.devcurl.me".to_string()
 }
 
+fn default_otpcepat_operator() -> String {
+    "random".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OtpCepatConfig {
+    #[serde(default)]
+    pub auto_enabled: bool,
+    #[serde(default)]
+    pub api_key: String,
+    #[serde(default)]
+    pub country_id: String,
+    #[serde(default)]
+    pub country_name: String,
+    #[serde(default)]
+    pub service_id: String,
+    #[serde(default)]
+    pub service_name: String,
+    #[serde(default = "default_otpcepat_operator")]
+    pub operator_id: String,
+}
+
+impl Default for OtpCepatConfig {
+    fn default() -> Self {
+        Self {
+            auto_enabled: false,
+            api_key: String::new(),
+            country_id: String::new(),
+            country_name: String::new(),
+            service_id: String::new(),
+            service_name: String::new(),
+            operator_id: default_otpcepat_operator(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct AccountCredential {
@@ -310,6 +347,8 @@ pub struct PanelState {
     pub forwarders: HashMap<String, ForwarderRecord>,
     #[serde(default)]
     pub mail_api_config: MailApiConfig,
+    #[serde(default)]
+    pub otpcepat_config: OtpCepatConfig,
     #[serde(default)]
     pub proxy_config: ProxyConfig,
 }

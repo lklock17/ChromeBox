@@ -23,6 +23,22 @@ const state = {
     apiKey: "",
     defaultTargetEmail: "",
   },
+  otpcepatConfig: {
+    autoEnabled: false,
+    apiKey: "",
+    countryId: "",
+    countryName: "",
+    serviceId: "",
+    serviceName: "",
+    operatorId: "random",
+  },
+  otpCache: {
+    profile: null,
+    countries: [],
+    servicesByCountry: {},
+    operatorsByCountry: {},
+  },
+  otpActiveOrders: [],
   forwarderJobs: [],
   scanner: {
     running: false,
@@ -125,6 +141,7 @@ const el = {
   countCustom: document.getElementById("countCustom"),
   countWithProxy: document.getElementById("countWithProxy"),
   countAuth2fa: document.getElementById("countAuth2fa"),
+  countOtpOrders: document.getElementById("countOtpOrders"),
   countAgActive: document.getElementById("countAgActive"),
   countAgSuspended: document.getElementById("countAgSuspended"),
   countAgUnchecked: document.getElementById("countAgUnchecked"),
@@ -158,6 +175,7 @@ const el = {
   errorBanner: document.getElementById("errorBanner"),
   profileContainer: document.getElementById("profileContainer"),
   auth2faView: document.getElementById("auth2faView"),
+  otpCepatView: document.getElementById("otpCepatView"),
   emptyState: document.getElementById("emptyState"),
   modalBackdrop: document.getElementById("modalBackdrop"),
   modalDialog: document.getElementById("modalDialog"),
@@ -519,13 +537,23 @@ async function loadDashboard(showNotify = false) {
       defaultTargetEmail: "",
       ...(data.mailApiConfig || {}),
     };
+    state.otpcepatConfig = {
+      autoEnabled: false,
+      apiKey: "",
+      countryId: "",
+      countryName: "",
+      serviceId: "",
+      serviceName: "",
+      operatorId: "random",
+      ...(data.otpcepatConfig || {}),
+    };
     state.forwarderJobs = data.forwarderJobs || [];
     state.scanner = data.scanner || state.scanner;
     state.autoLoginJobs = data.autoLoginJobs || [];
     state.bulkCreate = data.bulkCreate || state.bulkCreate;
     state.proxyConfig = { ...state.proxyConfig, ...(data.proxyConfig || {}) };
     state.activeRelays = data.activeRelays || 0;
-    state.appVersion = data.appVersion || state.appVersion || "1.4.8";
+    state.appVersion = data.appVersion || state.appVersion || "1.4.9";
     state.extensionDir = data.extensionDir || "";
     state.settings = data.settings || state.settings;
     state.chromeExe = data.chromeExe || "";
@@ -1092,6 +1120,12 @@ function renderSidebarCountsAndGroups() {
   if (el.countWithProxy) el.countWithProxy.textContent = String(withProxyCount);
   if (el.countAuth2fa) {
     el.countAuth2fa.textContent = String((state.totpEntries || []).length);
+  }
+  if (el.countOtpOrders) {
+    const waitingCnt = (state.otpActiveOrders || []).filter(
+      (o) => !o.received && !String(o.status || "").toLowerCase().includes("cancel") && String(o.status || "").toLowerCase() !== "done"
+    ).length;
+    el.countOtpOrders.textContent = String(waitingCnt);
   }
   if (el.btnOpenAuth2fa) {
     const isAuthActive = state.activeFilter === "authenticator";
@@ -2074,7 +2108,163 @@ function openDeleteTotpConfirmModal(entry) {
   });
 }
 
+async function pollOtpCepatOrder(orderId, silent = true) {
+  const apiKey = (state.otpcepatConfig?.apiKey || "").trim();
+  if (!apiKey || !orderId) return;
+  try {
+    const res = await invoke("otpcepat_check_order", { apiKey, orderId });
+    const idx = (state.otpActiveOrders || []).findIndex((o) => o.orderId === orderId);
+    if (idx !== -1) {
+      const prev = state.otpActiveOrders[idx];
+      const next = {
+        ...prev,
+        status: res.status || prev.status,
+        sms: res.sms || prev.sms || "",
+        otpCode: res.otpCode || prev.otpCode || "",
+        received: Boolean(res.received),
+      };
+      state.otpActiveOrders[idx] = next;
+      if (next.otpCode && !prev.otpCode) {
+        showToast(`OTP SMS masuk (${next.number}): ${next.otpCode}`, "success");
+      } else if (!silent && !next.otpCode) {
+        showToast(`Status order: ${next.status}`, "info");
+      }
+      renderSidebarCountsAndGroups();
+      if (state.activeFilter === "otpcepat") {
+        renderOtpCepatView();
+      }
+    }
+  } catch (err) {
+    if (!silent) showToast(String(err), "error");
+  }
+}
+
+function renderOtpCepatView() {
+  if (!el.otpCepatView) return;
+  const cfg = state.otpcepatConfig || {};
+  const ready = Boolean(cfg.apiKey && cfg.countryId && cfg.serviceId);
+  const prof = state.otpCache?.profile;
+  const orders = state.otpActiveOrders || [];
+
+  const ordersHtml =
+    orders.length === 0
+      ? `
+        <div class="auth2fa-empty">
+          <h3>Belum ada order nomor SMS aktif</h3>
+          <p>${
+            ready
+              ? `Siap memesan nomor ${esc(cfg.serviceName || cfg.serviceId)} (${esc(cfg.countryName || cfg.countryId)}, operator: ${esc(cfg.operatorId || "random")}).`
+              : "Atur API Key, Negara, dan Layanan terlebih dahulu di Pengaturan → SMS OTP."
+          }</p>
+          <div class="auth2fa-empty-actions">
+            ${
+              ready
+                ? `<button type="button" class="btn-primary" id="btnOtpOrderNowEmpty">${ICONS.plus}<span>Order Nomor SMS</span></button>`
+                : `<button type="button" class="btn-primary" id="btnOtpOpenSettingsEmpty">${ICONS.settings}<span>Buka Pengaturan SMS OTP</span></button>`
+            }
+          </div>
+        </div>
+      `
+      : `
+        <div class="auth2fa-grid">
+          ${orders
+            .map((o) => {
+              const stLc = String(o.status || "").toLowerCase();
+              const isCancel = stLc.includes("cancel");
+              const isDone = stLc === "done";
+              const pillCls = o.received || isDone ? "received" : isCancel ? "cancelled" : "waiting";
+              const cardCls = o.received || isDone ? "is-received" : isCancel ? "is-cancelled" : "";
+              const otpDisp = o.otpCode ? formatTotpSix(o.otpCode) : "Menunggu SMS...";
+              return `
+                <article class="otp-order-card ${cardCls}">
+                  <div class="otp-order-head">
+                    <button type="button" class="otp-number-btn" data-otp-copy-num="${esc(o.number)}" title="Salin nomor HP">
+                      <span>${esc(o.number)}</span>
+                      <span class="auth2fa-copy-icon" aria-hidden="true">${ICONS.copy}</span>
+                    </button>
+                    <span class="otp-status-pill ${pillCls}">${esc(o.status || "Waiting SMS")}</span>
+                  </div>
+                  <div class="form-hint" style="margin:0;">
+                    Layanan: <strong>${esc(o.serviceName || cfg.serviceName || "-")}</strong>${o.price ? ` • Harga: ${esc(o.price)}` : ""}
+                  </div>
+                  <div class="auth2fa-code-row">
+                    <button type="button" class="auth2fa-code-btn" ${o.otpCode ? `data-otp-copy-code="${esc(o.otpCode)}"` : "disabled"} title="${o.otpCode ? "Salin kode OTP SMS" : "Menunggu SMS masuk"}">
+                      <span style="font-size:${o.otpCode ? "22px" : "13px"};">${esc(otpDisp)}</span>
+                      ${o.otpCode ? `<span class="auth2fa-copy-icon" aria-hidden="true">${ICONS.copy}</span>` : ""}
+                    </button>
+                  </div>
+                  ${o.sms ? `<div class="otp-sms-box">${esc(o.sms)}</div>` : ""}
+                  <div class="otp-order-actions">
+                    <button type="button" class="mini-pill-btn gray" data-otp-check="${esc(o.orderId)}">Cek</button>
+                    ${
+                      !isCancel && !isDone
+                        ? `
+                          <button type="button" class="mini-pill-btn gray" data-otp-set="${esc(o.orderId)}" data-otp-code="3">Resend</button>
+                          <button type="button" class="mini-pill-btn green" data-otp-set="${esc(o.orderId)}" data-otp-code="4">Selesai</button>
+                          <button type="button" class="mini-pill-btn red" data-otp-set="${esc(o.orderId)}" data-otp-code="2">Cancel / Refund</button>
+                        `
+                        : `<button type="button" class="mini-pill-btn gray" data-otp-remove="${esc(o.orderId)}">Hapus Kartu</button>`
+                    }
+                  </div>
+                </article>
+              `;
+            })
+            .join("")}
+        </div>
+      `;
+
+  el.otpCepatView.innerHTML = `
+    <div class="auth2fa-header">
+      <div>
+        <h2>SMS OTP (OTPCepat)</h2>
+        <p>Order nomor virtual &amp; terima SMS OTP otomatis. Auto-Login juga otomatis memesan nomor saat Google meminta input HP baru (tidak pernah mengisi 2FA ke kotak SMS).</p>
+      </div>
+      <div class="auth2fa-header-actions">
+        <button type="button" class="btn-secondary" id="btnOtpRefreshBalance">Cek Saldo</button>
+        <button type="button" class="btn-secondary" id="btnOtpOpenSettings">${ICONS.settings}<span>Pengaturan API</span></button>
+        <button type="button" class="btn-primary" id="btnOtpOrderNow" ${ready ? "" : "disabled"}>${ICONS.plus}<span>Order Nomor</span></button>
+      </div>
+    </div>
+
+    <div class="auth2fa-quick-bar">
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;font-size:12.5px;">
+        <span>
+          Status Auto-SMS: <strong style="color:${cfg.autoEnabled && ready ? "#4ade80" : "#fcd34d"};">${cfg.autoEnabled && ready ? "AKTIF saat Auto-Login" : "Nonaktif / belum lengkap"}</strong>
+          ${cfg.countryName || cfg.countryId ? ` • Negara: <strong>${esc(cfg.countryName || cfg.countryId)}</strong>` : ""}
+          ${cfg.serviceName || cfg.serviceId ? ` • Layanan: <strong>${esc(cfg.serviceName || cfg.serviceId)}</strong>` : ""}
+          ${cfg.operatorId ? ` • Operator: <strong>${esc(cfg.operatorId)}</strong>` : ""}
+        </span>
+        <span id="otpBalanceSummary">${prof ? `Saldo: <strong style="color:#4ade80;">${esc(prof.saldo)}</strong> (${esc(prof.email)})` : cfg.apiKey ? "Klik Cek Saldo untuk lihat saldo" : "API Key belum diisi"}</span>
+      </div>
+    </div>
+
+    ${ordersHtml}
+  `;
+}
+
 function renderProfiles() {
+  if (state.activeFilter === "otpcepat") {
+    el.contextBanner.classList.add("hidden");
+    el.contextBanner.innerHTML = "";
+    el.profileContainer.classList.add("hidden");
+    el.profileContainer.innerHTML = "";
+    el.emptyState.classList.add("hidden");
+    if (el.auth2faView) {
+      el.auth2faView.classList.add("hidden");
+      el.auth2faView.innerHTML = "";
+    }
+    if (el.otpCepatView) {
+      el.otpCepatView.classList.remove("hidden");
+      renderOtpCepatView();
+    }
+    return;
+  }
+
+  if (el.otpCepatView) {
+    el.otpCepatView.classList.add("hidden");
+    el.otpCepatView.innerHTML = "";
+  }
+
   if (state.activeFilter === "authenticator") {
     el.contextBanner.classList.add("hidden");
     el.contextBanner.innerHTML = "";
@@ -3839,8 +4029,22 @@ function openNewChromeProfileModal(initialTab = "single") {
 }
 
 function openSettingsModal(initialTab = "general") {
-  let activeTab = initialTab === "proxy" ? "proxy" : "general";
+  let activeTab =
+    initialTab === "proxy"
+      ? "proxy"
+      : initialTab === "mail"
+      ? "mail"
+      : initialTab === "otpcepat"
+      ? "otpcepat"
+      : "general";
   const cfg = state.proxyConfig || {};
+  const otpCfg = state.otpcepatConfig || {};
+  let otpCountries = [...(state.otpCache?.countries || [])];
+  let otpSelectedCountryId = otpCfg.countryId || "";
+  let otpSelectedCountryName = otpCfg.countryName || "";
+  let otpSelectedServiceId = otpCfg.serviceId || "";
+  let otpSelectedServiceName = otpCfg.serviceName || "";
+  let otpSelectedOperator = otpCfg.operatorId || "random";
   let activeSource = cfg.source === "flashproxy_api" ? "flashproxy_api" : "list";
   const initialPoolText = (cfg.pool || []).join("\n");
   const initialPoolCount = (cfg.pool || []).length;
@@ -3904,6 +4108,9 @@ function openSettingsModal(initialTab = "general") {
       </button>
       <button type="button" class="modal-tab-btn ${activeTab === "mail" ? "active" : ""}" data-settings-tab="mail">
         ${ICONS.forward}<span>Mail API</span>
+      </button>
+      <button type="button" class="modal-tab-btn ${activeTab === "otpcepat" ? "active" : ""}" data-settings-tab="otpcepat">
+        ${ICONS.smartphone}<span>SMS OTP</span>
       </button>
     </div>
     <form id="formSettings">
@@ -4066,6 +4273,55 @@ function openSettingsModal(initialTab = "general") {
           </div>
           <div id="mailTestBox" class="proxy-test-box hidden"></div>
         </div>
+
+        <div id="settingsTabOtpCepat" class="${activeTab === "otpcepat" ? "" : "hidden"}" style="display:flex;flex-direction:column;gap:12px;">
+          <label class="checkbox-row">
+            <input type="checkbox" id="otpAutoEnabledChk" ${otpCfg.autoEnabled ? "checked" : ""} />
+            <span>Aktifkan Auto-Verif SMS via <strong>otpcepat.org</strong> saat Google meminta nomor HP baru</span>
+          </label>
+          <div class="form-field">
+            <label for="otpApiKeyInput">API Key OTPCepat (disimpan lokal di PC Anda)</label>
+            <div style="display:flex;gap:6px;">
+              <input type="password" id="otpApiKeyInput" value="${esc(otpCfg.apiKey || "")}" autocomplete="off" spellcheck="false" placeholder="Tempel API Key dari otpcepat.org/api_docs" style="flex:1;" />
+              <button type="button" class="btn-secondary" id="btnOtpToggleKey">Lihat</button>
+              <button type="button" class="btn-primary" id="btnOtpConnect">Cek Saldo &amp; Negara</button>
+            </div>
+            <span class="form-hint">API Key tidak pernah diunggah ke GitHub maupun dicatat di Live Logs.</span>
+          </div>
+          <div id="otpConnectBox" class="proxy-test-box ${state.otpCache?.profile ? "ok" : "hidden"}">
+            ${state.otpCache?.profile ? `<strong>Terhubung!</strong> ${esc(state.otpCache.profile.email)} • Saldo: <strong>${esc(state.otpCache.profile.saldo)}</strong>` : ""}
+          </div>
+          <div class="flashproxy-grid">
+            <div class="form-field">
+              <label for="otpCountrySelect">Negara</label>
+              <select id="otpCountrySelect" class="select-control" style="width:100%;height:34px;">
+                ${
+                  otpCountries.length > 0
+                    ? otpCountries
+                        .map(
+                          (c) =>
+                            `<option value="${esc(c.countryId)}" ${c.countryId === otpSelectedCountryId ? "selected" : ""}>${esc(c.countryName)} (ID ${esc(c.countryId)})</option>`
+                        )
+                        .join("")
+                    : `<option value="${esc(otpSelectedCountryId)}">${otpSelectedCountryId ? esc(otpSelectedCountryName || `ID ${otpSelectedCountryId}`) : "-- Klik Cek Saldo & Negara --"}</option>`
+                }
+              </select>
+            </div>
+            <div class="form-field">
+              <label for="otpOperatorSelect">Operator</label>
+              <select id="otpOperatorSelect" class="select-control" style="width:100%;height:34px;">
+                <option value="${esc(otpSelectedOperator)}">${esc(otpSelectedOperator)}</option>
+              </select>
+            </div>
+          </div>
+          <div class="form-field">
+            <label for="otpServiceSelect">Layanan (mis. Gmail/Youtube)</label>
+            <select id="otpServiceSelect" class="select-control" style="width:100%;height:34px;">
+              <option value="${esc(otpSelectedServiceId)}">${otpSelectedServiceId ? esc(otpSelectedServiceName || `ID ${otpSelectedServiceId}`) : "-- Pilih Negara terlebih dahulu --"}</option>
+            </select>
+          </div>
+          <span class="form-hint">Catatan: OTPCepat memesan <strong>nomor virtual baru</strong>. Jika Google langsung mengirim SMS ke nomor lama yang sudah tertaut di akun, ChromeBox tidak akan memasukkan kode 2FA — akan mencoba <code>Try another way</code> dulu atau menandai manual/skip.</span>
+        </div>
       </div>
       <div class="modal-footer modal-footer-split">
         <button type="button" class="btn-secondary" id="btnSettingsCheckUpdate">Cek Update Sekarang</button>
@@ -4078,13 +4334,14 @@ function openSettingsModal(initialTab = "general") {
   `);
 
   const syncModalWidth = () => {
-    el.modalDialog.classList.toggle("modal-dialog-wide", activeTab === "proxy");
+    el.modalDialog.classList.toggle("modal-dialog-wide", activeTab === "proxy" || activeTab === "otpcepat");
   };
   syncModalWidth();
 
   const tabGeneralEl = document.getElementById("settingsTabGeneral");
   const tabProxyEl = document.getElementById("settingsTabProxy");
   const tabMailEl = document.getElementById("settingsTabMail");
+  const tabOtpEl = document.getElementById("settingsTabOtpCepat");
   document.querySelectorAll("[data-settings-tab]").forEach((btn) => {
     btn.addEventListener("click", () => {
       activeTab = btn.getAttribute("data-settings-tab");
@@ -4094,8 +4351,122 @@ function openSettingsModal(initialTab = "general") {
       tabGeneralEl.classList.toggle("hidden", activeTab !== "general");
       tabProxyEl.classList.toggle("hidden", activeTab !== "proxy");
       tabMailEl?.classList.toggle("hidden", activeTab !== "mail");
+      tabOtpEl?.classList.toggle("hidden", activeTab !== "otpcepat");
       syncModalWidth();
     });
+  });
+
+  const otpCountrySel = document.getElementById("otpCountrySelect");
+  const otpServiceSel = document.getElementById("otpServiceSelect");
+  const otpOpSel = document.getElementById("otpOperatorSelect");
+  const loadOtpCountryDetails = async (apiKey, countryId) => {
+    if (!apiKey || !countryId) return;
+    try {
+      const [svcs, ops] = await Promise.all([
+        invoke("otpcepat_list_services", { apiKey, countryId }),
+        invoke("otpcepat_list_operators", { apiKey, countryId }),
+      ]);
+      state.otpCache.servicesByCountry[countryId] = svcs || [];
+      state.otpCache.operatorsByCountry[countryId] = ops || [];
+
+      if (otpServiceSel && Array.isArray(svcs)) {
+        const defaultGmail =
+          svcs.find((s) => s.serviceId === otpSelectedServiceId) ||
+          svcs.find((s) => /gmail|google|youtube/i.test(s.serviceName)) ||
+          svcs[0];
+        otpSelectedServiceId = defaultGmail?.serviceId || "";
+        otpSelectedServiceName = defaultGmail?.serviceName || "";
+        otpServiceSel.innerHTML = svcs
+          .map(
+            (s) =>
+              `<option value="${esc(s.serviceId)}" data-name="${esc(s.serviceName)}" ${s.serviceId === otpSelectedServiceId ? "selected" : ""}>${esc(s.serviceName)} — Rp ${esc(s.price)} (ID ${esc(s.serviceId)})</option>`
+          )
+          .join("");
+      }
+      if (otpOpSel && Array.isArray(ops)) {
+        if (!ops.includes(otpSelectedOperator)) {
+          otpSelectedOperator = ops.includes("random") ? "random" : ops[0] || "random";
+        }
+        otpOpSel.innerHTML = ops
+          .map(
+            (op) => `<option value="${esc(op)}" ${op === otpSelectedOperator ? "selected" : ""}>${esc(op)}</option>`
+          )
+          .join("");
+      }
+    } catch (err) {
+      showToast(String(err), "error");
+    }
+  };
+
+  document.getElementById("btnOtpToggleKey")?.addEventListener("click", (e) => {
+    const inp = document.getElementById("otpApiKeyInput");
+    if (!inp) return;
+    const isPw = inp.type === "password";
+    inp.type = isPw ? "text" : "password";
+    e.currentTarget.textContent = isPw ? "Sembunyi" : "Lihat";
+  });
+
+  otpCountrySel?.addEventListener("change", () => {
+    otpSelectedCountryId = otpCountrySel.value;
+    otpSelectedCountryName = otpCountrySel.options[otpCountrySel.selectedIndex]?.getAttribute("data-name") || "";
+    const key = document.getElementById("otpApiKeyInput")?.value.trim() || "";
+    loadOtpCountryDetails(key, otpSelectedCountryId);
+  });
+
+  otpServiceSel?.addEventListener("change", () => {
+    otpSelectedServiceId = otpServiceSel.value;
+    otpSelectedServiceName = otpServiceSel.options[otpServiceSel.selectedIndex]?.getAttribute("data-name") || "";
+  });
+
+  otpOpSel?.addEventListener("change", () => {
+    otpSelectedOperator = otpOpSel.value || "random";
+  });
+
+  document.getElementById("btnOtpConnect")?.addEventListener("click", async () => {
+    const key = document.getElementById("otpApiKeyInput")?.value.trim() || "";
+    const box = document.getElementById("otpConnectBox");
+    const btn = document.getElementById("btnOtpConnect");
+    if (!key) {
+      showToast("Masukkan API Key OTPCepat terlebih dahulu", "error");
+      return;
+    }
+    btn.disabled = true;
+    btn.textContent = "Menghubungkan...";
+    box.className = "proxy-test-box";
+    box.textContent = "Mengecek saldo & daftar negara OTPCepat...";
+    try {
+      const [profile, countries] = await Promise.all([
+        invoke("otpcepat_check_balance", { apiKey: key }),
+        invoke("otpcepat_list_countries", { apiKey: key }),
+      ]);
+      state.otpCache.profile = profile;
+      otpCountries = countries || [];
+      state.otpCache.countries = otpCountries;
+      box.className = "proxy-test-box ok";
+      box.innerHTML = `<strong>Terhubung!</strong> ${esc(profile.email)} • Saldo: <strong>${esc(profile.saldo)}</strong> (${otpCountries.length} negara)`;
+
+      if (otpCountrySel && otpCountries.length > 0) {
+        const picked =
+          otpCountries.find((c) => c.countryId === otpSelectedCountryId) ||
+          otpCountries.find((c) => /indonesia/i.test(c.countryName)) ||
+          otpCountries[0];
+        otpSelectedCountryId = picked.countryId;
+        otpSelectedCountryName = picked.countryName;
+        otpCountrySel.innerHTML = otpCountries
+          .map(
+            (c) =>
+              `<option value="${esc(c.countryId)}" data-name="${esc(c.countryName)}" ${c.countryId === otpSelectedCountryId ? "selected" : ""}>${esc(c.countryName)} (ID ${esc(c.countryId)})</option>`
+          )
+          .join("");
+        await loadOtpCountryDetails(key, otpSelectedCountryId);
+      }
+    } catch (err) {
+      box.className = "proxy-test-box err";
+      box.textContent = `Gagal: ${err}`;
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "Cek Saldo & Negara";
+    }
   });
 
   document.getElementById("btnMailToggleKey")?.addEventListener("click", (e) => {
@@ -4395,15 +4766,33 @@ function openSettingsModal(initialTab = "general") {
       defaultTargetEmail: document.getElementById("mailDefaultTargetInput")?.value.trim() || "",
     };
 
+    const updatedOtpCepatConfig = {
+      autoEnabled: Boolean(document.getElementById("otpAutoEnabledChk")?.checked),
+      apiKey: document.getElementById("otpApiKeyInput")?.value.trim() || "",
+      countryId: otpCountrySel?.value.trim() || otpSelectedCountryId || "",
+      countryName:
+        otpCountrySel?.options[otpCountrySel.selectedIndex]?.getAttribute("data-name") ||
+        otpSelectedCountryName ||
+        "",
+      serviceId: otpServiceSel?.value.trim() || otpSelectedServiceId || "",
+      serviceName:
+        otpServiceSel?.options[otpServiceSel.selectedIndex]?.getAttribute("data-name") ||
+        otpSelectedServiceName ||
+        "",
+      operatorId: otpOpSel?.value.trim() || otpSelectedOperator || "random",
+    };
+
     try {
       const savedProxy = await invoke("save_proxy_config", { config: updatedProxyConfig });
       const savedMail = await invoke("save_mail_api_config", { config: updatedMailApiConfig });
+      const savedOtp = await invoke("save_otpcepat_config", { config: updatedOtpCepatConfig });
       await invoke("update_settings", { settings: updatedSettings });
       state.proxyConfig = { ...state.proxyConfig, ...savedProxy };
       state.mailApiConfig = { ...state.mailApiConfig, ...savedMail };
+      state.otpcepatConfig = { ...state.otpcepatConfig, ...savedOtp };
       state.avatars.clear();
       closeModal();
-      showToast("Pengaturan ChromeBox, Proxy & Mail API disimpan", "success");
+      showToast("Pengaturan ChromeBox, Proxy, Mail & SMS OTP disimpan", "success");
       await loadDashboard(false);
     } catch (err) {
       showToast(String(err), "error");
@@ -5260,7 +5649,131 @@ function bindEvents() {
     }
   });
 
+  el.otpCepatView?.addEventListener("click", async (e) => {
+    if (e.target.closest("#btnOtpOpenSettings") || e.target.closest("#btnOtpOpenSettingsEmpty")) {
+      openSettingsModal("otpcepat");
+      return;
+    }
+    if (e.target.closest("#btnOtpRefreshBalance")) {
+      const apiKey = (state.otpcepatConfig?.apiKey || "").trim();
+      if (!apiKey) {
+        openSettingsModal("otpcepat");
+        return;
+      }
+      try {
+        const prof = await invoke("otpcepat_check_balance", { apiKey });
+        state.otpCache.profile = prof;
+        renderOtpCepatView();
+        showToast(`Saldo OTPCepat: ${prof.saldo}`, "success");
+      } catch (err) {
+        showToast(String(err), "error");
+      }
+      return;
+    }
+    if (e.target.closest("#btnOtpOrderNow") || e.target.closest("#btnOtpOrderNowEmpty")) {
+      const cfg = state.otpcepatConfig || {};
+      if (!cfg.apiKey || !cfg.countryId || !cfg.serviceId) {
+        openSettingsModal("otpcepat");
+        return;
+      }
+      const btn = e.target.closest("button");
+      if (btn) btn.disabled = true;
+      try {
+        const ord = await invoke("otpcepat_order_number", {
+          apiKey: cfg.apiKey,
+          countryId: cfg.countryId,
+          serviceId: cfg.serviceId,
+          operatorId: cfg.operatorId || "random",
+        });
+        state.otpActiveOrders.unshift({
+          orderId: ord.orderId,
+          number: ord.number,
+          price: ord.price,
+          serviceName: cfg.serviceName || cfg.serviceId,
+          status: ord.status || "Waiting SMS",
+          sms: "",
+          otpCode: "",
+          received: false,
+        });
+        renderSidebarCountsAndGroups();
+        renderOtpCepatView();
+        showToast(`Nomor baru dipesan: ${ord.number}`, "success");
+      } catch (err) {
+        showToast(String(err), "error");
+      } finally {
+        if (btn) btn.disabled = false;
+      }
+      return;
+    }
+    const copyNum = e.target.closest("[data-otp-copy-num]");
+    if (copyNum) {
+      const num = copyNum.getAttribute("data-otp-copy-num") || "";
+      if (await copyTextToClipboard(num)) {
+        showToast(`Nomor HP disalin: ${num}`, "success");
+      }
+      return;
+    }
+    const copyCode = e.target.closest("[data-otp-copy-code]");
+    if (copyCode) {
+      const code = copyCode.getAttribute("data-otp-copy-code") || "";
+      if (await copyTextToClipboard(code)) {
+        showToast(`Kode OTP disalin: ${code}`, "success");
+      }
+      return;
+    }
+    const checkBtn = e.target.closest("[data-otp-check]");
+    if (checkBtn) {
+      await pollOtpCepatOrder(checkBtn.getAttribute("data-otp-check") || "", false);
+      return;
+    }
+    const setBtn = e.target.closest("[data-otp-set]");
+    if (setBtn) {
+      const orderId = setBtn.getAttribute("data-otp-set") || "";
+      const statusCode = Number(setBtn.getAttribute("data-otp-code")) || 0;
+      const apiKey = (state.otpcepatConfig?.apiKey || "").trim();
+      try {
+        await invoke("otpcepat_update_order_status", { apiKey, orderId, statusCode });
+        const idx = state.otpActiveOrders.findIndex((o) => o.orderId === orderId);
+        if (idx !== -1) {
+          if (statusCode === 2) state.otpActiveOrders[idx].status = "Cancel";
+          else if (statusCode === 4) state.otpActiveOrders[idx].status = "Done";
+          else if (statusCode === 3) {
+            state.otpActiveOrders[idx].status = "Waiting SMS";
+            state.otpActiveOrders[idx].received = false;
+            state.otpActiveOrders[idx].otpCode = "";
+          }
+        }
+        renderSidebarCountsAndGroups();
+        renderOtpCepatView();
+        showToast(
+          statusCode === 2 ? "Order dibatalkan (refund)" : statusCode === 4 ? "Order ditandai selesai" : "Meminta SMS ulang...",
+          "success"
+        );
+      } catch (err) {
+        showToast(String(err), "error");
+      }
+      return;
+    }
+    const rmBtn = e.target.closest("[data-otp-remove]");
+    if (rmBtn) {
+      const orderId = rmBtn.getAttribute("data-otp-remove") || "";
+      state.otpActiveOrders = state.otpActiveOrders.filter((o) => o.orderId !== orderId);
+      renderSidebarCountsAndGroups();
+      renderOtpCepatView();
+    }
+  });
+
+  let otpPollTick = 0;
   setInterval(() => {
+    otpPollTick += 1;
+    if (otpPollTick % 4 === 0 && (state.otpActiveOrders || []).length > 0) {
+      for (const o of state.otpActiveOrders) {
+        const stLc = String(o.status || "").toLowerCase();
+        if (!o.received && !stLc.includes("cancel") && stLc !== "done") {
+          pollOtpCepatOrder(o.orderId, true);
+        }
+      }
+    }
     if (state.scanner && state.scanner.running) {
       renderScanBar();
     }
