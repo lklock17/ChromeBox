@@ -1511,11 +1511,38 @@ pub(crate) fn collect_existing_profile_emails(
                     .map(|a| format!("{a} ({})", raw.directory))
                     .unwrap_or_else(|| raw.directory.clone());
 
+                // Only skip emails that are ACTUALLY signed into Chrome (logged_in or paused),
+                // NOT empty/logged_out folders left behind by previous QR/failed attempts.
+                if raw.auth_status != "logged_out" {
+                    let primary = raw.email.trim().to_lowercase();
+                    if !primary.is_empty() && primary.contains('@') {
+                        map.entry(primary).or_insert_with(|| label.clone());
+                    }
+                }
+                for acc in raw.accounts {
+                    if acc.status != "logged_out" {
+                        let em = acc.email.trim().to_lowercase();
+                        if !em.is_empty() && em.contains('@') {
+                            map.entry(em).or_insert_with(|| label.clone());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for cp in &custom_list {
+        let label = format!("{} (Custom)", cp.name.trim());
+        if let Some(raw) = read_custom_user_data_primary_profile(Path::new(cp.user_data_dir.trim()))
+        {
+            if raw.auth_status != "logged_out" {
                 let primary = raw.email.trim().to_lowercase();
                 if !primary.is_empty() && primary.contains('@') {
                     map.entry(primary).or_insert_with(|| label.clone());
                 }
-                for acc in raw.accounts {
+            }
+            for acc in raw.accounts {
+                if acc.status != "logged_out" {
                     let em = acc.email.trim().to_lowercase();
                     if !em.is_empty() && em.contains('@') {
                         map.entry(em).or_insert_with(|| label.clone());
@@ -1523,37 +1550,44 @@ pub(crate) fn collect_existing_profile_emails(
                 }
             }
         }
-
-        for (dir, meta) in &std_meta {
-            let alias_lc = meta.alias.trim().to_lowercase();
-            if alias_lc.contains('@') && udd.join(dir).is_dir() {
-                map.entry(alias_lc).or_insert_with(|| dir.clone());
-            }
-        }
-    }
-
-    for cp in &custom_list {
-        let label = format!("{} (Custom)", cp.name.trim());
-        let name_lc = cp.name.trim().to_lowercase();
-        if name_lc.contains('@') {
-            map.entry(name_lc).or_insert_with(|| label.clone());
-        }
-        if let Some(raw) = read_custom_user_data_primary_profile(Path::new(cp.user_data_dir.trim()))
-        {
-            let primary = raw.email.trim().to_lowercase();
-            if !primary.is_empty() && primary.contains('@') {
-                map.entry(primary).or_insert_with(|| label.clone());
-            }
-            for acc in raw.accounts {
-                let em = acc.email.trim().to_lowercase();
-                if !em.is_empty() && em.contains('@') {
-                    map.entry(em).or_insert_with(|| label.clone());
-                }
-            }
-        }
     }
 
     map
+}
+
+pub(crate) fn find_reusable_empty_standard_profile(
+    store: &StoreState,
+    user_data_override: &str,
+    email: &str,
+) -> Option<String> {
+    let target_lc = email.trim().to_lowercase();
+    if target_lc.is_empty() || !target_lc.contains('@') {
+        return None;
+    }
+    let std_meta = store.data.lock().ok()?.profiles.clone();
+    let udd = resolve_user_data_dir(user_data_override).ok()?;
+    let raw_by_dir: HashMap<String, RawChromeProfile> = read_chrome_profiles(&udd)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|r| (r.directory.clone(), r))
+        .collect();
+
+    let mut matches: Vec<String> = std_meta
+        .iter()
+        .filter(|(dir, meta)| {
+            meta.alias.trim().eq_ignore_ascii_case(&target_lc) && udd.join(dir).is_dir()
+        })
+        .filter(|(dir, _)| match raw_by_dir.get(dir.as_str()) {
+            Some(raw) => {
+                raw.auth_status == "logged_out"
+                    && !raw.accounts.iter().any(|a| a.status != "logged_out")
+            }
+            None => true,
+        })
+        .map(|(dir, _)| dir.clone())
+        .collect();
+    matches.sort();
+    matches.into_iter().next()
 }
 
 #[tauri::command]
@@ -1781,6 +1815,21 @@ async fn create_new_chrome_profile(
         };
     }
 
+    let reusable_dir = if folder_opt.is_none() {
+        if let Some(email) = extract_email_from_parsed(&parsed) {
+            let udd_override = store
+                .data
+                .lock()
+                .map(|s| s.settings.user_data_dir_override.clone())
+                .unwrap_or_default();
+            find_reusable_empty_standard_profile(&store, &udd_override, email)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     let (chrome_exe, user_data_override, target_dir) = {
         let mut state = store
             .data
@@ -1788,7 +1837,19 @@ async fn create_new_chrome_profile(
             .map_err(|_| "Gagal mengunci state aplikasi".to_string())?;
         let chrome_exe = resolve_chrome_exe(&state.settings.chrome_exe_override)?;
         let user_data_dir = resolve_user_data_dir(&state.settings.user_data_dir_override)?;
-        let target_dir = next_profile_directory_name(&user_data_dir, folder_opt.as_deref());
+        let target_dir = reusable_dir
+            .clone()
+            .unwrap_or_else(|| next_profile_directory_name(&user_data_dir, folder_opt.as_deref()));
+
+        if reusable_dir.is_some() {
+            let meta = state.profiles.entry(target_dir.clone()).or_default();
+            if matches!(meta.group.as_str(), "Perlu Verif QR" | "Login Gagal") {
+                meta.group.clear();
+            }
+            if meta.note.starts_with("Perlu Verif QR") || meta.note.starts_with("Perlu verif QR") {
+                meta.note.clear();
+            }
+        }
 
         match &parsed {
             ParsedAccountInput::EmailOnly(email) => {

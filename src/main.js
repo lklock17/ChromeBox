@@ -556,7 +556,7 @@ async function loadDashboard(showNotify = false) {
     state.bulkCreate = data.bulkCreate || state.bulkCreate;
     state.proxyConfig = { ...state.proxyConfig, ...(data.proxyConfig || {}) };
     state.activeRelays = data.activeRelays || 0;
-    state.appVersion = data.appVersion || state.appVersion || "1.4.11";
+    state.appVersion = data.appVersion || state.appVersion || "1.4.12";
     state.extensionDir = data.extensionDir || "";
     state.settings = data.settings || state.settings;
     state.chromeExe = data.chromeExe || "";
@@ -3538,18 +3538,26 @@ function getExistingEmailsSet() {
     const clean = String(val || "").trim().toLowerCase();
     if (clean && clean.includes("@")) set.add(clean);
   };
+  // Only include emails actually signed into Chrome (logged_in or paused),
+  // never empty/logged_out folders left behind by previous QR/failed attempts.
   for (const p of state.profiles || []) {
-    add(p.email);
-    add(p.alias);
+    if (p.authStatus && p.authStatus !== "logged_out") {
+      add(p.email);
+    }
     for (const a of p.accounts || []) {
-      add(a.email);
+      if (a.status && a.status !== "logged_out") {
+        add(a.email);
+      }
     }
   }
   for (const cp of state.customProfiles || []) {
-    add(cp.name);
-    add(cp.email);
+    if (cp.authStatus && cp.authStatus !== "logged_out") {
+      add(cp.email);
+    }
     for (const a of cp.accounts || []) {
-      add(a.email);
+      if (a.status && a.status !== "logged_out") {
+        add(a.email);
+      }
     }
   }
   return set;
@@ -3798,7 +3806,7 @@ function openNewChromeProfileModal(initialTab = "single") {
         </div>
         <label class="checkbox-row">
           <input type="checkbox" id="newProfileSkipDuplicate" checked />
-          <span>Auto-skip jika email sudah ada di profil ChromeBox</span>
+          <span>Auto-skip jika email sudah Login di profil ChromeBox</span>
         </label>
         <div class="proxy-inline-card">
           <div class="proxy-inline-head">
@@ -3868,7 +3876,7 @@ function openNewChromeProfileModal(initialTab = "single") {
         <div class="bulk-options-grid">
           <label class="checkbox-row">
             <input type="checkbox" id="bulkSkipExisting" checked />
-            <span>Auto-skip otomatis jika email sudah ada di profil ChromeBox</span>
+            <span>Auto-skip otomatis jika email sudah Login di profil ChromeBox (yang belum login tetap diproses ulang)</span>
           </label>
           <label class="checkbox-row">
             <input type="checkbox" id="bulkAutoSkipManual" checked />

@@ -523,6 +523,9 @@ fn create_profile_for_entry(
         ));
     }
 
+    let reusable_dir =
+        crate::find_reusable_empty_standard_profile(&mgr.store, user_data_override, &entry.email);
+
     let target_dir = {
         let mut state = mgr
             .store
@@ -530,13 +533,22 @@ fn create_profile_for_entry(
             .lock()
             .map_err(|_| "Gagal mengunci state aplikasi".to_string())?;
         let user_data_dir = resolve_user_data_dir(user_data_override)?;
-        let dir = next_profile_directory_name(&user_data_dir, None);
+        let dir = reusable_dir
+            .clone()
+            .unwrap_or_else(|| next_profile_directory_name(&user_data_dir, None));
         ensure_group_exists(&mut state.groups, &base_group);
 
         let meta = state.profiles.entry(dir.clone()).or_default();
         meta.alias = entry.email.clone();
         if !base_group.is_empty() {
             meta.group = base_group.clone();
+        } else if reusable_dir.is_some()
+            && matches!(meta.group.as_str(), GROUP_NEEDS_QR | GROUP_LOGIN_FAILED)
+        {
+            meta.group.clear();
+        }
+        if reusable_dir.is_some() {
+            meta.note.clear();
         }
         meta.last_launched = now;
         meta.launch_count = meta.launch_count.saturating_add(1);
@@ -592,11 +604,11 @@ fn run_bulk_worker(
         let email_key = entry.email.trim().to_lowercase();
         if options.skip_existing_emails {
             if let Some(existing_label) = existing_emails.get(&email_key).cloned() {
-                let reason = format!("Auto-skip: email sudah ada di profil {existing_label}");
+                let reason = format!("Auto-skip: email sudah login di profil {existing_label}");
                 mgr.logger.info(
                     "login",
                     format!(
-                        "[bulk] [{display_index}/{total}] Auto-skip {} — sudah ada di profil {existing_label}",
+                        "[bulk] [{display_index}/{total}] Auto-skip {} — sudah login di profil {existing_label}",
                         entry.email
                     ),
                 );
@@ -828,7 +840,7 @@ fn run_bulk_worker(
             }
         }
 
-        if !(status == "failed" && options.delete_on_hard_fail) {
+        if status == "success" {
             existing_emails.insert(email_key, dir_id.clone());
         }
 
