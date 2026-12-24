@@ -825,6 +825,27 @@ pub fn should_poll_active_otp(
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
+pub fn should_enter_manual_phone_handoff(
+    otp_ready: bool,
+    challenge_kind: GoogleChallengeKind,
+    phone_id_present: bool,
+    sms_pin_id_present: bool,
+    has_totp_secret: bool,
+    totp_fill_count: u32,
+) -> bool {
+    if otp_ready {
+        return false;
+    }
+    if phone_id_present || challenge_kind == GoogleChallengeKind::PhoneEntry {
+        return true;
+    }
+    if sms_pin_id_present || challenge_kind == GoogleChallengeKind::SmsCode {
+        return !has_totp_secret || totp_fill_count > 0;
+    }
+    false
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
 pub fn is_otpcepat_order_terminated(status: &str) -> bool {
     let st = status.trim().to_lowercase();
     ["cancel", "batal", "expir", "refund", "failed", "gagal"]
@@ -2060,7 +2081,7 @@ pub(super) fn run_auto_login_worker(
     mgr.update_job(&job_id, "running", "Menunggu halaman login Google...");
 
     let timeout_secs = options.timeout_secs.clamp(45, 300);
-    let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+    let mut deadline = Instant::now() + Duration::from_secs(timeout_secs);
     let mut close_guard = CloseHwndOnDrop {
         hwnd: target_hwnd,
         enabled: options.close_window_on_finish,
@@ -2106,6 +2127,7 @@ pub(super) fn run_auto_login_worker(
     let mut sms_code_submitted = false;
     let mut received_sms_otp: Option<String> = None;
     let mut last_otp_error = String::new();
+    let mut manual_handoff_mode = false;
 
     let mut email_fill_count = 0u32;
     let mut password_fill_count = 0u32;
@@ -2244,6 +2266,17 @@ pub(super) fn run_auto_login_worker(
             thread::sleep(Duration::from_millis(2500));
             mgr.update_job(&job_id, "success", format!("Berhasil login ke Gmail ({})", creds.email));
             return;
+        }
+
+        // Manual handoff mode: once user takes over on phone entry (OTPCepat off), never click/type again
+        if manual_handoff_mode {
+            mgr.update_job(
+                &job_id,
+                "waiting_manual",
+                "Mode manual aktif (verifikasi HP) — lanjutkan manual di Chrome sampai masuk Gmail",
+            );
+            thread::sleep(Duration::from_millis(1000));
+            continue;
         }
 
         // CAPTCHA: coba auto-solve (centang + audio Deepgram) dulu; jika gagal -> fallback manual/skip
@@ -2509,7 +2542,6 @@ pub(super) fn run_auto_login_worker(
         let is_totp_page = challenge_kind == GoogleChallengeKind::Totp;
 
         if is_qr_verify_page
-            && (otp_ready || !creds.totp_secret.is_empty())
             && qr_try_another_attempts < 2
             && active_otp_order.is_none()
         {
@@ -2528,6 +2560,40 @@ pub(super) fn run_auto_login_worker(
                 thread::sleep(Duration::from_millis(3000));
                 continue;
             }
+        }
+
+        // OTPCepat off: once on phone entry (or bound SMS after TOTP / without TOTP), stop all automation and wait for Gmail
+        if should_enter_manual_phone_handoff(
+            otp_ready,
+            challenge_kind,
+            phone_id_present,
+            sms_pin_id_present,
+            !creds.totp_secret.is_empty(),
+            totp_fill_count,
+        ) {
+            if options.auto_skip_manual {
+                mgr.update_job(
+                    &job_id,
+                    "needs_manual",
+                    "Halaman verifikasi HP terdeteksi (OTPCepat nonaktif) — ditandai Perlu Verif QR",
+                );
+                return;
+            }
+            manual_handoff_mode = true;
+            deadline = deadline.max(Instant::now() + Duration::from_secs(300));
+            mgr.logger.info(
+                "login",
+                format!(
+                    "[{job_id}] Masuk mode manual di halaman verifikasi HP (OTPCepat nonaktif) — tidak ada klik otomatis lagi sampai masuk Gmail"
+                ),
+            );
+            mgr.update_job(
+                &job_id,
+                "waiting_manual",
+                "Mode manual aktif (verifikasi HP) — lanjutkan manual di Chrome sampai masuk Gmail",
+            );
+            thread::sleep(Duration::from_millis(1000));
+            continue;
         }
 
         // OTPCepat Auto-SMS Flow (only when configured & enabled)
@@ -3917,5 +3983,81 @@ mod tests {
         assert!(is_otpcepat_order_terminated("Failed"));
         assert!(!is_otpcepat_order_terminated("Waiting SMS"));
         assert!(!is_otpcepat_order_terminated("Recieved"));
+    }
+
+    #[test]
+    fn test_should_enter_manual_phone_handoff() {
+        // Never when OTPCepat is enabled
+        assert!(!should_enter_manual_phone_handoff(
+            true,
+            GoogleChallengeKind::PhoneEntry,
+            true,
+            false,
+            true,
+            1,
+        ));
+        assert!(!should_enter_manual_phone_handoff(
+            true,
+            GoogleChallengeKind::SmsCode,
+            false,
+            true,
+            false,
+            0,
+        ));
+
+        // Phone entry / phoneNumberId with OTPCepat off -> always handoff to manual
+        assert!(should_enter_manual_phone_handoff(
+            false,
+            GoogleChallengeKind::PhoneEntry,
+            false,
+            false,
+            true,
+            1,
+        ));
+        assert!(should_enter_manual_phone_handoff(
+            false,
+            GoogleChallengeKind::Other,
+            true,
+            false,
+            false,
+            0,
+        ));
+
+        // SMS code with OTPCepat off -> handoff if no TOTP or TOTP already attempted
+        assert!(should_enter_manual_phone_handoff(
+            false,
+            GoogleChallengeKind::SmsCode,
+            false,
+            true,
+            true,
+            1,
+        ));
+        assert!(should_enter_manual_phone_handoff(
+            false,
+            GoogleChallengeKind::SmsCode,
+            false,
+            false,
+            false,
+            0,
+        ));
+        // Bound SMS before TOTP was tried -> allow switching to TOTP first
+        assert!(!should_enter_manual_phone_handoff(
+            false,
+            GoogleChallengeKind::SmsCode,
+            false,
+            true,
+            true,
+            0,
+        ));
+
+        // QrVerify should still click 'Try another way' to reach PhoneEntry
+        assert!(!should_enter_manual_phone_handoff(
+            false,
+            GoogleChallengeKind::QrVerify,
+            false,
+            false,
+            false,
+            0,
+        ));
     }
 }
