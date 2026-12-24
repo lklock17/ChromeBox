@@ -658,6 +658,7 @@ impl AutoLoginState {
 #[cfg_attr(not(windows), allow(dead_code))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GoogleChallengeKind {
+    QrVerify,
     PhoneEntry,
     SmsCode,
     Totp,
@@ -666,6 +667,21 @@ pub enum GoogleChallengeKind {
 
 #[cfg_attr(not(windows), allow(dead_code))]
 pub fn classify_google_challenge(cur_url_lc: &str, page_text_lc: &str) -> GoogleChallengeKind {
+    let is_qr_verify = page_text_lc.contains("scan the qr code")
+        || page_text_lc.contains("pindai kode qr")
+        || page_text_lc.contains("scan qr code")
+        || page_text_lc.contains("verify your info to continue")
+        || page_text_lc.contains("verifikasi info anda untuk melanjutkan")
+        || page_text_lc.contains("g.co/verify/")
+        || ((page_text_lc.contains("qr code") || page_text_lc.contains("kode qr"))
+            && (page_text_lc.contains("scan")
+                || page_text_lc.contains("pindai")
+                || page_text_lc.contains("camera")
+                || page_text_lc.contains("kamera")));
+    if is_qr_verify {
+        return GoogleChallengeKind::QrVerify;
+    }
+
     let has_sent_code_phrase = page_text_lc.contains("text message with a 6-digit")
         || page_text_lc.contains("pesan teks berisi kode 6 digit")
         || page_text_lc.contains("pesan teks berisi kode verifikasi 6 digit")
@@ -715,6 +731,31 @@ pub fn classify_google_challenge(cur_url_lc: &str, page_text_lc: &str) -> Google
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
+pub fn values_match_after_fill(expected: &str, readback: &str) -> bool {
+    if readback.trim() == expected.trim() {
+        return true;
+    }
+    let exp_digits: String = expected.chars().filter(|c| c.is_ascii_digit()).collect();
+    let rb_digits: String = readback.chars().filter(|c| c.is_ascii_digit()).collect();
+    if exp_digits.len() >= 6 && rb_digits.len() >= 6 {
+        if exp_digits == rb_digits {
+            return true;
+        }
+        fn norm(s: &str) -> &str {
+            s.strip_prefix("62")
+                .or_else(|| s.strip_prefix('0'))
+                .unwrap_or(s)
+        }
+        let exp_n = norm(&exp_digits);
+        let rb_n = norm(&rb_digits);
+        if exp_n.len() >= 6 && rb_n.len() >= 6 && exp_n == rb_n {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
 pub fn should_click_try_another_way(
     has_totp_secret: bool,
     clicked_try_another: u32,
@@ -737,7 +778,9 @@ pub fn should_click_try_another_way(
     if page_text_lc.trim().is_empty() {
         return false;
     }
-    if challenge_kind == GoogleChallengeKind::PhoneEntry {
+    if challenge_kind == GoogleChallengeKind::PhoneEntry
+        || challenge_kind == GoogleChallengeKind::QrVerify
+    {
         return false;
     }
     if otp_ready
@@ -1154,7 +1197,10 @@ unsafe fn find_edit_in_container(
 ) -> Option<IUIAutomationElement> {
     let els = container.FindAll(TreeScope_Descendants, cond).ok()?;
     let cnt = els.Length().ok()?;
+    let phone_only = preferred_keywords.contains(&"phone") && !preferred_keywords.contains(&"email");
+    let mut offscreen_kw: Option<IUIAutomationElement> = None;
     let mut fallback: Option<IUIAutomationElement> = None;
+    let mut offscreen_fallback: Option<IUIAutomationElement> = None;
 
     for i in 0..cnt.min(40) {
         let Ok(ed) = els.GetElement(i) else {
@@ -1164,6 +1210,16 @@ unsafe fn find_edit_in_container(
         if !enabled {
             continue;
         }
+        let Ok(rect) = ed.CurrentBoundingRectangle() else {
+            continue;
+        };
+        if (rect.right - rect.left) < 12 || (rect.bottom - rect.top) < 8 {
+            continue;
+        }
+        let is_offscreen = ed
+            .CurrentIsOffscreen()
+            .map(|b| b.as_bool())
+            .unwrap_or(false);
         let is_pw = ed
             .CurrentIsPassword()
             .map(|b| b.as_bool())
@@ -1179,7 +1235,12 @@ unsafe fn find_edit_in_container(
 
         if want_password {
             if is_pw || name.contains("password") || name.contains("sandi") {
-                return Some(ed);
+                if !is_offscreen {
+                    return Some(ed);
+                }
+                if offscreen_kw.is_none() {
+                    offscreen_kw = Some(ed);
+                }
             }
             continue;
         }
@@ -1187,19 +1248,50 @@ unsafe fn find_edit_in_container(
         if is_pw {
             continue;
         }
-        if preferred_keywords.iter().any(|&kw| name.contains(kw)) {
-            return Some(ed);
+        if phone_only && (name.contains("email") || name.contains("surel")) {
+            continue;
         }
-        if !require_keyword_match && fallback.is_none() {
-            fallback = Some(ed);
+        if preferred_keywords.iter().any(|&kw| name.contains(kw)) {
+            if !is_offscreen {
+                return Some(ed);
+            }
+            if offscreen_kw.is_none() {
+                offscreen_kw = Some(ed);
+            }
+            continue;
+        }
+        if !require_keyword_match {
+            if !is_offscreen {
+                if fallback.is_none() {
+                    fallback = Some(ed);
+                }
+            } else if offscreen_fallback.is_none() {
+                offscreen_fallback = Some(ed);
+            }
         }
     }
 
-    if require_keyword_match {
+    if offscreen_kw.is_some() {
+        offscreen_kw
+    } else if require_keyword_match {
         None
     } else {
-        fallback
+        fallback.or(offscreen_fallback)
     }
+}
+
+unsafe fn find_phone_edit(
+    doc_opt: &Option<IUIAutomationElement>,
+    win: &IUIAutomationElement,
+    conds: &LoginUiaConditions,
+) -> Option<IUIAutomationElement> {
+    let kws = &["phone", "telepon", "ponsel", "nomor", "number"];
+    if let Some(doc) = doc_opt {
+        if let Some(found) = find_edit_in_container(doc, &conds.edit, false, kws, false) {
+            return Some(found);
+        }
+    }
+    find_edit_in_container(win, &conds.edit, false, kws, true)
 }
 
 unsafe fn find_doc_edit(
@@ -1407,15 +1499,19 @@ unsafe fn fill_uia_input(
     is_password: bool,
     force_keyboard: bool,
 ) -> bool {
+    let vp_opt = el
+        .GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+        .ok();
     if !force_keyboard {
-        if let Ok(vp) = el.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId) {
+        if let Some(ref vp) = vp_opt {
+            let _ = el.SetFocus();
             if vp.SetValue(&BSTR::from(value)).is_ok() {
-                thread::sleep(Duration::from_millis(120));
+                thread::sleep(Duration::from_millis(150));
                 if is_password {
                     return true;
                 }
                 if let Ok(readback) = vp.CurrentValue() {
-                    if readback.to_string().trim() == value.trim() {
+                    if values_match_after_fill(value, &readback.to_string()) {
                         return true;
                     }
                 }
@@ -1428,14 +1524,27 @@ unsafe fn fill_uia_input(
     let _ = SetForegroundWindow(hwnd_win);
     click_element_center(el);
     let _ = el.SetFocus();
-    thread::sleep(Duration::from_millis(100));
+    thread::sleep(Duration::from_millis(120));
 
     send_key_chord(VK_CONTROL, VIRTUAL_KEY(b'A' as u16));
     thread::sleep(Duration::from_millis(40));
     send_single_vk(VK_BACK);
     thread::sleep(Duration::from_millis(40));
     send_unicode_string(value);
-    thread::sleep(Duration::from_millis(100));
+    thread::sleep(Duration::from_millis(150));
+
+    if !is_password {
+        if let Some(ref vp) = vp_opt {
+            let matches = vp
+                .CurrentValue()
+                .map(|rb| values_match_after_fill(value, &rb.to_string()))
+                .unwrap_or(false);
+            if !matches {
+                let _ = vp.SetValue(&BSTR::from(value));
+                thread::sleep(Duration::from_millis(120));
+            }
+        }
+    }
     true
 }
 
@@ -1686,6 +1795,7 @@ pub(super) fn run_auto_login_worker(
     let mut password_fill_count = 0u32;
     let mut totp_fill_count = 0u32;
     let mut clicked_try_another = 0u32;
+    let mut qr_try_another_attempts = 0u32;
     let mut recovery_cancel_attempts = 0u32;
     let mut gds_skip_attempts = 0u32;
     let mut missing_window_since: Option<Instant> = None;
@@ -2002,9 +2112,32 @@ pub(super) fn run_auto_login_worker(
 
         // Strict Phone Entry vs SMS OTP vs 2FA Authenticator (TOTP) classification
         let challenge_kind = classify_google_challenge(&cur_url, &page_text);
+        let is_qr_verify_page = challenge_kind == GoogleChallengeKind::QrVerify;
         let is_phone_entry_page = challenge_kind == GoogleChallengeKind::PhoneEntry;
         let is_sms_code_page = challenge_kind == GoogleChallengeKind::SmsCode;
         let is_totp_page = challenge_kind == GoogleChallengeKind::Totp;
+
+        if is_qr_verify_page
+            && (otp_ready || !creds.totp_secret.is_empty())
+            && qr_try_another_attempts < 2
+            && active_otp_order.is_none()
+        {
+            if unsafe {
+                click_contains_element(click_root, &conds, &["try another way", "coba cara lain"])
+            } {
+                qr_try_another_attempts += 1;
+                mgr.update_job(
+                    &job_id,
+                    "running",
+                    format!(
+                        "Verifikasi QR terdeteksi — klik 'Try another way' ({qr_try_another_attempts}/2) untuk beralih ke verifikasi HP/2FA..."
+                    ),
+                );
+                last_action_at = Instant::now();
+                thread::sleep(Duration::from_millis(3000));
+                continue;
+            }
+        }
 
         // OTPCepat Auto-SMS Flow (only when configured & enabled)
         if otp_ready {
@@ -2082,7 +2215,7 @@ pub(super) fn run_auto_login_worker(
                                         format!("OTP SMS OTPCepat diterima ({}) — mengisi kode...", st.otp_code),
                                     );
                                     unsafe {
-                                        fill_uia_input(target_hwnd, &code_ed, &st.otp_code, false, true);
+                                        fill_uia_input(target_hwnd, &code_ed, &st.otp_code, false, false);
                                         if !click_exact_element(
                                             click_root,
                                             &conds,
@@ -2127,33 +2260,14 @@ pub(super) fn run_auto_login_worker(
             // Case 3: Google asks for a new phone number -> order number from OTPCepat (or refill once if still on PhoneEntry)
             if is_phone_entry_page {
                 if active_otp_order.is_none() && sms_order_attempts < 2 {
-                    let phone_ed_opt = match &doc_opt {
-                        Some(doc) => unsafe {
-                            find_doc_edit(
-                                doc,
-                                &conds,
-                                false,
-                                &["phone", "telepon", "ponsel", "nomor", "number"],
-                            )
-                            .or_else(|| {
-                                find_win_auth_edit(
-                                    &win,
-                                    &conds,
-                                    false,
-                                    &["phone", "telepon", "ponsel", "nomor", "number"],
-                                )
-                            })
-                        },
-                        None => unsafe {
-                            find_win_auth_edit(
-                                &win,
-                                &conds,
-                                false,
-                                &["phone", "telepon", "ponsel", "nomor", "number"],
-                            )
-                        },
-                    };
+                    let phone_ed_opt = unsafe { find_phone_edit(&doc_opt, &win, &conds) };
                     if let Some(phone_ed) = phone_ed_opt {
+                        let col_name = unsafe {
+                            phone_ed
+                                .CurrentName()
+                                .map(|b| b.to_string())
+                                .unwrap_or_default()
+                        };
                         sms_order_attempts += 1;
                         mgr.update_job(
                             &job_id,
@@ -2175,8 +2289,14 @@ pub(super) fn run_auto_login_worker(
                                 active_otp_order =
                                     Some((order.order_id, order.number.clone(), Instant::now()));
                                 last_sms_poll_at = Instant::now();
+                                mgr.logger.info(
+                                    "login",
+                                    format!(
+                                        "[{job_id}] Mengisi nomor OTPCepat ({formatted}) ke kolom '{col_name}'..."
+                                    ),
+                                );
                                 unsafe {
-                                    fill_uia_input(target_hwnd, &phone_ed, &formatted, false, true);
+                                    fill_uia_input(target_hwnd, &phone_ed, &formatted, false, false);
                                     if !click_exact_element(
                                         click_root,
                                         &conds,
@@ -2234,32 +2354,7 @@ pub(super) fn run_auto_login_worker(
                     }
                 } else if let Some((_oid, num, ordered_at)) = active_otp_order.clone() {
                     if ordered_at.elapsed() >= Duration::from_secs(6) && phone_refill_attempts < 1 {
-                        let phone_ed_opt = match &doc_opt {
-                            Some(doc) => unsafe {
-                                find_doc_edit(
-                                    doc,
-                                    &conds,
-                                    false,
-                                    &["phone", "telepon", "ponsel", "nomor", "number"],
-                                )
-                                .or_else(|| {
-                                    find_win_auth_edit(
-                                        &win,
-                                        &conds,
-                                        false,
-                                        &["phone", "telepon", "ponsel", "nomor", "number"],
-                                    )
-                                })
-                            },
-                            None => unsafe {
-                                find_win_auth_edit(
-                                    &win,
-                                    &conds,
-                                    false,
-                                    &["phone", "telepon", "ponsel", "nomor", "number"],
-                                )
-                            },
-                        };
+                        let phone_ed_opt = unsafe { find_phone_edit(&doc_opt, &win, &conds) };
                         if let Some(phone_ed) = phone_ed_opt {
                             let formatted = format_phone_for_google(&num);
                             phone_refill_attempts += 1;
@@ -2955,10 +3050,47 @@ mod tests {
             ),
             GoogleChallengeKind::PhoneEntry
         );
+
+        // QR verify screen mentions "phone number" — must classify as QrVerify, NOT PhoneEntry
+        let qr_text = "verify your info to continue google needs to verify some info about your device or phone number before you can continue. this helps keep you and others safe online by preventing abuse from computer programs or bots. scan the qr code with your phone open your camera app, scan the code, and tap the link. or, type g.co/verify/j7xnjpxv into your mobile device's browser. try another way";
+        assert_eq!(
+            classify_google_challenge(
+                "https://accounts.google.com/signin/v2/challenge/iap",
+                qr_text
+            ),
+            GoogleChallengeKind::QrVerify
+        );
+        assert_eq!(
+            classify_google_challenge(
+                "https://accounts.google.com/v3/signin/idv",
+                qr_text
+            ),
+            GoogleChallengeKind::QrVerify
+        );
+    }
+
+    #[test]
+    fn test_values_match_after_fill() {
+        assert!(values_match_after_fill("123456", "123456"));
+        assert!(values_match_after_fill("+6281234567890", "+62 812-3456-7890"));
+        assert!(values_match_after_fill("+6281234567890", "0812-3456-7890"));
+        assert!(values_match_after_fill("+6281234567890", "812-3456-7890"));
+        assert!(!values_match_after_fill("+6281234567890", ""));
+        assert!(!values_match_after_fill("+6281234567890", "+62 899-9999-9999"));
     }
 
     #[test]
     fn test_should_click_try_another_way_guards() {
+        // Never click via PRIORITY 3 on QrVerify (handled by dedicated qr_try_another_attempts block)
+        assert!(!should_click_try_another_way(
+            true,
+            0,
+            "https://accounts.google.com/signin/v2/challenge/iap",
+            "verify your info to continue scan the qr code with your phone",
+            GoogleChallengeKind::QrVerify,
+            true,
+            false,
+        ));
         // Never click on PhoneEntry (whether OTPCepat is enabled or not)
         assert!(!should_click_try_another_way(
             true,
