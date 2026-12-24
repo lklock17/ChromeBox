@@ -247,6 +247,24 @@ impl Default for OtpCepatConfig {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CaptchaConfig {
+    #[serde(default = "default_true")]
+    pub auto_solve: bool,
+    #[serde(default)]
+    pub deepgram_api_key: String,
+}
+
+impl Default for CaptchaConfig {
+    fn default() -> Self {
+        Self {
+            auto_solve: true,
+            deepgram_api_key: String::new(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct AccountCredential {
@@ -356,6 +374,8 @@ pub struct PanelState {
     pub mail_api_config: MailApiConfig,
     #[serde(default)]
     pub otpcepat_config: OtpCepatConfig,
+    #[serde(default)]
+    pub captcha_config: CaptchaConfig,
     #[serde(default)]
     pub proxy_config: ProxyConfig,
 }

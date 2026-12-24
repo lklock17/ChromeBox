@@ -102,6 +102,8 @@ pub struct BulkCreateOptions {
     #[serde(default = "default_true")]
     pub auto_skip_manual: bool,
     #[serde(default = "default_true")]
+    pub auto_solve_captcha: bool,
+    #[serde(default = "default_true")]
     pub close_window_on_finish: bool,
     #[serde(default = "default_true")]
     pub auto_tag_groups: bool,
@@ -725,6 +727,7 @@ fn run_bulk_worker(
                         auto_skip_manual: options.auto_skip_manual,
                         close_window_on_finish: options.close_window_on_finish,
                         timeout_secs: 150,
+                        auto_solve_captcha: options.auto_solve_captcha,
                     },
                 );
 

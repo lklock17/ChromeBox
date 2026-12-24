@@ -439,6 +439,9 @@ pub struct AutoLoginOptions {
     pub auto_skip_manual: bool,
     pub close_window_on_finish: bool,
     pub timeout_secs: u64,
+    /// Selesaikan reCAPTCHA otomatis (centang + audio challenge via Deepgram).
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub auto_solve_captcha: bool,
 }
 
 impl Default for AutoLoginOptions {
@@ -447,6 +450,7 @@ impl Default for AutoLoginOptions {
             auto_skip_manual: false,
             close_window_on_finish: false,
             timeout_secs: 180,
+            auto_solve_captcha: true,
         }
     }
 }
@@ -1577,6 +1581,13 @@ pub(super) fn run_auto_login_worker(
         percent_encode_query(&continue_target)
     );
 
+    // Port CDP khusus job ini agar solver reCAPTCHA bisa mengendalikan halaman login
+    let cdp_port = if options.auto_solve_captcha {
+        crate::recaptcha::pick_free_port()
+    } else {
+        0
+    };
+
     let (existing_hwnds, initial_hwnd) = {
         let _gate = mgr.launch_gate.lock().unwrap_or_else(|e| e.into_inner());
         let before: HashSet<isize> = enum_visible_chrome_hwnds()
@@ -1585,11 +1596,16 @@ pub(super) fn run_auto_login_worker(
             .collect();
 
         let base_flags = "--new-window --force-renderer-accessibility --no-first-run --no-default-browser-check --disable-signin-promo";
-        let combined_flags = if extra_launch_args.trim().is_empty() {
+        let mut combined_flags = if extra_launch_args.trim().is_empty() {
             base_flags.to_string()
         } else {
             format!("{base_flags} {}", extra_launch_args.trim())
         };
+        if cdp_port != 0 {
+            combined_flags.push_str(&format!(
+                " --remote-debugging-port={cdp_port} --remote-allow-origins=*"
+            ));
+        }
 
         let spawn_res = if is_custom_dir {
             spawn_custom_profile(&chrome_exe, &directory, false, &combined_flags, &login_url)
@@ -1651,6 +1667,15 @@ pub(super) fn run_auto_login_worker(
         order_id: None,
         finished: false,
     };
+    let captcha_cfg = mgr
+        .store
+        .data
+        .lock()
+        .map(|s| s.captcha_config.clone())
+        .unwrap_or_default();
+    let captcha_keys = crate::recaptcha::deepgram_keys(&captcha_cfg.deepgram_api_key);
+    let captcha_auto_enabled = options.auto_solve_captcha && captcha_cfg.auto_solve;
+    let mut captcha_solve_attempts = 0u32;
     let mut active_otp_order: Option<(String, String, Instant)> = None;
     let mut sms_order_attempts = 0u32;
     let mut phone_refill_attempts = 0u32;
@@ -1795,7 +1820,7 @@ pub(super) fn run_auto_login_worker(
             return;
         }
 
-        // STRICT CAPTCHA POLICY: pause and wait for manual completion; never solve/click/bypass
+        // CAPTCHA: coba auto-solve (centang + audio Deepgram) dulu; jika gagal -> fallback manual/skip
         let has_captcha = cur_url.contains("recaptcha")
             || cur_url.contains("captcha")
             || page_text.contains("i'm not a robot")
@@ -1805,6 +1830,39 @@ pub(super) fn run_auto_login_worker(
             || page_text.contains("type the text you hear or see")
             || page_text.contains("ketik teks yang anda dengar atau lihat");
         if has_captcha {
+            if captcha_auto_enabled && captcha_solve_attempts < 2 && cdp_port != 0 {
+                captcha_solve_attempts += 1;
+                mgr.update_job(
+                    &job_id,
+                    "running",
+                    format!(
+                        "reCAPTCHA terdeteksi — menyelesaikan otomatis ({captcha_solve_attempts}/2)..."
+                    ),
+                );
+                let solved = {
+                    let logger = Arc::clone(&mgr.logger);
+                    let jid = job_id.clone();
+                    crate::recaptcha::solve_recaptcha(cdp_port, &captcha_keys, &mut |msg| {
+                        logger.log("info", "login", format!("[{jid}] {msg}"));
+                    })
+                };
+                if solved {
+                    mgr.update_job(
+                        &job_id,
+                        "running",
+                        "reCAPTCHA selesai otomatis — melanjutkan login...",
+                    );
+                    last_action_at = Instant::now();
+                    thread::sleep(Duration::from_millis(2500));
+                    continue;
+                }
+                mgr.logger.warn(
+                    "login",
+                    format!(
+                        "[{job_id}] Auto-solve reCAPTCHA gagal (percobaan {captcha_solve_attempts}/2)"
+                    ),
+                );
+            }
             if options.auto_skip_manual {
                 mgr.update_job(
                     &job_id,

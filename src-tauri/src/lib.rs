@@ -5,6 +5,7 @@ mod forwarder;
 mod logger;
 mod otpcepat;
 mod proxy;
+mod recaptcha;
 mod scanner;
 mod store;
 mod uia_scanner;
@@ -50,7 +51,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use store::{
-    ag_status_key, AccountCredential, AgStatusRecord, AppSettings, CustomProfile, ForwarderRecord,
+    ag_status_key, AccountCredential, AgStatusRecord, AppSettings, CaptchaConfig, CustomProfile, ForwarderRecord,
     MailApiConfig, OtpCepatConfig, ProfileMeta, ProxyConfig, StoreState, TotpEntry,
 };
 use tauri::{Manager, State};
@@ -154,6 +155,7 @@ pub struct DashboardPayload {
     pub forwarders: HashMap<String, ForwarderRecord>,
     pub mail_api_config: MailApiConfig,
     pub otpcepat_config: OtpCepatConfig,
+    pub captcha_config: CaptchaConfig,
     pub scanner: ScanQueueSnapshot,
     pub auto_login_jobs: Vec<AutoLoginJobSnapshot>,
     pub bulk_create: BulkCreateSnapshot,
@@ -552,6 +554,7 @@ async fn get_dashboard_data(
             forwarders: snapshot.forwarders,
             mail_api_config: snapshot.mail_api_config,
             otpcepat_config: snapshot.otpcepat_config,
+            captcha_config: snapshot.captcha_config,
             scanner: scan_snap,
             auto_login_jobs: login_snap,
             bulk_create: bulk_snap,
@@ -2792,6 +2795,24 @@ fn save_otpcepat_config(
 }
 
 #[tauri::command]
+fn save_captcha_config(
+    store: State<'_, Arc<StoreState>>,
+    config: CaptchaConfig,
+) -> Result<CaptchaConfig, String> {
+    let mut state = store
+        .data
+        .lock()
+        .map_err(|_| "Gagal mengunci state aplikasi".to_string())?;
+    let cleaned = CaptchaConfig {
+        auto_solve: config.auto_solve,
+        deepgram_api_key: config.deepgram_api_key.trim().to_string(),
+    };
+    state.captcha_config = cleaned.clone();
+    store.save_locked(&state)?;
+    Ok(cleaned)
+}
+
+#[tauri::command]
 async fn otpcepat_check_balance(api_key: String) -> Result<OtpCepatProfile, String> {
     tauri::async_runtime::spawn_blocking(move || otpcepat_get_balance(&api_key))
         .await
@@ -3254,6 +3275,7 @@ pub fn run() {
             toggle_pin_totp_entry,
             import_totp_from_credentials,
             save_otpcepat_config,
+            save_captcha_config,
             otpcepat_check_balance,
             otpcepat_list_countries,
             otpcepat_list_operators,

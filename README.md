@@ -106,7 +106,7 @@ Unduh installer versi terbaru langsung dari halaman **[GitHub Releases](https://
      ```
      Lalu klik **Buat Profil & Auto-Login**.
 4. **Pantau Progres**: banner status di bagian atas panel akan menampilkan langkah auto-login secara live (*Mengisi email...*, *Mengisi password...*, *Memilih metode Google Authenticator...*, *Memasukkan kode TOTP...*, hingga *Berhasil login ke Gmail*).
-   - Jika Google memunculkan **CAPTCHA** atau **verifikasi HP/QR**, status akan berubah menjadi **Butuh Aksi** (*waiting_manual*). Selesaikan verifikasi secara manual di jendela Chrome yang terbuka; auto-login akan otomatis melanjutkan begitu tantangan selesai.
+   - Jika Google memunculkan **CAPTCHA (reCAPTCHA)**, ChromeBox otomatis mencentang checkbox + menyelesaikan audio challenge lewat **Deepgram Nova-2** (butuh koneksi internet; API key bisa diisi di **Pengaturan → reCAPTCHA**, kosong = pakai key cadangan / `D:\survey\settings.json`). Bila auto-solve gagal atau tantangan berupa **verifikasi HP/QR**, status berubah menjadi **Butuh Aksi** (*waiting_manual*) — selesaikan manual di jendela Chrome yang terbuka; auto-login lanjut otomatis begitu tantangan selesai.
    - Anda dapat menekan **Stop** pada banner kapan saja untuk menghentikan proses auto-login.
 
 ### 5. Menghapus Profil Chrome

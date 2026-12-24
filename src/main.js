@@ -40,6 +40,10 @@ const state = {
     servicesByCountry: {},
     operatorsByCountry: {},
   },
+  captchaConfig: {
+    autoSolve: true,
+    deepgramApiKey: "",
+  },
   otpActiveOrders: [],
   forwarderJobs: [],
   scanner: {
@@ -551,12 +555,17 @@ async function loadDashboard(showNotify = false) {
       ...(data.otpcepatConfig || {}),
     };
     state.forwarderJobs = data.forwarderJobs || [];
+    state.captchaConfig = {
+      autoSolve: true,
+      deepgramApiKey: "",
+      ...(data.captchaConfig || {}),
+    };
     state.scanner = data.scanner || state.scanner;
     state.autoLoginJobs = data.autoLoginJobs || [];
     state.bulkCreate = data.bulkCreate || state.bulkCreate;
     state.proxyConfig = { ...state.proxyConfig, ...(data.proxyConfig || {}) };
     state.activeRelays = data.activeRelays || 0;
-    state.appVersion = data.appVersion || state.appVersion || "1.4.14";
+    state.appVersion = data.appVersion || state.appVersion || "1.4.15";
     state.extensionDir = data.extensionDir || "";
     state.settings = data.settings || state.settings;
     state.chromeExe = data.chromeExe || "";
@@ -3883,6 +3892,10 @@ function openNewChromeProfileModal(initialTab = "single") {
             <span>Auto-skip cepat jika kena Verif QR / Barcode / HP / CAPTCHA</span>
           </label>
           <label class="checkbox-row">
+            <input type="checkbox" id="bulkAutoSolveCaptcha" checked />
+            <span>Auto-solve reCAPTCHA (centang otomatis + audio Deepgram) sebelum skip</span>
+          </label>
+          <label class="checkbox-row">
             <input type="checkbox" id="bulkAutoTagGroups" checked />
             <span>Tandai grup otomatis (<code>Perlu Verif QR</code> &amp; <code>Login Gagal</code>) — nama profil tetap sesuai email</span>
           </label>
@@ -4038,6 +4051,7 @@ function openNewChromeProfileModal(initialTab = "single") {
   const bulkUseProxyChk = document.getElementById("bulkUseProxy");
   const bulkSkipExistingChk = document.getElementById("bulkSkipExisting");
   const bulkAutoSkipChk = document.getElementById("bulkAutoSkipManual");
+  const bulkAutoSolveChk = document.getElementById("bulkAutoSolveCaptcha");
   const bulkAutoTagChk = document.getElementById("bulkAutoTagGroups");
   const bulkCloseChk = document.getElementById("bulkCloseOnFinish");
   const bulkDeleteFailChk = document.getElementById("bulkDeleteHardFail");
@@ -4099,6 +4113,7 @@ function openNewChromeProfileModal(initialTab = "single") {
           useProxy,
           skipExistingEmails: Boolean(bulkSkipExistingChk?.checked),
           autoSkipManual: Boolean(bulkAutoSkipChk?.checked),
+          autoSolveCaptcha: Boolean(bulkAutoSolveChk?.checked),
           closeWindowOnFinish: Boolean(bulkCloseChk?.checked),
           autoTagGroups: Boolean(bulkAutoTagChk?.checked),
           deleteOnHardFail: Boolean(bulkDeleteFailChk?.checked),
@@ -4124,9 +4139,12 @@ function openSettingsModal(initialTab = "general") {
       ? "mail"
       : initialTab === "otpcepat"
       ? "otpcepat"
+      : initialTab === "captcha"
+      ? "captcha"
       : "general";
   const cfg = state.proxyConfig || {};
   const otpCfg = state.otpcepatConfig || {};
+  const captchaCfg = state.captchaConfig || {};
   let otpServiceTier = otpCfg.serviceTier === "regular" ? "regular" : "promo";
   let otpCountries = [...(state.otpCache?.countries || [])];
   let otpCurrentServices =
@@ -4205,6 +4223,9 @@ function openSettingsModal(initialTab = "general") {
       </button>
       <button type="button" class="modal-tab-btn ${activeTab === "otpcepat" ? "active" : ""}" data-settings-tab="otpcepat">
         ${ICONS.smartphone}<span>SMS OTP</span>
+      </button>
+      <button type="button" class="modal-tab-btn ${activeTab === "captcha" ? "active" : ""}" data-settings-tab="captcha">
+        ${ICONS.zap}<span>reCAPTCHA</span>
       </button>
     </div>
     <form id="formSettings">
@@ -4438,6 +4459,21 @@ function openSettingsModal(initialTab = "general") {
           </div>
           <span class="form-hint">Catatan: OTPCepat memesan <strong>nomor virtual baru</strong>. Jika Google langsung mengirim SMS ke nomor lama yang sudah tertaut di akun, ChromeBox tidak akan memasukkan kode 2FA — akan mencoba <code>Try another way</code> dulu atau menandai manual/skip.</span>
         </div>
+
+        <div id="settingsTabCaptcha" class="${activeTab === "captcha" ? "" : "hidden"}" style="display:flex;flex-direction:column;gap:12px;">
+          <label class="checkbox-row">
+            <input type="checkbox" id="captchaAutoSolveChk" ${captchaCfg.autoSolve !== false ? "checked" : ""} />
+            <span>Auto-solve reCAPTCHA saat auto-login (centang checkbox + audio challenge via Deepgram)</span>
+          </label>
+          <div class="form-field">
+            <label for="captchaDeepgramKeyInput">Deepgram API Key (opsional — kosongkan = pakai key cadangan / <code>D:\\survey\\settings.json</code>)</label>
+            <div style="display:flex;gap:6px;">
+              <input type="password" id="captchaDeepgramKeyInput" value="${esc(captchaCfg.deepgramApiKey || "")}" autocomplete="off" spellcheck="false" placeholder="Tempel API Key Deepgram (model nova-2)" style="flex:1;" />
+              <button type="button" class="btn-secondary" id="btnCaptchaToggleKey">Lihat</button>
+            </div>
+            <span class="form-hint">Dipakai untuk transkripsi audio tantangan reCAPTCHA. Key tidak pernah diunggah ke GitHub maupun dicatat di Live Logs.</span>
+          </div>
+        </div>
       </div>
       <div class="modal-footer modal-footer-split">
         <button type="button" class="btn-secondary" id="btnSettingsCheckUpdate">Cek Update Sekarang</button>
@@ -4458,6 +4494,7 @@ function openSettingsModal(initialTab = "general") {
   const tabProxyEl = document.getElementById("settingsTabProxy");
   const tabMailEl = document.getElementById("settingsTabMail");
   const tabOtpEl = document.getElementById("settingsTabOtpCepat");
+  const tabCaptchaEl = document.getElementById("settingsTabCaptcha");
   document.querySelectorAll("[data-settings-tab]").forEach((btn) => {
     btn.addEventListener("click", () => {
       activeTab = btn.getAttribute("data-settings-tab");
@@ -4468,8 +4505,15 @@ function openSettingsModal(initialTab = "general") {
       tabProxyEl.classList.toggle("hidden", activeTab !== "proxy");
       tabMailEl?.classList.toggle("hidden", activeTab !== "mail");
       tabOtpEl?.classList.toggle("hidden", activeTab !== "otpcepat");
+      tabCaptchaEl?.classList.toggle("hidden", activeTab !== "captcha");
       syncModalWidth();
     });
+  });
+
+  document.getElementById("btnCaptchaToggleKey")?.addEventListener("click", () => {
+    const inp = document.getElementById("captchaDeepgramKeyInput");
+    if (!inp) return;
+    inp.type = inp.type === "password" ? "text" : "password";
   });
 
   const otpCountrySel = document.getElementById("otpCountrySelect");
@@ -5015,13 +5059,19 @@ function openSettingsModal(initialTab = "general") {
     };
 
     try {
+      const updatedCaptchaConfig = {
+        autoSolve: Boolean(document.getElementById("captchaAutoSolveChk")?.checked),
+        deepgramApiKey: document.getElementById("captchaDeepgramKeyInput")?.value.trim() || "",
+      };
       const savedProxy = await invoke("save_proxy_config", { config: updatedProxyConfig });
       const savedMail = await invoke("save_mail_api_config", { config: updatedMailApiConfig });
       const savedOtp = await invoke("save_otpcepat_config", { config: updatedOtpCepatConfig });
+      const savedCaptcha = await invoke("save_captcha_config", { config: updatedCaptchaConfig });
       await invoke("update_settings", { settings: updatedSettings });
       state.proxyConfig = { ...state.proxyConfig, ...savedProxy };
       state.mailApiConfig = { ...state.mailApiConfig, ...savedMail };
       state.otpcepatConfig = { ...state.otpcepatConfig, ...savedOtp };
+      state.captchaConfig = { ...state.captchaConfig, ...savedCaptcha };
       state.avatars.clear();
       closeModal();
       showToast("Pengaturan ChromeBox, Proxy, Mail & SMS OTP disimpan", "success");
