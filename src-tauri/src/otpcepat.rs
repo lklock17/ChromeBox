@@ -397,6 +397,11 @@ pub fn otpcepat_get_services(
     parse_services_json(&body)
 }
 
+pub fn otpcepat_get_special_services(api_key: &str) -> Result<Vec<OtpCepatService>, String> {
+    let body = otpcepat_get(api_key, &[("action", "getSpecialServices")], 20)?;
+    parse_services_json(&body)
+}
+
 pub fn otpcepat_create_order(
     api_key: &str,
     country_id: &str,
@@ -486,6 +491,15 @@ mod tests {
         assert_eq!(svcs.len(), 1);
         assert_eq!(svcs[0].service_name, "Gmail/Youtube");
         assert_eq!(svcs[0].price, "950");
+
+        let promo_svcs = parse_services_json(
+            r#"{"status":true,"data":[{"serviceID":"161","serviceName":"Gmail/Youtube Special","price":"1250"}]}"#,
+        )
+        .expect("special services parse");
+        assert_eq!(promo_svcs.len(), 1);
+        assert_eq!(promo_svcs[0].service_id, "161");
+        assert_eq!(promo_svcs[0].service_name, "Gmail/Youtube Special");
+        assert_eq!(promo_svcs[0].price, "1250");
 
         // Boolean true status on get_order
         let ord = parse_order_json(

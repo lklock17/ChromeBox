@@ -26,6 +26,7 @@ const state = {
   otpcepatConfig: {
     autoEnabled: false,
     apiKey: "",
+    serviceTier: "promo",
     countryId: "",
     countryName: "",
     serviceId: "",
@@ -35,6 +36,7 @@ const state = {
   otpCache: {
     profile: null,
     countries: [],
+    specialServices: [],
     servicesByCountry: {},
     operatorsByCountry: {},
   },
@@ -540,6 +542,7 @@ async function loadDashboard(showNotify = false) {
     state.otpcepatConfig = {
       autoEnabled: false,
       apiKey: "",
+      serviceTier: "promo",
       countryId: "",
       countryName: "",
       serviceId: "",
@@ -553,7 +556,7 @@ async function loadDashboard(showNotify = false) {
     state.bulkCreate = data.bulkCreate || state.bulkCreate;
     state.proxyConfig = { ...state.proxyConfig, ...(data.proxyConfig || {}) };
     state.activeRelays = data.activeRelays || 0;
-    state.appVersion = data.appVersion || state.appVersion || "1.4.9";
+    state.appVersion = data.appVersion || state.appVersion || "1.4.10";
     state.extensionDir = data.extensionDir || "";
     state.settings = data.settings || state.settings;
     state.chromeExe = data.chromeExe || "";
@@ -2139,10 +2142,29 @@ async function pollOtpCepatOrder(orderId, silent = true) {
   }
 }
 
+function formatOtpCountryLabel(c) {
+  if (!c) return "";
+  const isIndo = String(c.countryId) === "6" || /wakanda/i.test(c.countryName || "");
+  return isIndo
+    ? `Indonesia — ${c.countryName} (ID ${c.countryId})`
+    : `${c.countryName} (ID ${c.countryId})`;
+}
+
+function formatIdrPrice(p) {
+  const num = Number(String(p || "").replace(/[^0-9]/g, ""));
+  if (!Number.isFinite(num) || num <= 0) return p ? `Rp ${p}` : "Rp 0";
+  return `Rp ${num.toLocaleString("id-ID")}`;
+}
+
 function renderOtpCepatView() {
   if (!el.otpCepatView) return;
   const cfg = state.otpcepatConfig || {};
-  const ready = Boolean(cfg.apiKey && cfg.countryId && cfg.serviceId);
+  const isPromo = (cfg.serviceTier || "promo") !== "regular";
+  const effectiveCountryId = isPromo ? cfg.countryId || "6" : cfg.countryId;
+  const effectiveCountryLabel = isPromo
+    ? "Indonesia — Wakanda (Indo)"
+    : cfg.countryName || effectiveCountryId || "-";
+  const ready = Boolean(cfg.apiKey && effectiveCountryId && cfg.serviceId);
   const prof = state.otpCache?.profile;
   const orders = state.otpActiveOrders || [];
 
@@ -2230,7 +2252,8 @@ function renderOtpCepatView() {
       <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;font-size:12.5px;">
         <span>
           Status Auto-SMS: <strong style="color:${cfg.autoEnabled && ready ? "#4ade80" : "#fcd34d"};">${cfg.autoEnabled && ready ? "AKTIF saat Auto-Login" : "Nonaktif / belum lengkap"}</strong>
-          ${cfg.countryName || cfg.countryId ? ` • Negara: <strong>${esc(cfg.countryName || cfg.countryId)}</strong>` : ""}
+          • Mode: <strong style="color:${isPromo ? "#6ee7b7" : "#93c5fd"};">${isPromo ? "Harga Promo" : "Prioritas / Reguler"}</strong>
+          • Negara: <strong>${esc(effectiveCountryLabel)}</strong>
           ${cfg.serviceName || cfg.serviceId ? ` • Layanan: <strong>${esc(cfg.serviceName || cfg.serviceId)}</strong>` : ""}
           ${cfg.operatorId ? ` • Operator: <strong>${esc(cfg.operatorId)}</strong>` : ""}
         </span>
@@ -4039,9 +4062,15 @@ function openSettingsModal(initialTab = "general") {
       : "general";
   const cfg = state.proxyConfig || {};
   const otpCfg = state.otpcepatConfig || {};
+  let otpServiceTier = otpCfg.serviceTier === "regular" ? "regular" : "promo";
   let otpCountries = [...(state.otpCache?.countries || [])];
-  let otpSelectedCountryId = otpCfg.countryId || "";
-  let otpSelectedCountryName = otpCfg.countryName || "";
+  let otpCurrentServices =
+    otpServiceTier === "promo"
+      ? [...(state.otpCache?.specialServices || [])]
+      : [...(state.otpCache?.servicesByCountry?.[otpCfg.countryId] || [])];
+  let otpSelectedCountryId = otpCfg.countryId || (otpServiceTier === "promo" ? "6" : "");
+  let otpSelectedCountryName =
+    otpCfg.countryName || (otpServiceTier === "promo" ? "Indonesia — Wakanda (Indo)" : "");
   let otpSelectedServiceId = otpCfg.serviceId || "";
   let otpSelectedServiceName = otpCfg.serviceName || "";
   let otpSelectedOperator = otpCfg.operatorId || "random";
@@ -4291,19 +4320,40 @@ function openSettingsModal(initialTab = "general") {
           <div id="otpConnectBox" class="proxy-test-box ${state.otpCache?.profile ? "ok" : "hidden"}">
             ${state.otpCache?.profile ? `<strong>Terhubung!</strong> ${esc(state.otpCache.profile.email)} • Saldo: <strong>${esc(state.otpCache.profile.saldo)}</strong>` : ""}
           </div>
+          <div class="form-field">
+            <label>Mode Harga OTPCepat</label>
+            <div class="proxy-source-cards">
+              <label class="proxy-source-card ${otpServiceTier === "promo" ? "selected" : ""}">
+                <input type="radio" name="otpTierMode" value="promo" ${otpServiceTier === "promo" ? "checked" : ""} />
+                <div>
+                  <strong>Harga Promo (Special)</strong>
+                  <div class="form-hint">Indonesia lebih murah (mis. Gmail Rp 1.250)</div>
+                </div>
+              </label>
+              <label class="proxy-source-card ${otpServiceTier === "regular" ? "selected" : ""}">
+                <input type="radio" name="otpTierMode" value="regular" ${otpServiceTier === "regular" ? "checked" : ""} />
+                <div>
+                  <strong>Prioritas / Reguler</strong>
+                  <div class="form-hint">Semua negara (Indo = Wakanda / ID 6)</div>
+                </div>
+              </label>
+            </div>
+          </div>
           <div class="flashproxy-grid">
             <div class="form-field">
               <label for="otpCountrySelect">Negara</label>
-              <select id="otpCountrySelect" class="select-control" style="width:100%;height:34px;">
+              <select id="otpCountrySelect" class="select-control" style="width:100%;height:34px;" ${otpServiceTier === "promo" ? "disabled" : ""}>
                 ${
-                  otpCountries.length > 0
+                  otpServiceTier === "promo"
+                    ? `<option value="6" data-name="Indonesia — Wakanda (Indo)" selected>Indonesia — Wakanda (Indo) (Promo)</option>`
+                    : otpCountries.length > 0
                     ? otpCountries
                         .map(
                           (c) =>
-                            `<option value="${esc(c.countryId)}" ${c.countryId === otpSelectedCountryId ? "selected" : ""}>${esc(c.countryName)} (ID ${esc(c.countryId)})</option>`
+                            `<option value="${esc(c.countryId)}" data-name="${esc(formatOtpCountryLabel(c))}" ${c.countryId === otpSelectedCountryId ? "selected" : ""}>${esc(formatOtpCountryLabel(c))}</option>`
                         )
                         .join("")
-                    : `<option value="${esc(otpSelectedCountryId)}">${otpSelectedCountryId ? esc(otpSelectedCountryName || `ID ${otpSelectedCountryId}`) : "-- Klik Cek Saldo & Negara --"}</option>`
+                    : `<option value="${esc(otpSelectedCountryId)}" data-name="${esc(otpSelectedCountryName)}">${otpSelectedCountryId ? esc(otpSelectedCountryName || `ID ${otpSelectedCountryId}`) : "-- Klik Cek Saldo & Negara --"}</option>`
                 }
               </select>
             </div>
@@ -4315,9 +4365,10 @@ function openSettingsModal(initialTab = "general") {
             </div>
           </div>
           <div class="form-field">
-            <label for="otpServiceSelect">Layanan (mis. Gmail/Youtube)</label>
+            <label for="otpServiceSearchInput">Cari &amp; Pilih Layanan (mis. Gmail/Youtube Special)</label>
+            <input type="text" id="otpServiceSearchInput" autocomplete="off" spellcheck="false" placeholder="Ketik untuk filter: gmail, google, wa, meta..." />
             <select id="otpServiceSelect" class="select-control" style="width:100%;height:34px;">
-              <option value="${esc(otpSelectedServiceId)}">${otpSelectedServiceId ? esc(otpSelectedServiceName || `ID ${otpSelectedServiceId}`) : "-- Pilih Negara terlebih dahulu --"}</option>
+              <option value="${esc(otpSelectedServiceId)}" data-name="${esc(otpSelectedServiceName)}">${otpSelectedServiceId ? esc(otpSelectedServiceName || `ID ${otpSelectedServiceId}`) : "-- Klik Cek Saldo & Negara --"}</option>
             </select>
           </div>
           <span class="form-hint">Catatan: OTPCepat memesan <strong>nomor virtual baru</strong>. Jika Google langsung mengirim SMS ke nomor lama yang sudah tertaut di akun, ChromeBox tidak akan memasukkan kode 2FA — akan mencoba <code>Try another way</code> dulu atau menandai manual/skip.</span>
@@ -4358,45 +4409,157 @@ function openSettingsModal(initialTab = "general") {
 
   const otpCountrySel = document.getElementById("otpCountrySelect");
   const otpServiceSel = document.getElementById("otpServiceSelect");
+  const otpServiceSearchInp = document.getElementById("otpServiceSearchInput");
   const otpOpSel = document.getElementById("otpOperatorSelect");
-  const loadOtpCountryDetails = async (apiKey, countryId) => {
-    if (!apiKey || !countryId) return;
-    try {
-      const [svcs, ops] = await Promise.all([
-        invoke("otpcepat_list_services", { apiKey, countryId }),
-        invoke("otpcepat_list_operators", { apiKey, countryId }),
-      ]);
-      state.otpCache.servicesByCountry[countryId] = svcs || [];
-      state.otpCache.operatorsByCountry[countryId] = ops || [];
 
-      if (otpServiceSel && Array.isArray(svcs)) {
-        const defaultGmail =
-          svcs.find((s) => s.serviceId === otpSelectedServiceId) ||
-          svcs.find((s) => /gmail|google|youtube/i.test(s.serviceName)) ||
-          svcs[0];
-        otpSelectedServiceId = defaultGmail?.serviceId || "";
-        otpSelectedServiceName = defaultGmail?.serviceName || "";
-        otpServiceSel.innerHTML = svcs
-          .map(
-            (s) =>
-              `<option value="${esc(s.serviceId)}" data-name="${esc(s.serviceName)}" ${s.serviceId === otpSelectedServiceId ? "selected" : ""}>${esc(s.serviceName)} — Rp ${esc(s.price)} (ID ${esc(s.serviceId)})</option>`
-          )
-          .join("");
+  const renderOtpServiceOptions = (list, filterText = "") => {
+    if (!otpServiceSel) return;
+    const q = String(filterText || "").trim().toLowerCase();
+    const filtered = q
+      ? (list || []).filter(
+          (s) =>
+            String(s.serviceName || "").toLowerCase().includes(q) ||
+            String(s.serviceId || "").includes(q)
+        )
+      : list || [];
+    if (filtered.length === 0) {
+      otpServiceSel.innerHTML = `<option value="">-- Tidak ada layanan cocok --</option>`;
+      return;
+    }
+    const preferred =
+      filtered.find((s) => s.serviceId === otpSelectedServiceId) ||
+      filtered.find((s) => /gmail\/youtube\s*special/i.test(s.serviceName)) ||
+      filtered.find((s) => /gmail|google|youtube/i.test(s.serviceName)) ||
+      filtered[0];
+    if (!q && preferred) {
+      otpSelectedServiceId = preferred.serviceId;
+      otpSelectedServiceName = preferred.serviceName;
+    }
+    otpServiceSel.innerHTML = filtered
+      .map(
+        (s) =>
+          `<option value="${esc(s.serviceId)}" data-name="${esc(s.serviceName)}" ${s.serviceId === otpSelectedServiceId ? "selected" : ""}>${esc(s.serviceName)} — ${esc(formatIdrPrice(s.price))} (ID ${esc(s.serviceId)})</option>`
+      )
+      .join("");
+    if (otpServiceSel.selectedIndex >= 0) {
+      const opt = otpServiceSel.options[otpServiceSel.selectedIndex];
+      if (opt && opt.value) {
+        otpSelectedServiceId = opt.value;
+        otpSelectedServiceName = opt.getAttribute("data-name") || otpSelectedServiceName;
       }
-      if (otpOpSel && Array.isArray(ops)) {
-        if (!ops.includes(otpSelectedOperator)) {
-          otpSelectedOperator = ops.includes("random") ? "random" : ops[0] || "random";
+    }
+  };
+
+  const renderOtpCountryOptions = () => {
+    if (!otpCountrySel) return;
+    if (otpServiceTier === "promo") {
+      otpCountrySel.disabled = true;
+      otpCountrySel.innerHTML = `<option value="6" data-name="Indonesia — Wakanda (Indo)" selected>Indonesia — Wakanda (Indo) (Promo)</option>`;
+      otpSelectedCountryId = "6";
+      otpSelectedCountryName = "Indonesia — Wakanda (Indo)";
+      return;
+    }
+    otpCountrySel.disabled = false;
+    if (otpCountries.length > 0) {
+      const picked =
+        otpCountries.find((c) => c.countryId === otpSelectedCountryId) ||
+        otpCountries.find((c) => String(c.countryId) === "6" || /indo/i.test(c.countryName)) ||
+        otpCountries[0];
+      otpSelectedCountryId = picked.countryId;
+      otpSelectedCountryName = formatOtpCountryLabel(picked);
+      otpCountrySel.innerHTML = otpCountries
+        .map(
+          (c) =>
+            `<option value="${esc(c.countryId)}" data-name="${esc(formatOtpCountryLabel(c))}" ${c.countryId === otpSelectedCountryId ? "selected" : ""}>${esc(formatOtpCountryLabel(c))}</option>`
+        )
+        .join("");
+    }
+  };
+
+  const renderOtpOperatorOptions = (ops) => {
+    if (!otpOpSel || !Array.isArray(ops)) return;
+    if (!ops.includes(otpSelectedOperator)) {
+      otpSelectedOperator = ops.includes("random") ? "random" : ops[0] || "random";
+    }
+    otpOpSel.innerHTML = ops
+      .map(
+        (op) => `<option value="${esc(op)}" ${op === otpSelectedOperator ? "selected" : ""}>${esc(op)}</option>`
+      )
+      .join("");
+  };
+
+  const loadOtpTierData = async (apiKey) => {
+    if (!apiKey) return;
+    try {
+      if (otpServiceTier === "promo") {
+        otpSelectedCountryId = "6";
+        otpSelectedCountryName = "Indonesia — Wakanda (Indo)";
+        renderOtpCountryOptions();
+        const [specialSvcs, ops] = await Promise.all([
+          state.otpCache.specialServices.length > 0
+            ? Promise.resolve(state.otpCache.specialServices)
+            : invoke("otpcepat_list_special_services", { apiKey }),
+          state.otpCache.operatorsByCountry["6"]?.length > 0
+            ? Promise.resolve(state.otpCache.operatorsByCountry["6"])
+            : invoke("otpcepat_list_operators", { apiKey, countryId: "6" }),
+        ]);
+        state.otpCache.specialServices = specialSvcs || [];
+        state.otpCache.operatorsByCountry["6"] = ops || [];
+        otpCurrentServices = state.otpCache.specialServices;
+        otpSelectedServiceId = "";
+        renderOtpServiceOptions(otpCurrentServices, otpServiceSearchInp?.value || "");
+        renderOtpOperatorOptions(ops || ["random"]);
+      } else {
+        if (otpCountries.length === 0) {
+          otpCountries = (await invoke("otpcepat_list_countries", { apiKey })) || [];
+          state.otpCache.countries = otpCountries;
         }
-        otpOpSel.innerHTML = ops
-          .map(
-            (op) => `<option value="${esc(op)}" ${op === otpSelectedOperator ? "selected" : ""}>${esc(op)}</option>`
-          )
-          .join("");
+        renderOtpCountryOptions();
+        const cid = otpSelectedCountryId || "6";
+        const [svcs, ops] = await Promise.all([
+          state.otpCache.servicesByCountry[cid]?.length > 0
+            ? Promise.resolve(state.otpCache.servicesByCountry[cid])
+            : invoke("otpcepat_list_services", { apiKey, countryId: cid }),
+          state.otpCache.operatorsByCountry[cid]?.length > 0
+            ? Promise.resolve(state.otpCache.operatorsByCountry[cid])
+            : invoke("otpcepat_list_operators", { apiKey, countryId: cid }),
+        ]);
+        state.otpCache.servicesByCountry[cid] = svcs || [];
+        state.otpCache.operatorsByCountry[cid] = ops || [];
+        otpCurrentServices = svcs || [];
+        otpSelectedServiceId = "";
+        renderOtpServiceOptions(otpCurrentServices, otpServiceSearchInp?.value || "");
+        renderOtpOperatorOptions(ops || ["random"]);
       }
     } catch (err) {
       showToast(String(err), "error");
     }
   };
+
+  if (otpCurrentServices.length > 0) {
+    renderOtpServiceOptions(otpCurrentServices, "");
+  }
+  if (state.otpCache.operatorsByCountry[otpSelectedCountryId || "6"]?.length > 0) {
+    renderOtpOperatorOptions(state.otpCache.operatorsByCountry[otpSelectedCountryId || "6"]);
+  }
+
+  document.querySelectorAll('input[name="otpTierMode"]').forEach((radio) => {
+    radio.addEventListener("change", async () => {
+      otpServiceTier = radio.value === "regular" ? "regular" : "promo";
+      document.querySelectorAll('input[name="otpTierMode"]').forEach((r) => {
+        r.closest(".proxy-source-card")?.classList.toggle("selected", r.checked);
+      });
+      renderOtpCountryOptions();
+      const key = document.getElementById("otpApiKeyInput")?.value.trim() || "";
+      if (key) {
+        await loadOtpTierData(key);
+      }
+    });
+  });
+
+  otpServiceSearchInp?.addEventListener("input", () => {
+    renderOtpServiceOptions(otpCurrentServices, otpServiceSearchInp.value);
+  });
 
   document.getElementById("btnOtpToggleKey")?.addEventListener("click", (e) => {
     const inp = document.getElementById("otpApiKeyInput");
@@ -4406,11 +4569,25 @@ function openSettingsModal(initialTab = "general") {
     e.currentTarget.textContent = isPw ? "Sembunyi" : "Lihat";
   });
 
-  otpCountrySel?.addEventListener("change", () => {
+  otpCountrySel?.addEventListener("change", async () => {
     otpSelectedCountryId = otpCountrySel.value;
     otpSelectedCountryName = otpCountrySel.options[otpCountrySel.selectedIndex]?.getAttribute("data-name") || "";
     const key = document.getElementById("otpApiKeyInput")?.value.trim() || "";
-    loadOtpCountryDetails(key, otpSelectedCountryId);
+    if (!key || !otpSelectedCountryId || otpServiceTier === "promo") return;
+    try {
+      const [svcs, ops] = await Promise.all([
+        invoke("otpcepat_list_services", { apiKey: key, countryId: otpSelectedCountryId }),
+        invoke("otpcepat_list_operators", { apiKey: key, countryId: otpSelectedCountryId }),
+      ]);
+      state.otpCache.servicesByCountry[otpSelectedCountryId] = svcs || [];
+      state.otpCache.operatorsByCountry[otpSelectedCountryId] = ops || [];
+      otpCurrentServices = svcs || [];
+      otpSelectedServiceId = "";
+      renderOtpServiceOptions(otpCurrentServices, otpServiceSearchInp?.value || "");
+      renderOtpOperatorOptions(ops || ["random"]);
+    } catch (err) {
+      showToast(String(err), "error");
+    }
   });
 
   otpServiceSel?.addEventListener("change", () => {
@@ -4433,33 +4610,20 @@ function openSettingsModal(initialTab = "general") {
     btn.disabled = true;
     btn.textContent = "Menghubungkan...";
     box.className = "proxy-test-box";
-    box.textContent = "Mengecek saldo & daftar negara OTPCepat...";
+    box.textContent = "Mengecek saldo, negara & layanan promo OTPCepat...";
     try {
-      const [profile, countries] = await Promise.all([
+      const [profile, countries, specialSvcs] = await Promise.all([
         invoke("otpcepat_check_balance", { apiKey: key }),
         invoke("otpcepat_list_countries", { apiKey: key }),
+        invoke("otpcepat_list_special_services", { apiKey: key }),
       ]);
       state.otpCache.profile = profile;
       otpCountries = countries || [];
       state.otpCache.countries = otpCountries;
+      state.otpCache.specialServices = specialSvcs || [];
       box.className = "proxy-test-box ok";
-      box.innerHTML = `<strong>Terhubung!</strong> ${esc(profile.email)} • Saldo: <strong>${esc(profile.saldo)}</strong> (${otpCountries.length} negara)`;
-
-      if (otpCountrySel && otpCountries.length > 0) {
-        const picked =
-          otpCountries.find((c) => c.countryId === otpSelectedCountryId) ||
-          otpCountries.find((c) => /indonesia/i.test(c.countryName)) ||
-          otpCountries[0];
-        otpSelectedCountryId = picked.countryId;
-        otpSelectedCountryName = picked.countryName;
-        otpCountrySel.innerHTML = otpCountries
-          .map(
-            (c) =>
-              `<option value="${esc(c.countryId)}" data-name="${esc(c.countryName)}" ${c.countryId === otpSelectedCountryId ? "selected" : ""}>${esc(c.countryName)} (ID ${esc(c.countryId)})</option>`
-          )
-          .join("");
-        await loadOtpCountryDetails(key, otpSelectedCountryId);
-      }
+      box.innerHTML = `<strong>Terhubung!</strong> ${esc(profile.email)} • Saldo: <strong>${esc(profile.saldo)}</strong> (${otpCountries.length} negara • ${state.otpCache.specialServices.length} layanan promo)`;
+      await loadOtpTierData(key);
     } catch (err) {
       box.className = "proxy-test-box err";
       box.textContent = `Gagal: ${err}`;
@@ -4769,11 +4933,14 @@ function openSettingsModal(initialTab = "general") {
     const updatedOtpCepatConfig = {
       autoEnabled: Boolean(document.getElementById("otpAutoEnabledChk")?.checked),
       apiKey: document.getElementById("otpApiKeyInput")?.value.trim() || "",
-      countryId: otpCountrySel?.value.trim() || otpSelectedCountryId || "",
+      serviceTier: otpServiceTier,
+      countryId: otpServiceTier === "promo" ? "6" : otpCountrySel?.value.trim() || otpSelectedCountryId || "",
       countryName:
-        otpCountrySel?.options[otpCountrySel.selectedIndex]?.getAttribute("data-name") ||
-        otpSelectedCountryName ||
-        "",
+        otpServiceTier === "promo"
+          ? "Indonesia — Wakanda (Indo)"
+          : otpCountrySel?.options[otpCountrySel.selectedIndex]?.getAttribute("data-name") ||
+            otpSelectedCountryName ||
+            "",
       serviceId: otpServiceSel?.value.trim() || otpSelectedServiceId || "",
       serviceName:
         otpServiceSel?.options[otpServiceSel.selectedIndex]?.getAttribute("data-name") ||
@@ -5672,7 +5839,8 @@ function bindEvents() {
     }
     if (e.target.closest("#btnOtpOrderNow") || e.target.closest("#btnOtpOrderNowEmpty")) {
       const cfg = state.otpcepatConfig || {};
-      if (!cfg.apiKey || !cfg.countryId || !cfg.serviceId) {
+      const effCountryId = (cfg.serviceTier || "promo") !== "regular" ? cfg.countryId || "6" : cfg.countryId;
+      if (!cfg.apiKey || !effCountryId || !cfg.serviceId) {
         openSettingsModal("otpcepat");
         return;
       }
@@ -5681,7 +5849,7 @@ function bindEvents() {
       try {
         const ord = await invoke("otpcepat_order_number", {
           apiKey: cfg.apiKey,
-          countryId: cfg.countryId,
+          countryId: effCountryId,
           serviceId: cfg.serviceId,
           operatorId: cfg.operatorId || "random",
         });

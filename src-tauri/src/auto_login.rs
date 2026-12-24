@@ -1531,9 +1531,16 @@ pub(super) fn run_auto_login_worker(
         .lock()
         .map(|s| s.otpcepat_config.clone())
         .unwrap_or_default();
+    let otp_effective_country = if otp_cfg.country_id.trim().is_empty()
+        && !otp_cfg.service_tier.trim().eq_ignore_ascii_case("regular")
+    {
+        "6".to_string()
+    } else {
+        otp_cfg.country_id.trim().to_string()
+    };
     let otp_ready = otp_cfg.auto_enabled
         && !otp_cfg.api_key.trim().is_empty()
-        && !otp_cfg.country_id.trim().is_empty()
+        && !otp_effective_country.is_empty()
         && !otp_cfg.service_id.trim().is_empty();
     let mut otp_guard = CancelOtpCepatOnDrop {
         api_key: otp_cfg.api_key.clone(),
@@ -2015,7 +2022,7 @@ pub(super) fn run_auto_login_worker(
                     );
                     match otpcepat_create_order(
                         &otp_cfg.api_key,
-                        &otp_cfg.country_id,
+                        &otp_effective_country,
                         &otp_cfg.service_id,
                         &otp_cfg.operator_id,
                     ) {

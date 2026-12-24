@@ -22,8 +22,8 @@ use forwarder::{
 use logger::{AppLogger, LogEntry};
 use otpcepat::{
     otpcepat_create_order, otpcepat_get_balance, otpcepat_get_countries, otpcepat_get_operators,
-    otpcepat_get_services, otpcepat_get_status, otpcepat_set_status, OtpCepatCountry,
-    OtpCepatOrder, OtpCepatOrderStatus, OtpCepatProfile, OtpCepatService,
+    otpcepat_get_services, otpcepat_get_special_services, otpcepat_get_status, otpcepat_set_status,
+    OtpCepatCountry, OtpCepatOrder, OtpCepatOrderStatus, OtpCepatProfile, OtpCepatService,
 };
 
 use chrome::{
@@ -2605,11 +2605,23 @@ fn save_otpcepat_config(
         .data
         .lock()
         .map_err(|_| "Gagal mengunci state aplikasi".to_string())?;
+    let tier = if config.service_tier.trim().eq_ignore_ascii_case("regular") {
+        "regular".to_string()
+    } else {
+        "promo".to_string()
+    };
+    let mut country_id = config.country_id.trim().to_string();
+    let mut country_name = config.country_name.trim().to_string();
+    if tier == "promo" && country_id.is_empty() {
+        country_id = "6".to_string();
+        country_name = "Indonesia — Wakanda (Indo)".to_string();
+    }
     let cleaned = OtpCepatConfig {
         auto_enabled: config.auto_enabled,
         api_key: config.api_key.trim().to_string(),
-        country_id: config.country_id.trim().to_string(),
-        country_name: config.country_name.trim().to_string(),
+        service_tier: tier,
+        country_id,
+        country_name,
         service_id: config.service_id.trim().to_string(),
         service_name: config.service_name.trim().to_string(),
         operator_id: if config.operator_id.trim().is_empty() {
@@ -2655,6 +2667,13 @@ async fn otpcepat_list_services(
     tauri::async_runtime::spawn_blocking(move || otpcepat_get_services(&api_key, &country_id))
         .await
         .map_err(|e| format!("Gagal memuat daftar layanan OTPCepat: {e}"))?
+}
+
+#[tauri::command]
+async fn otpcepat_list_special_services(api_key: String) -> Result<Vec<OtpCepatService>, String> {
+    tauri::async_runtime::spawn_blocking(move || otpcepat_get_special_services(&api_key))
+        .await
+        .map_err(|e| format!("Gagal memuat daftar layanan promo OTPCepat: {e}"))?
 }
 
 #[tauri::command]
@@ -3083,6 +3102,7 @@ pub fn run() {
             otpcepat_list_countries,
             otpcepat_list_operators,
             otpcepat_list_services,
+            otpcepat_list_special_services,
             otpcepat_order_number,
             otpcepat_check_order,
             otpcepat_update_order_status,

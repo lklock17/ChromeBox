@@ -207,6 +207,10 @@ fn default_otpcepat_operator() -> String {
     "random".to_string()
 }
 
+fn default_otpcepat_tier() -> String {
+    "promo".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OtpCepatConfig {
@@ -214,6 +218,8 @@ pub struct OtpCepatConfig {
     pub auto_enabled: bool,
     #[serde(default)]
     pub api_key: String,
+    #[serde(default = "default_otpcepat_tier")]
+    pub service_tier: String,
     #[serde(default)]
     pub country_id: String,
     #[serde(default)]
@@ -231,6 +237,7 @@ impl Default for OtpCepatConfig {
         Self {
             auto_enabled: false,
             api_key: String::new(),
+            service_tier: default_otpcepat_tier(),
             country_id: String::new(),
             country_name: String::new(),
             service_id: String::new(),
