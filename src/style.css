@@ -1588,7 +1588,7 @@ button {
 .profile-row {
   position: relative;
   display: grid;
-  grid-template-columns: 36px minmax(150px, 1.1fr) minmax(210px, 1.8fr) auto auto;
+  grid-template-columns: 28px 36px minmax(150px, 1.1fr) minmax(210px, 1.8fr) auto auto;
   align-items: center;
   gap: 12px;
   padding: 9px 14px;
@@ -3321,4 +3321,206 @@ button {
   align-items: center;
   gap: 6px;
   flex-wrap: wrap;
+}
+
+/* ---------------- Selection Bar & Bulk Delete ---------------- */
+.selection-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 8px 14px;
+  margin: 0 20px 8px;
+  border-radius: var(--radius-md);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  flex-shrink: 0;
+  transition: border-color 0.15s ease, background 0.15s ease;
+}
+
+.selection-bar.has-selection {
+  border-color: rgba(59, 130, 246, 0.45);
+  background: rgba(30, 41, 59, 0.92);
+}
+
+.selection-bar-left,
+.selection-bar-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.select-all-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-block-size: 28px;
+  padding: 0 4px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-primary);
+  cursor: pointer;
+  user-select: none;
+}
+
+.item-select-wrap {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-inline-size: 28px;
+  min-block-size: 28px;
+  border-radius: 6px;
+  cursor: pointer;
+  user-select: none;
+  flex-shrink: 0;
+}
+
+.item-select-wrap:hover {
+  background: rgba(148, 163, 184, 0.14);
+}
+
+.item-select-spacer {
+  display: inline-block;
+  width: 28px;
+  flex-shrink: 0;
+}
+
+.select-checkbox {
+  accent-color: #3b82f6;
+  inline-size: 16px;
+  block-size: 16px;
+  margin: 0;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.select-checkbox:focus-visible {
+  outline: 2px solid #60a5fa;
+  outline-offset: 2px;
+}
+
+.profile-row.is-selected,
+.profile-card.is-selected {
+  border-color: rgba(59, 130, 246, 0.6);
+  background: rgba(59, 130, 246, 0.1);
+}
+
+.profile-row.is-selected:hover,
+.profile-card.is-selected:hover {
+  border-color: rgba(96, 165, 250, 0.78);
+  background: rgba(59, 130, 246, 0.15);
+}
+
+.sel-count-pill,
+.sel-ok-pill,
+.sel-warn-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 9px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 600;
+}
+
+.sel-count-pill {
+  color: #dbeafe;
+  background: rgba(59, 130, 246, 0.18);
+  border: 1px solid rgba(59, 130, 246, 0.35);
+}
+
+.sel-ok-pill {
+  color: #93c5fd;
+  background: rgba(59, 130, 246, 0.12);
+  border: 1px solid rgba(59, 130, 246, 0.28);
+}
+
+.sel-warn-pill {
+  color: #fcd34d;
+  background: rgba(245, 158, 11, 0.16);
+  border: 1px solid rgba(245, 158, 11, 0.4);
+}
+
+.btn-bulk-delete {
+  padding: 5px 11px;
+  font-size: 12px;
+  height: 28px;
+}
+
+.delete-warning-box {
+  padding: 11px 13px;
+  border-radius: 10px;
+  background: rgba(245, 158, 11, 0.12);
+  border: 1px solid rgba(245, 158, 11, 0.45);
+  color: #fde68a;
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+
+.bulk-delete-preview {
+  max-height: 160px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  background: rgba(11, 15, 23, 0.55);
+  border: 1px solid var(--border-subtle);
+}
+
+.bulk-delete-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--text-primary);
+}
+
+.bulk-delete-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.bulk-delete-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+
+.bulk-delete-more {
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  padding-top: 2px;
+}
+
+.bulk-delete-progress {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.bulk-delete-track {
+  width: 100%;
+  height: 6px;
+  border-radius: 999px;
+  background: rgba(148, 163, 184, 0.2);
+  overflow: hidden;
+}
+
+.bulk-delete-fill {
+  height: 100%;
+  width: 0%;
+  background: #ef4444;
+  transition: width 0.15s ease;
 }

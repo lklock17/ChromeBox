@@ -123,6 +123,7 @@ const state = {
   openStandard: new Set(),
   openCustom: new Set(),
   expandedAccounts: new Set(),
+  selectedProfiles: new Set(),
   activeFilter: "all",
   search: "",
   logs: [],
@@ -179,6 +180,7 @@ const el = {
   bulkCreateBar: document.getElementById("bulkCreateBar"),
   contextBanner: document.getElementById("contextBanner"),
   errorBanner: document.getElementById("errorBanner"),
+  selectionBar: document.getElementById("selectionBar"),
   profileContainer: document.getElementById("profileContainer"),
   auth2faView: document.getElementById("auth2faView"),
   otpCepatView: document.getElementById("otpCepatView"),
@@ -565,7 +567,7 @@ async function loadDashboard(showNotify = false) {
     state.bulkCreate = data.bulkCreate || state.bulkCreate;
     state.proxyConfig = { ...state.proxyConfig, ...(data.proxyConfig || {}) };
     state.activeRelays = data.activeRelays || 0;
-    state.appVersion = data.appVersion || state.appVersion || "1.4.22";
+    state.appVersion = data.appVersion || state.appVersion || "1.4.23";
     state.extensionDir = data.extensionDir || "";
     state.settings = data.settings || state.settings;
     state.chromeExe = data.chromeExe || "";
@@ -1380,6 +1382,74 @@ function collectTargetsFromItems(items, onlyUnchecked = false) {
     }
   }
   return targets;
+}
+
+function isItemDeletable(item) {
+  return item.kind === "custom" || (!item.splitAccount && item.directory.toLowerCase() !== "default");
+}
+
+function selectionKeyOf(item) {
+  return `${item.kind}::${item.kind === "custom" ? item.id : item.directory}`;
+}
+
+function isItemLoggedOut(item) {
+  return (item?.authStatus || "logged_out") === "logged_out";
+}
+
+function getSelectedVisibleItems(items) {
+  return items.filter((i) => isItemDeletable(i) && state.selectedProfiles.has(selectionKeyOf(i)));
+}
+
+function renderSelectionBar(items) {
+  if (!el.selectionBar) return;
+  const deletable = (items || []).filter(isItemDeletable);
+  if (deletable.length === 0) {
+    el.selectionBar.classList.add("hidden");
+    el.selectionBar.classList.remove("has-selection");
+    el.selectionBar.innerHTML = "";
+    return;
+  }
+
+  const selected = deletable.filter((i) => state.selectedProfiles.has(selectionKeyOf(i)));
+  const nonLogoutSelected = selected.filter((i) => !isItemLoggedOut(i));
+  const visibleLogout = deletable.filter(isItemLoggedOut);
+  const allChecked = selected.length === deletable.length;
+
+  const statusBadge =
+    selected.length === 0
+      ? ""
+      : nonLogoutSelected.length > 0
+      ? `<span class="sel-warn-pill">⚠️ ${nonLogoutSelected.length} bukan Logout</span>`
+      : `<span class="sel-ok-pill">Semua Logout</span>`;
+
+  const rightActions =
+    selected.length > 0
+      ? `
+        <button type="button" class="mini-pill-btn gray" id="btnClearSelection">Batal Pilih</button>
+        <button type="button" class="btn-danger btn-bulk-delete" id="btnDeleteSelected">${ICONS.trash}<span>Hapus Terpilih (${selected.length})</span></button>
+      `
+      : visibleLogout.length > 0 && visibleLogout.length < deletable.length
+      ? `<button type="button" class="mini-pill-btn gray" id="btnSelectLogoutOnly">Pilih yang Logout (${visibleLogout.length})</button>`
+      : "";
+
+  el.selectionBar.innerHTML = `
+    <div class="selection-bar-left">
+      <label for="chkSelectAllFiltered" class="select-all-wrap">
+        <input type="checkbox" id="chkSelectAllFiltered" class="select-checkbox" ${allChecked ? "checked" : ""} />
+        <span>Pilih Semua (${deletable.length})</span>
+      </label>
+      ${selected.length > 0 ? `<span class="sel-count-pill"><strong>${selected.length}</strong> dipilih</span>` : ""}
+      ${statusBadge}
+    </div>
+    <div class="selection-bar-right">${rightActions}</div>
+  `;
+
+  const chk = el.selectionBar.querySelector("#chkSelectAllFiltered");
+  if (chk) {
+    chk.indeterminate = selected.length > 0 && selected.length < deletable.length;
+  }
+  el.selectionBar.classList.toggle("has-selection", selected.length > 0);
+  el.selectionBar.classList.remove("hidden");
 }
 
 function renderContextBanner(visibleCount) {
@@ -2278,6 +2348,10 @@ function renderProfiles() {
   if (state.activeFilter === "otpcepat") {
     el.contextBanner.classList.add("hidden");
     el.contextBanner.innerHTML = "";
+    if (el.selectionBar) {
+      el.selectionBar.classList.add("hidden");
+      el.selectionBar.innerHTML = "";
+    }
     el.profileContainer.classList.add("hidden");
     el.profileContainer.innerHTML = "";
     el.emptyState.classList.add("hidden");
@@ -2300,6 +2374,10 @@ function renderProfiles() {
   if (state.activeFilter === "authenticator") {
     el.contextBanner.classList.add("hidden");
     el.contextBanner.innerHTML = "";
+    if (el.selectionBar) {
+      el.selectionBar.classList.add("hidden");
+      el.selectionBar.innerHTML = "";
+    }
     el.profileContainer.classList.add("hidden");
     el.profileContainer.innerHTML = "";
     el.emptyState.classList.add("hidden");
@@ -2326,6 +2404,7 @@ function renderProfiles() {
   renderContextBanner(items.length);
 
   if (items.length === 0) {
+    renderSelectionBar([]);
     el.profileContainer.innerHTML = "";
     el.emptyState.classList.remove("hidden");
     if (state.search.trim()) {
@@ -2350,6 +2429,7 @@ function renderProfiles() {
   }
 
   el.emptyState.classList.add("hidden");
+  renderSelectionBar(items);
   const isList = state.settings.viewMode === "list";
   el.profileContainer.className = isList ? "profile-list" : "profile-grid";
 
@@ -2366,9 +2446,16 @@ function renderProfiles() {
                 .join("")
             : `<div class="acct-empty">Tidak ada akun Google login</div>`;
         const isOpen = isItemOpen(item);
+        const deletable = isItemDeletable(item);
+        const selKey = selectionKeyOf(item);
+        const isSelected = deletable && state.selectedProfiles.has(selKey);
+        const selectControl = deletable
+          ? `<label class="item-select-wrap" data-select-wrap="1" title="Pilih profil"><input type="checkbox" class="select-checkbox item-select-checkbox" data-select-key="${esc(selKey)}" aria-label="Pilih ${esc(item.displayName)}" ${isSelected ? "checked" : ""} /></label>`
+          : `<span class="item-select-spacer"></span>`;
 
         return `
-          <div class="profile-row ${isOpen ? "is-open" : ""}" style="--card-accent:${esc(item.accentColor)}" data-launch-kind="${item.kind}" data-launch-dir="${esc(item.directory)}" data-launch-slot="${item.splitAccount ? esc(item.targetAuthuser ?? "") : ""}" data-launch-email="${item.splitAccount ? esc(item.targetEmail) : ""}">
+          <div class="profile-row ${isOpen ? "is-open" : ""} ${isSelected ? "is-selected" : ""}" style="--card-accent:${esc(item.accentColor)}" data-launch-kind="${item.kind}" data-launch-dir="${esc(item.directory)}" data-launch-slot="${item.splitAccount ? esc(item.targetAuthuser ?? "") : ""}" data-launch-email="${item.splitAccount ? esc(item.targetEmail) : ""}">
+            ${selectControl}
             ${renderAvatarHtml(item)}
             <div class="card-titles">
               <div class="row-name-line">
@@ -2391,10 +2478,17 @@ function renderProfiles() {
         const folderChip = `<span class="chip">${esc(item.folderLabel)}</span>`;
         const noteHtml = item.note ? `<div class="card-note">${esc(item.note)}</div>` : "";
         const isOpen = isItemOpen(item);
+        const deletable = isItemDeletable(item);
+        const selKey = selectionKeyOf(item);
+        const isSelected = deletable && state.selectedProfiles.has(selKey);
+        const selectControl = deletable
+          ? `<label class="item-select-wrap" data-select-wrap="1" title="Pilih profil"><input type="checkbox" class="select-checkbox item-select-checkbox" data-select-key="${esc(selKey)}" aria-label="Pilih ${esc(item.displayName)}" ${isSelected ? "checked" : ""} /></label>`
+          : "";
 
         return `
-          <div class="profile-card ${isOpen ? "is-open" : ""}" style="--card-accent:${esc(item.accentColor)}" data-launch-kind="${item.kind}" data-launch-dir="${esc(item.directory)}" data-launch-slot="${item.splitAccount ? esc(item.targetAuthuser ?? "") : ""}" data-launch-email="${item.splitAccount ? esc(item.targetEmail) : ""}">
+          <div class="profile-card ${isOpen ? "is-open" : ""} ${isSelected ? "is-selected" : ""}" style="--card-accent:${esc(item.accentColor)}" data-launch-kind="${item.kind}" data-launch-dir="${esc(item.directory)}" data-launch-slot="${item.splitAccount ? esc(item.targetAuthuser ?? "") : ""}" data-launch-email="${item.splitAccount ? esc(item.targetEmail) : ""}">
             <div class="card-head">
+              ${selectControl}
               ${renderAvatarHtml(item)}
               <div class="card-titles">
                 <div class="card-name ${agNameClass(item.agStatus)}">${esc(item.displayName)}</div>
@@ -3171,18 +3265,25 @@ function openDeleteProfileConfirmModal(directory) {
     emails.push(p.email);
   }
   const emailSummary = emails.length > 0 ? emails.join(", ") : "Tidak ada akun login";
+  const isLoggedOut = isItemLoggedOut(p);
+  const warningHtml = !isLoggedOut
+    ? `<div class="delete-warning-box" role="alert"><strong>⚠️ Profil ini TIDAK sedang Logout!</strong><br/>Status saat ini: <strong>${esc(authLabel(p.authStatus))}</strong>. Yakin ingin menghapus profil ini secara permanen?</div>`
+    : "";
+  const confirmLabel = isLoggedOut ? "Hapus Permanen" : "Ya, Tetap Hapus";
 
   openModal(`
     <div class="modal-header">
-      <h2>Hapus Profil Chrome</h2>
+      <h2>${isLoggedOut ? "Hapus Profil Chrome" : "⚠️ Peringatan: Profil Tidak Logout"}</h2>
       <button class="icon-btn-sm" data-close-modal>${ICONS.close}</button>
     </div>
     <div class="modal-body">
+      ${warningHtml}
       <p style="color:var(--text-primary);font-size:13px;">
         Yakin ingin menghapus permanen profil <strong>${esc(displayTitle)}</strong>?
       </p>
       <div class="mode-preview-pill">
         <div><strong>Folder:</strong> ${esc(p.directory)}</div>
+        <div><strong>Status:</strong> ${esc(authLabel(p.authStatus))}</div>
         <div><strong>Akun:</strong> ${esc(emailSummary)}</div>
       </div>
       <span class="form-hint" style="color:#fca5a5;">
@@ -3190,8 +3291,8 @@ function openDeleteProfileConfirmModal(directory) {
       </span>
     </div>
     <div class="modal-footer">
-      <button type="button" class="btn-secondary" data-close-modal>Batal</button>
-      <button type="button" class="btn-danger" id="btnConfirmDeleteProfile">${ICONS.trash}<span>Hapus Permanen</span></button>
+      <button type="button" class="btn-secondary" data-close-modal autofocus>Batal</button>
+      <button type="button" class="btn-danger" id="btnConfirmDeleteProfile">${ICONS.trash}<span>${confirmLabel}</span></button>
     </div>
   `);
 
@@ -3202,14 +3303,212 @@ function openDeleteProfileConfirmModal(directory) {
     try {
       await invoke("delete_chrome_profile", { directory: p.directory });
       state.avatars.delete(p.directory);
+      state.selectedProfiles.delete(`standard::${p.directory}`);
       closeModal();
       showToast(`Profil "${displayTitle}" (${p.directory}) berhasil dihapus`, "success");
       await loadDashboard(false);
     } catch (err) {
       confirmBtn.disabled = false;
-      confirmBtn.innerHTML = `${ICONS.trash}<span>Hapus Permanen</span>`;
+      confirmBtn.innerHTML = `${ICONS.trash}<span>${confirmLabel}</span>`;
       showToast(String(err), "error");
     }
+  });
+}
+
+function openDeleteCustomConfirmModal(id) {
+  const targetCp = state.customProfiles.find((p) => p.id === id);
+  if (!targetCp) return;
+  const displayTitle = targetCp.name || targetCp.chromeName || id;
+  const deleteFolder = Boolean(
+    targetCp?.userDataDir?.toLowerCase().includes("proxy_profiles")
+  );
+  const isLoggedOut = isItemLoggedOut(targetCp);
+  const warningHtml = !isLoggedOut
+    ? `<div class="delete-warning-box" role="alert"><strong>⚠️ Profil custom ini TIDAK sedang Logout!</strong><br/>Status saat ini: <strong>${esc(authLabel(targetCp.authStatus))}</strong>. Yakin ingin menghapus profil ini?</div>`
+    : "";
+  const confirmLabel = isLoggedOut ? "Hapus Profil Custom" : "Ya, Tetap Hapus";
+
+  openModal(`
+    <div class="modal-header">
+      <h2>${isLoggedOut ? "Hapus Profil Custom" : "⚠️ Peringatan: Profil Tidak Logout"}</h2>
+      <button class="icon-btn-sm" data-close-modal>${ICONS.close}</button>
+    </div>
+    <div class="modal-body">
+      ${warningHtml}
+      <p style="color:var(--text-primary);font-size:13px;">
+        Yakin ingin menghapus profil custom <strong>${esc(displayTitle)}</strong>?
+      </p>
+      <div class="mode-preview-pill">
+        <div><strong>Status:</strong> ${esc(authLabel(targetCp.authStatus))}</div>
+        <div><strong>Folder:</strong> ${esc(targetCp.userDataDir || "-")}</div>
+      </div>
+      <span class="form-hint" style="color:#fca5a5;">
+        ${
+          deleteFolder
+            ? "Folder profil terkelola di proxy_profiles akan ikut dihapus permanen."
+            : "Entri profil akan dihapus dari ChromeBox (folder asli di disk tetap aman)."
+        }
+      </span>
+    </div>
+    <div class="modal-footer">
+      <button type="button" class="btn-secondary" data-close-modal autofocus>Batal</button>
+      <button type="button" class="btn-danger" id="btnConfirmDeleteCustom">${ICONS.trash}<span>${confirmLabel}</span></button>
+    </div>
+  `);
+
+  const confirmBtn = document.getElementById("btnConfirmDeleteCustom");
+  confirmBtn.addEventListener("click", async () => {
+    confirmBtn.disabled = true;
+    confirmBtn.textContent = "Menghapus...";
+    try {
+      await invoke("delete_custom_profile", { id, deleteFolder });
+      state.selectedProfiles.delete(`custom::${id}`);
+      closeModal();
+      showToast(`Profil custom "${displayTitle}" dihapus`, "success");
+      await loadDashboard(false);
+    } catch (err) {
+      confirmBtn.disabled = false;
+      confirmBtn.innerHTML = `${ICONS.trash}<span>${confirmLabel}</span>`;
+      showToast(String(err), "error");
+    }
+  });
+}
+
+function openBulkDeleteConfirmModal(selectedItems) {
+  if (!Array.isArray(selectedItems) || selectedItems.length === 0) return;
+  const logoutItems = selectedItems.filter(isItemLoggedOut);
+  const nonLogoutItems = selectedItems.filter((i) => !isItemLoggedOut(i));
+  const hasNonLogout = nonLogoutItems.length > 0;
+
+  const previewSource = hasNonLogout ? nonLogoutItems : selectedItems;
+  const previewLimit = hasNonLogout ? 8 : 6;
+  const previewRows = previewSource
+    .slice(0, previewLimit)
+    .map(
+      (item) => `
+        <div class="bulk-delete-row">
+          <span class="bulk-delete-name">${esc(item.displayName)}</span>
+          <span class="bulk-delete-meta">
+            <span class="auth-pill auth-${esc(item.authStatus)}">${esc(authLabel(item.authStatus))}</span>
+            <span>${esc(item.folderLabel)}</span>
+          </span>
+        </div>
+      `
+    )
+    .join("");
+  const extraCount = previewSource.length - previewLimit;
+  const extraHtml =
+    extraCount > 0
+      ? `<div class="bulk-delete-more">... dan ${extraCount} profil ${hasNonLogout ? "tidak Logout " : ""}lainnya</div>`
+      : "";
+
+  const warningHtml = hasNonLogout
+    ? `<div class="delete-warning-box" role="alert">${
+        logoutItems.length === 0
+          ? `Semua <strong>${nonLogoutItems.length} profil</strong> yang dipilih <strong>TIDAK sedang Logout</strong> (masih Login Aktif / Paused). Yakin ingin menghapus semuanya secara permanen?`
+          : `<strong>${nonLogoutItems.length} dari ${selectedItems.length} profil</strong> yang dipilih <strong>TIDAK sedang Logout</strong> (masih Login Aktif / Paused), sedangkan ${logoutItems.length} lainnya berstatus Logout. Yakin ingin tetap menghapus semuanya?`
+      }</div>`
+    : "";
+
+  openModal(`
+    <div class="modal-header">
+      <h2>${
+        hasNonLogout
+          ? "⚠️ Peringatan: Ada Profil Tidak Logout"
+          : `Hapus ${selectedItems.length} Profil Logout`
+      }</h2>
+      <button class="icon-btn-sm" data-close-modal id="btnBulkDeleteClose">${ICONS.close}</button>
+    </div>
+    <div class="modal-body">
+      ${warningHtml}
+      <p style="color:var(--text-primary);font-size:13px;">
+        ${
+          hasNonLogout
+            ? "Daftar profil yang TIDAK berstatus Logout:"
+            : `Yakin ingin menghapus permanen <strong>${selectedItems.length} profil Logout</strong> yang dipilih?`
+        }
+      </p>
+      <div class="bulk-delete-preview">${previewRows}${extraHtml}</div>
+      <span class="form-hint" style="color:#fca5a5;">
+        Folder profil Chrome beserta seluruh data login, cookie, dan riwayat di dalamnya akan dihapus permanen. Pastikan jendela Chrome profil terkait sudah ditutup.
+      </span>
+      <div id="bulkDeleteProgress" class="bulk-delete-progress hidden">
+        <span id="bulkDeleteProgressText">Menghapus 0/${selectedItems.length}...</span>
+        <div class="bulk-delete-track"><div class="bulk-delete-fill" id="bulkDeleteProgressFill"></div></div>
+      </div>
+    </div>
+    <div class="modal-footer">
+      <button type="button" class="btn-secondary" data-close-modal id="btnBulkDeleteCancel" autofocus>Batal</button>
+      ${
+        hasNonLogout && logoutItems.length > 0
+          ? `<button type="button" class="btn-secondary" id="btnBulkDeleteLogoutOnly">Hapus yang Logout Saja (${logoutItems.length})</button>`
+          : ""
+      }
+      <button type="button" class="btn-danger" id="btnBulkDeleteAll">${ICONS.trash}<span>${
+    hasNonLogout
+      ? `Ya, Tetap Hapus Semua (${selectedItems.length})`
+      : `Hapus Permanen (${selectedItems.length})`
+  }</span></button>
+    </div>
+  `);
+
+  const executeBulkDelete = async (targets) => {
+    const btnAll = document.getElementById("btnBulkDeleteAll");
+    const btnLogoutOnly = document.getElementById("btnBulkDeleteLogoutOnly");
+    const btnCancel = document.getElementById("btnBulkDeleteCancel");
+    const btnClose = document.getElementById("btnBulkDeleteClose");
+    const progWrap = document.getElementById("bulkDeleteProgress");
+    const progText = document.getElementById("bulkDeleteProgressText");
+    const progFill = document.getElementById("bulkDeleteProgressFill");
+
+    if (btnAll) btnAll.disabled = true;
+    if (btnLogoutOnly) btnLogoutOnly.disabled = true;
+    if (btnCancel) btnCancel.disabled = true;
+    if (btnClose) btnClose.disabled = true;
+    progWrap?.classList.remove("hidden");
+
+    let deleted = 0;
+    let failed = 0;
+    const total = targets.length;
+    for (let i = 0; i < total; i++) {
+      const item = targets[i];
+      if (progText) progText.textContent = `Menghapus ${i + 1}/${total}: ${item.displayName}...`;
+      try {
+        if (item.kind === "custom") {
+          const deleteFolder = Boolean(
+            item.customUserDataDir?.toLowerCase().includes("proxy_profiles")
+          );
+          await invoke("delete_custom_profile", { id: item.id, deleteFolder });
+        } else {
+          await invoke("delete_chrome_profile", { directory: item.directory });
+          state.avatars.delete(item.directory);
+        }
+        state.selectedProfiles.delete(selectionKeyOf(item));
+        deleted += 1;
+      } catch (err) {
+        failed += 1;
+        console.warn("Gagal hapus profil:", item.displayName, err);
+      }
+      if (progFill) progFill.style.width = `${Math.round(((i + 1) / total) * 100)}%`;
+    }
+
+    closeModal();
+    await loadDashboard(false);
+    if (failed > 0) {
+      showToast(
+        `${deleted} profil dihapus, ${failed} gagal — pastikan jendela Chrome profil tsb sudah ditutup`,
+        "error"
+      );
+    } else {
+      showToast(`${deleted} profil berhasil dihapus`, "success");
+    }
+  };
+
+  document.getElementById("btnBulkDeleteAll")?.addEventListener("click", () => {
+    executeBulkDelete(selectedItems);
+  });
+  document.getElementById("btnBulkDeleteLogoutOnly")?.addEventListener("click", () => {
+    executeBulkDelete(logoutItems);
   });
 }
 
@@ -5273,6 +5572,7 @@ function bindEvents() {
   document.querySelectorAll(".sidebar .nav-item[data-filter]").forEach((btn) => {
     btn.addEventListener("click", () => {
       state.activeFilter = btn.getAttribute("data-filter");
+      state.selectedProfiles.clear();
       renderSidebarCountsAndGroups();
       renderProfiles();
     });
@@ -5300,6 +5600,7 @@ function bindEvents() {
     if (filterBtn) {
       const name = filterBtn.getAttribute("data-group-filter");
       state.activeFilter = `group:${name}`;
+      state.selectedProfiles.clear();
       renderSidebarCountsAndGroups();
       renderProfiles();
     }
@@ -5361,6 +5662,7 @@ function bindEvents() {
   el.btnSplitMode.addEventListener("click", toggleSplitMode);
   el.btnOpenAuth2fa?.addEventListener("click", () => {
     state.activeFilter = state.activeFilter === "authenticator" ? "all" : "authenticator";
+    state.selectedProfiles.clear();
     renderSidebarCountsAndGroups();
     renderProfiles();
   });
@@ -5537,7 +5839,66 @@ function bindEvents() {
     }
   });
 
+  el.selectionBar?.addEventListener("change", (e) => {
+    const chk = e.target.closest("#chkSelectAllFiltered");
+    if (!chk) return;
+    const deletable = getCombinedItems().filter(isItemDeletable);
+    if (chk.checked) {
+      for (const item of deletable) {
+        state.selectedProfiles.add(selectionKeyOf(item));
+      }
+    } else {
+      for (const item of deletable) {
+        state.selectedProfiles.delete(selectionKeyOf(item));
+      }
+    }
+    renderProfiles();
+  });
+
+  el.selectionBar?.addEventListener("click", (e) => {
+    if (e.target.closest("#btnClearSelection")) {
+      state.selectedProfiles.clear();
+      renderProfiles();
+      return;
+    }
+    if (e.target.closest("#btnSelectLogoutOnly")) {
+      const deletable = getCombinedItems().filter(isItemDeletable);
+      state.selectedProfiles.clear();
+      for (const item of deletable) {
+        if (isItemLoggedOut(item)) {
+          state.selectedProfiles.add(selectionKeyOf(item));
+        }
+      }
+      renderProfiles();
+      return;
+    }
+    if (e.target.closest("#btnDeleteSelected")) {
+      const selected = getSelectedVisibleItems(getCombinedItems());
+      if (selected.length > 0) {
+        openBulkDeleteConfirmModal(selected);
+      }
+    }
+  });
+
+  el.profileContainer.addEventListener("change", (e) => {
+    const chk = e.target.closest(".item-select-checkbox");
+    if (!chk) return;
+    const key = chk.getAttribute("data-select-key");
+    if (!key) return;
+    if (chk.checked) {
+      state.selectedProfiles.add(key);
+    } else {
+      state.selectedProfiles.delete(key);
+    }
+    const host = chk.closest(".profile-row, .profile-card");
+    if (host) host.classList.toggle("is-selected", chk.checked);
+    renderSelectionBar(getCombinedItems());
+  });
+
   el.profileContainer.addEventListener("click", async (e) => {
+    if (e.target.closest("[data-select-wrap]") || e.target.matches(".item-select-checkbox")) {
+      return;
+    }
     const actionBtn = e.target.closest("[data-action]");
     if (actionBtn) {
       e.stopPropagation();
@@ -5653,17 +6014,7 @@ function bindEvents() {
       } else if (action === "delete-standard") {
         openDeleteProfileConfirmModal(id);
       } else if (action === "delete-custom") {
-        try {
-          const targetCp = state.customProfiles.find((p) => p.id === id);
-          const deleteFolder = Boolean(
-            targetCp?.userDataDir?.toLowerCase().includes("proxy_profiles")
-          );
-          await invoke("delete_custom_profile", { id, deleteFolder });
-          showToast("Profil custom dihapus");
-          await loadDashboard(false);
-        } catch (err) {
-          showToast(String(err), "error");
-        }
+        openDeleteCustomConfirmModal(id);
       }
       return;
     }
