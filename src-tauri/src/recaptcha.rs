@@ -4,6 +4,10 @@
 //! Karena auto-login ChromeBox menggerakkan Chrome asli via Windows UI Automation
 //! (tanpa Playwright), solver ini terhubung ke Chrome lewat CDP (Chrome DevTools
 //! Protocol) memakai WebSocket minimal berbasis `std::net::TcpStream`.
+//!
+//! Catatan penting: iframe reCAPTCHA (anchor/bframe) adalah OOPIF sehingga TIDAK
+//! muncul di `Page.getFrameTree`; target-nya diambil dari endpoint HTTP `/json/list`
+//! (type `iframe`) dan masing-masing punya WebSocket CDP sendiri.
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde_json::{json, Value};
@@ -14,6 +18,7 @@ use std::process::Command;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const DEEPGRAM_URL: &str = "https://api.deepgram.com/v1/listen?model=nova-2&smart_format=true";
+const PREFERRED_CDP_PORT: u16 = 9222;
 
 /// Key cadangan bawaan (failover) — sama seperti di browser_login.py.
 const BACKUP_DEEPGRAM_KEYS: [&str; 2] = [
@@ -78,6 +83,15 @@ pub fn pick_free_port() -> u16 {
         .and_then(|l| l.local_addr().ok())
         .map(|a| a.port())
         .unwrap_or(0)
+}
+
+/// Port CDP yang dipakai saat launch Chrome: utamakan 9222 (agar bisa dipakai ulang
+/// oleh proses Chrome berikutnya), fallback ke port acak bila 9222 sedang terpakai.
+pub fn choose_cdp_port() -> u16 {
+    if TcpListener::bind(("127.0.0.1", PREFERRED_CDP_PORT)).is_ok() {
+        return PREFERRED_CDP_PORT;
+    }
+    pick_free_port()
 }
 
 pub fn clean_transcript(raw: &str) -> String {
@@ -223,6 +237,7 @@ fn transcribe_audio(
     })
 }
 
+
 // ---------------------------------------------------------------------------
 // Minimal WebSocket + CDP (Chrome DevTools Protocol) client
 // ---------------------------------------------------------------------------
@@ -230,8 +245,8 @@ fn transcribe_audio(
 fn http_get_local(port: u16, path: &str) -> Result<String, String> {
     let mut stream = TcpStream::connect(("127.0.0.1", port))
         .map_err(|e| format!("gagal konek CDP 127.0.0.1:{port}: {e}"))?;
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(2500)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(2500)));
     let req = format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
     stream
         .write_all(req.as_bytes())
@@ -245,6 +260,12 @@ fn http_get_local(port: u16, path: &str) -> Result<String, String> {
         return Err("respons HTTP CDP tidak valid".to_string());
     };
     let head = &text[..idx];
+    if !head.starts_with("HTTP/1.1 200") && !head.starts_with("HTTP/1.0 200") {
+        return Err(format!(
+            "CDP HTTP {}",
+            head.lines().next().unwrap_or("").trim()
+        ));
+    }
     let mut body = text[idx + 4..].to_string();
     let content_len = head.lines().find_map(|line| {
         let (k, v) = line.split_once(':')?;
@@ -453,13 +474,12 @@ impl CdpClient {
         Err(format!("tidak ada respons CDP untuk {method}"))
     }
 
-    /// Evaluasi JS di execution context (frame / isolated world) tertentu.
-    pub fn eval(&mut self, ctx: i64, expr: &str) -> Result<Value, String> {
+    /// Evaluasi JS di default execution context target ini (page utama atau iframe target).
+    pub fn eval(&mut self, expr: &str) -> Result<Value, String> {
         let res = self.call(
             "Runtime.evaluate",
             json!({
                 "expression": expr,
-                "contextId": ctx,
                 "returnByValue": true,
                 "awaitPromise": true,
                 "userGesture": true
@@ -488,22 +508,7 @@ struct Rect {
     h: f64,
 }
 
-fn eval_bool(cdp: &mut CdpClient, ctx: i64, js: &str) -> bool {
-    cdp.eval(ctx, js)
-        .ok()
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false)
-}
-
-fn eval_str(cdp: &mut CdpClient, ctx: i64, js: &str) -> String {
-    cdp.eval(ctx, js)
-        .ok()
-        .and_then(|v| v.as_str().map(|s| s.to_string()))
-        .unwrap_or_default()
-}
-
-fn eval_rect(cdp: &mut CdpClient, ctx: i64, js: &str) -> Option<Rect> {
-    let val = cdp.eval(ctx, js).ok()?;
+fn value_to_rect(val: &Value) -> Option<Rect> {
     let obj = val.as_object()?;
     Some(Rect {
         x: obj.get("x")?.as_f64()?,
@@ -513,11 +518,24 @@ fn eval_rect(cdp: &mut CdpClient, ctx: i64, js: &str) -> Option<Rect> {
     })
 }
 
+fn eval_value(cdp: &mut CdpClient, js: &str) -> Value {
+    cdp.eval(js).unwrap_or(Value::Null)
+}
+
+fn eval_bool(cdp: &mut CdpClient, js: &str) -> bool {
+    eval_value(cdp, js).as_bool().unwrap_or(false)
+}
+
+fn eval_rect(cdp: &mut CdpClient, js: &str) -> Option<Rect> {
+    value_to_rect(&cdp.eval(js).ok()?)
+}
+
 fn mouse_click(cdp: &mut CdpClient, x: f64, y: f64) {
     let _ = cdp.call(
         "Input.dispatchMouseEvent",
         json!({ "type": "mousePressed", "x": x, "y": y, "button": "left", "clickCount": 1 }),
     );
+    std::thread::sleep(Duration::from_millis(60));
     let _ = cdp.call(
         "Input.dispatchMouseEvent",
         json!({ "type": "mouseReleased", "x": x, "y": y, "button": "left", "clickCount": 1 }),
@@ -525,81 +543,33 @@ fn mouse_click(cdp: &mut CdpClient, x: f64, y: f64) {
 }
 
 
-struct RcFrames {
-    root_id: String,
-    anchor_id: Option<String>,
-    bframe_id: Option<String>,
+// ---------------------------------------------------------------------------
+// Target discovery (page + iframe OOPIF reCAPTCHA) via HTTP /json/list
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Default)]
+pub struct RcTargets {
+    pub page_ws: Option<String>,
+    pub anchor_ws: Option<String>,
+    pub bframe_ws: Option<String>,
 }
 
-fn rc_frames(cdp: &mut CdpClient) -> RcFrames {
-    let mut out = RcFrames {
-        root_id: String::new(),
-        anchor_id: None,
-        bframe_id: None,
-    };
-    let Ok(res) = cdp.call("Page.getFrameTree", json!({})) else {
+/// Parse daftar target CDP (`/json/list`).
+/// - `page`: tab login (diutamakan yang URL-nya memuat `prefer_job_id`, mis. "login-6")
+/// - `anchor` / `bframe`: iframe reCAPTCHA (OOPIF, punya WebSocket sendiri)
+pub fn parse_targets(list_json: &str, prefer_job_id: &str) -> RcTargets {
+    let mut out = RcTargets::default();
+    let Ok(val) = serde_json::from_str::<Value>(list_json.trim()) else {
         return out;
     };
-    let tree = res.get("frameTree").cloned().unwrap_or(Value::Null);
-    walk_frame_tree(&tree, &mut out, 0);
-    out
-}
-
-fn walk_frame_tree(node: &Value, out: &mut RcFrames, depth: usize) {
-    let Some(frame) = node.get("frame") else {
-        return;
+    let Some(arr) = val.as_array() else {
+        return out;
     };
-    let id = frame
-        .get("id")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
-    let url = frame
-        .get("url")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_lowercase();
-    if depth == 0 {
-        out.root_id = id.clone();
-    }
-    if url.contains("recaptcha") && url.contains("anchor") {
-        out.anchor_id = Some(id.clone());
-    }
-    if url.contains("bframe") {
-        out.bframe_id = Some(id.clone());
-    }
-    if let Some(children) = node.get("childFrames").and_then(Value::as_array) {
-        for child in children {
-            walk_frame_tree(child, out, depth + 1);
-        }
-    }
-}
+    let prefer_lc = prefer_job_id.trim().to_lowercase();
+    let mut best_page: Option<(i32, String)> = None;
 
-fn create_world(cdp: &mut CdpClient, frame_id: &str) -> Option<i64> {
-    if frame_id.is_empty() {
-        return None;
-    }
-    let res = cdp
-        .call(
-            "Page.createIsolatedWorld",
-            json!({
-                "frameId": frame_id,
-                "worldName": "chromebox_recaptcha",
-                "grantUniveralAccess": true
-            }),
-        )
-        .ok()?;
-    res.get("executionContextId").and_then(Value::as_i64)
-}
-
-fn pick_page_ws_url(list_json: &str) -> Option<String> {
-    let list: Value = serde_json::from_str(list_json.trim()).ok()?;
-    let arr = list.as_array()?;
-    let mut fallback: Option<String> = None;
     for item in arr {
-        if item.get("type").and_then(Value::as_str) != Some("page") {
-            continue;
-        }
+        let ttype = item.get("type").and_then(Value::as_str).unwrap_or("");
         let url = item.get("url").and_then(Value::as_str).unwrap_or("");
         let ws = item
             .get("webSocketDebuggerUrl")
@@ -609,14 +579,114 @@ fn pick_page_ws_url(list_json: &str) -> Option<String> {
             continue;
         }
         let lc = url.to_lowercase();
-        if lc.contains("accounts.google.com") || lc.contains("google.com") {
-            return Some(ws.to_string());
+
+        if ttype == "iframe" {
+            if lc.contains("recaptcha") && lc.contains("anchor") && out.anchor_ws.is_none() {
+                out.anchor_ws = Some(ws.to_string());
+            } else if lc.contains("bframe") && out.bframe_ws.is_none() {
+                out.bframe_ws = Some(ws.to_string());
+            }
+            continue;
         }
-        if !lc.starts_with("devtools://") && fallback.is_none() {
-            fallback = Some(ws.to_string());
+        if ttype != "page" {
+            continue;
+        }
+        if !(lc.starts_with("http://") || lc.starts_with("https://")) {
+            continue;
+        }
+        let mut score: i32 = 1;
+        if lc.contains("google.com") {
+            score = 30;
+        }
+        if lc.contains("accounts.google.com") {
+            score = 50;
+        }
+        if !prefer_lc.is_empty() && lc.contains(&prefer_lc) {
+            score += 100;
+        }
+        if best_page.as_ref().map(|(s, _)| score > *s).unwrap_or(true) {
+            best_page = Some((score, ws.to_string()));
         }
     }
-    fallback
+
+    out.page_ws = best_page.map(|(_, ws)| ws);
+    out
+}
+
+fn fetch_targets(port: u16, prefer: &str) -> Result<RcTargets, String> {
+    let raw = http_get_local(port, "/json/list")?;
+    let parsed = parse_targets(&raw, prefer);
+    if parsed.page_ws.is_none() && parsed.anchor_ws.is_none() && parsed.bframe_ws.is_none() {
+        return Err("CDP tidak mengembalikan target halaman".to_string());
+    }
+    Ok(parsed)
+}
+
+/// Pastikan port benar-benar server CDP Chrome (bukan layanan lain yang kebetulan memakai port).
+fn port_has_cdp(port: u16) -> bool {
+    match http_get_local(port, "/json/version") {
+        Ok(body) => serde_json::from_str::<Value>(body.trim())
+            .map(|v| v.get("Browser").and_then(Value::as_str).is_some())
+            .unwrap_or(false),
+        Err(_) => false,
+    }
+}
+
+/// Port dari file `DevToolsActivePort` (ditulis Chrome bila remote debugging aktif).
+fn devtools_file_ports() -> Vec<u16> {
+    let mut out: Vec<u16> = Vec::new();
+    let mut dirs: Vec<std::path::PathBuf> = Vec::new();
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        dirs.push(Path::new(&local).join("Google").join("Chrome").join("User Data"));
+        dirs.push(Path::new(&local).join("Chromium").join("User Data"));
+    }
+    for dir in dirs {
+        if let Ok(raw) = std::fs::read_to_string(dir.join("DevToolsActivePort")) {
+            if let Some(first) = raw.lines().next() {
+                if let Ok(p) = first.trim().parse::<u16>() {
+                    if p > 0 && !out.contains(&p) {
+                        out.push(p);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn cdp_candidate_ports(job_port: u16) -> Vec<u16> {
+    let mut out: Vec<u16> = Vec::new();
+    let mut push = |p: u16| {
+        if p != 0 && !out.contains(&p) {
+            out.push(p);
+        }
+    };
+    push(job_port);
+    push(PREFERRED_CDP_PORT);
+    for p in devtools_file_ports() {
+        push(p);
+    }
+    out
+}
+
+fn connect_cdp(job_port: u16, prefer: &str) -> Result<(u16, RcTargets), String> {
+    let candidates = cdp_candidate_ports(job_port);
+    let mut last_err = String::from("CDP Chrome tidak bisa dihubungi");
+    for _ in 0..6 {
+        for &port in &candidates {
+            if !port_has_cdp(port) {
+                continue;
+            }
+            match fetch_targets(port, prefer) {
+                Ok(t) if t.page_ws.is_some() => return Ok((port, t)),
+                Ok(t) if t.anchor_ws.is_some() || t.bframe_ws.is_some() => return Ok((port, t)),
+                Ok(_) => last_err = "Tab login tidak ditemukan di CDP".to_string(),
+                Err(e) => last_err = e,
+            }
+        }
+        std::thread::sleep(Duration::from_millis(350));
+    }
+    Err(last_err)
 }
 
 
@@ -637,7 +707,7 @@ const JS_ANCHOR_STATE: &str = r#"(() => {
   const anchor = document.querySelector('#recaptcha-anchor') || cb;
   const checked = anchor.getAttribute('aria-checked') === 'true';
   const r = cb.getBoundingClientRect();
-  return { found: r.width > 0 && r.height > 0, checked: checked };
+  return { found: r.width > 0 && r.height > 0, checked: checked, x: r.left, y: r.top, w: r.width, h: r.height };
 })()"#;
 
 const JS_CLICK_CHECKBOX: &str = r#"(() => {
@@ -675,6 +745,18 @@ const JS_BFRAME_IFRAME_RECT: &str = r#"(() => {
     return { x: r.left, y: r.top, w: r.width, h: r.height };
   }
   return null;
+})()"#;
+
+/// Element challenge (image select / audio) sedang tampil di dalam bframe.
+const JS_CHALLENGE_VISIBLE: &str = r#"(() => {
+  const sels = ['#rc-imageselect', '#recaptcha-audio-button', '#audio-response', '#recaptcha-verify-button'];
+  for (const s of sels) {
+    const el = document.querySelector(s);
+    if (!el) continue;
+    const r = el.getBoundingClientRect();
+    if (r.width > 0 && r.height > 0) return true;
+  }
+  return false;
 })()"#;
 
 const JS_AUDIO_INPUT_VISIBLE: &str = r#"(() => {
@@ -753,223 +835,141 @@ fn js_fill_and_verify(code: &str) -> String {
 
 
 // ---------------------------------------------------------------------------
-// Solver utama (alur sama dengan browser_login.py: CaptchaSolver.solve)
+// Solver (mirror browser_login.py: CaptchaSolver.solve)
 // ---------------------------------------------------------------------------
 
-fn connect_cdp(port: u16) -> Result<CdpClient, String> {
-    let mut last_err = String::new();
-    for _ in 0..20 {
-        match http_get_local(port, "/json/list") {
-            Ok(raw) => match pick_page_ws_url(&raw) {
-                Some(ws) => match CdpClient::connect_ws_url(&ws) {
-                    Ok(client) => return Ok(client),
-                    Err(e) => last_err = e,
-                },
-                None => last_err = "Tab login tidak ditemukan di CDP".to_string(),
-            },
-            Err(e) => last_err = e,
+struct RcSolver {
+    port: u16,
+    prefer: String,
+    page: CdpClient,
+}
+
+impl RcSolver {
+    fn targets(&self) -> RcTargets {
+        fetch_targets(self.port, &self.prefer).unwrap_or_default()
+    }
+
+    fn password_visible(&mut self) -> bool {
+        eval_bool(&mut self.page, JS_PASSWORD_VISIBLE)
+    }
+
+    fn click_page(&mut self, x: f64, y: f64) {
+        mouse_click(&mut self.page, x, y);
+    }
+
+    fn page_rect(&mut self, js: &str) -> Option<Rect> {
+        eval_rect(&mut self.page, js)
+    }
+
+    /// Evaluasi JS di dalam frame anchor (target iframe sendiri).
+    fn anchor_eval(&mut self, js: &str) -> Option<Value> {
+        let ws = self.targets().anchor_ws?;
+        let mut client = CdpClient::connect_ws_url(&ws).ok()?;
+        client.eval(js).ok()
+    }
+
+    /// Evaluasi JS di dalam frame bframe (target iframe sendiri).
+    fn bframe_eval(&mut self, js: &str) -> Option<Value> {
+        let ws = self.targets().bframe_ws?;
+        let mut client = CdpClient::connect_ws_url(&ws).ok()?;
+        client.eval(js).ok()
+    }
+
+    fn bframe_rect(&mut self, js: &str) -> Option<Rect> {
+        value_to_rect(&self.bframe_eval(js)?)
+    }
+
+    /// Challenge (gambar/audio) sedang terbuka di bframe?
+    fn challenge_open(&mut self) -> bool {
+        if self.page_rect(JS_BFRAME_IFRAME_RECT).is_some() {
+            return true;
         }
-        std::thread::sleep(Duration::from_millis(500));
-    }
-    Err(if last_err.is_empty() {
-        "CDP Chrome tidak bisa dihubungi".to_string()
-    } else {
-        last_err
-    })
-}
-
-fn password_visible_now(cdp: &mut CdpClient) -> bool {
-    let frames = rc_frames(cdp);
-    match create_world(cdp, &frames.root_id) {
-        Some(ctx) => eval_bool(cdp, ctx, JS_PASSWORD_VISIBLE),
-        None => false,
+        self.bframe_eval(JS_CHALLENGE_VISIBLE)
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
     }
 }
 
-/// Klik checkbox reCAPTCHA di frame anchor. Return `true` bila sudah tercentang
-/// (langsung green checkmark) sehingga solver bisa lanjut.
-fn click_anchor_checkbox(
-    cdp: &mut CdpClient,
-    frames: &RcFrames,
-    root_ctx: i64,
-    log: &mut dyn FnMut(&str),
-) -> bool {
-    let Some(anchor_id) = frames.anchor_id.clone() else {
-        return false;
-    };
-    let Some(actx) = create_world(cdp, &anchor_id) else {
-        return false;
-    };
-    let state = cdp.eval(actx, JS_ANCHOR_STATE).unwrap_or(Value::Null);
-    if state.get("checked").and_then(Value::as_bool).unwrap_or(false) {
+/// Klik checkbox reCAPTCHA. Return `true` bila checkbox sudah tercentang sebelumnya
+/// (dan tombol Next sudah diklik).
+fn click_anchor_checkbox(s: &mut RcSolver, log: &mut dyn FnMut(&str)) -> bool {
+    let state = s.anchor_eval(JS_ANCHOR_STATE).unwrap_or(Value::Null);
+    if state
+        .get("checked")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
         log("[+] [Captcha] reCAPTCHA sudah tercentang.");
-        let _ = eval_bool(cdp, root_ctx, JS_CLICK_NEXT);
+        let _ = eval_bool(&mut s.page, JS_CLICK_NEXT);
+        std::thread::sleep(Duration::from_millis(1200));
         return true;
     }
-    if !state.get("found").and_then(Value::as_bool).unwrap_or(false) {
-        log("[!] [Captcha] Checkbox reCAPTCHA belum terlihat di halaman...");
+    let cb_rect = value_to_rect(&state);
+    if let Some(iframe) = s.page_rect(JS_ANCHOR_IFRAME_RECT) {
+        let (rel_x, rel_y) = match cb_rect {
+            Some(b) => (b.x + b.w / 2.0, b.y + b.h / 2.0),
+            None => (28.0, iframe.h / 2.0),
+        };
+        let x = iframe.x + rel_x;
+        let y = iframe.y + rel_y;
+        s.click_page(x, y);
+        log(&format!(
+            "[*] [Captcha] Mengklik checkbox reCAPTCHA via mouse ({x:.0},{y:.0})..."
+        ));
         return false;
     }
-    if let Some(rect) = eval_rect(cdp, root_ctx, JS_ANCHOR_IFRAME_RECT) {
-        let x = rect.x + 28.0;
-        let y = rect.y + rect.h / 2.0;
-        mouse_click(cdp, x, y);
-        log("[*] [Captcha] Mengklik checkbox reCAPTCHA via mouse...");
-        return false;
-    }
-    if eval_bool(cdp, actx, JS_CLICK_CHECKBOX) {
-        log("[*] [Captcha] Mengklik checkbox reCAPTCHA via JS...");
-    } else {
-        log("[!] [Captcha] Checkbox reCAPTCHA tidak bisa diklik");
-    }
-    false
-}
-
-fn wait_challenge_frame(cdp: &mut CdpClient) -> Option<i64> {
-    for _ in 0..4 {
-        let f = rc_frames(cdp);
-        if let Some(fid) = f.bframe_id.clone() {
-            if let Some(ctx) = create_world(cdp, &fid) {
-                return Some(ctx);
-            }
-        }
-        std::thread::sleep(Duration::from_millis(1000));
-    }
-    None
-}
-
-
-/// Selesaikan reCAPTCHA (checkbox + audio challenge via Deepgram) di Chrome yang
-/// dibuka dengan `--remote-debugging-port=<port>`.
-pub fn solve_recaptcha(port: u16, keys: &[String], log: &mut dyn FnMut(&str)) -> bool {
-    if port == 0 {
-        log("[!] [Captcha] Port CDP belum disetel untuk Chrome ini");
-        return false;
-    }
-    let mut cdp = match connect_cdp(port) {
-        Ok(c) => c,
-        Err(e) => {
-            log(&format!("[!] [Captcha] {e}"));
+    if let Some(v) = s.anchor_eval(JS_CLICK_CHECKBOX) {
+        if v.as_bool().unwrap_or(false) {
+            log("[*] [Captcha] Mengklik checkbox reCAPTCHA via JS...");
             return false;
         }
-    };
-
-    for retry in 0..3 {
-        if password_visible_now(&mut cdp) {
-            log("[+] [Captcha] Halaman password terdeteksi. Captcha selesai.");
-            return true;
-        }
-        let frames = rc_frames(&mut cdp);
-        let Some(root_ctx) = create_world(&mut cdp, &frames.root_id) else {
-            std::thread::sleep(Duration::from_millis(800));
-            continue;
-        };
-        let mut bframe_ctx = frames
-            .bframe_id
-            .clone()
-            .and_then(|fid| create_world(&mut cdp, &fid));
-
-        if bframe_ctx.is_none() {
-            if frames.anchor_id.is_none() {
-                log(&format!(
-                    "[!] [Captcha] Frame reCAPTCHA belum muncul (percobaan {}/3)...",
-                    retry + 1
-                ));
-                std::thread::sleep(Duration::from_millis(1200));
-                continue;
-            }
-            if click_anchor_checkbox(&mut cdp, &frames, root_ctx, log) {
-                std::thread::sleep(Duration::from_millis(1200));
-                return true;
-            }
-            std::thread::sleep(Duration::from_millis(3500));
-            if password_visible_now(&mut cdp) {
-                log("[+] [Captcha] Halaman password terdeteksi. Captcha selesai.");
-                return true;
-            }
-
-            let f2 = rc_frames(&mut cdp);
-            if f2.bframe_id.is_none() {
-                if let Some(aid) = f2.anchor_id.clone() {
-                    if let Some(actx) = create_world(&mut cdp, &aid) {
-                        let st = cdp.eval(actx, JS_ANCHOR_STATE).unwrap_or(Value::Null);
-                        if st.get("checked").and_then(Value::as_bool).unwrap_or(false) {
-                            log("[+] [Captcha] reCAPTCHA langsung tercentang (green checkmark)!");
-                            if let Some(rctx) = create_world(&mut cdp, &f2.root_id) {
-                                let _ = eval_bool(&mut cdp, rctx, JS_CLICK_NEXT);
-                            }
-                            std::thread::sleep(Duration::from_millis(1200));
-                            return true;
-                        }
-                    }
-                }
-            }
-
-            match wait_challenge_frame(&mut cdp) {
-                Some(ctx) => bframe_ctx = Some(ctx),
-                None => {
-                    log(&format!(
-                        "[!] [Captcha] Popup tantangan belum muncul (percobaan {}/3)...",
-                        retry + 1
-                    ));
-                    continue;
-                }
-            }
-        }
-
-        if solve_audio_challenge(&mut cdp, bframe_ctx, keys, log) {
-            return true;
-        }
     }
-    log("[x] [Captcha] Batas percobaan reCAPTCHA tercapai");
+    log("[!] [Captcha] Checkbox reCAPTCHA tidak bisa diklik");
     false
 }
 
 
-/// Selesaikan audio challenge di frame bframe (klik tombol audio, unduh audio,
+/// Selesaikan audio challenge di bframe (klik tombol audio, unduh audio,
 /// transkripsi Deepgram, isi jawaban, klik verify).
 fn solve_audio_challenge(
-    cdp: &mut CdpClient,
-    initial_bframe_ctx: Option<i64>,
+    s: &mut RcSolver,
     keys: &[String],
     log: &mut dyn FnMut(&str),
 ) -> bool {
-    let _ = initial_bframe_ctx;
     for inner in 0..5 {
-        if password_visible_now(cdp) {
+        if s.password_visible() {
             log("[+] [Captcha] Halaman password terbuka. Captcha selesai.");
             return true;
         }
-        let frames = rc_frames(cdp);
-        let Some(bfid) = frames.bframe_id.clone() else {
+        if !s.challenge_open() {
             log("[+] [Captcha] Frame tantangan tertutup — reCAPTCHA selesai!");
-            if let Some(rctx) = create_world(cdp, &frames.root_id) {
-                let _ = eval_bool(cdp, rctx, JS_CLICK_NEXT);
-            }
+            let _ = eval_bool(&mut s.page, JS_CLICK_NEXT);
             std::thread::sleep(Duration::from_millis(1500));
             return true;
-        };
-        let Some(bctx) = create_world(cdp, &bfid) else {
-            std::thread::sleep(Duration::from_millis(600));
-            continue;
-        };
+        }
 
-        if !eval_bool(cdp, bctx, JS_AUDIO_INPUT_VISIBLE) {
+        let audio_input_visible = s
+            .bframe_eval(JS_AUDIO_INPUT_VISIBLE)
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        if !audio_input_visible {
             let mut clicked = false;
-            let iframe_rect = create_world(cdp, &frames.root_id)
-                .and_then(|rctx| eval_rect(cdp, rctx, JS_BFRAME_IFRAME_RECT));
-            let btn_js = js_elem_rect(
+            let iframe_rect = s.page_rect(JS_BFRAME_IFRAME_RECT);
+            let btn_rect = s.bframe_rect(&js_elem_rect(
                 "#recaptcha-audio-button, .rc-button-audio, button[title*=\"audio\" i], [aria-label*=\"audio\" i]",
-            );
-            let btn_rect = eval_rect(cdp, bctx, &btn_js);
+            ));
             if let (Some(ir), Some(br)) = (iframe_rect, btn_rect) {
-                mouse_click(cdp, ir.x + br.x + br.w / 2.0, ir.y + br.y + br.h / 2.0);
+                s.click_page(ir.x + br.x + br.w / 2.0, ir.y + br.y + br.h / 2.0);
                 clicked = true;
                 log("[*] [Captcha] Mengklik tombol audio challenge via mouse...");
             }
-            if !clicked && eval_bool(cdp, bctx, JS_CLICK_AUDIO_BTN) {
-                clicked = true;
-                log("[*] [Captcha] Mengklik tombol audio challenge via JS...");
+            if !clicked {
+                if let Some(v) = s.bframe_eval(JS_CLICK_AUDIO_BTN) {
+                    if v.as_bool().unwrap_or(false) {
+                        clicked = true;
+                        log("[*] [Captcha] Mengklik tombol audio challenge via JS...");
+                    }
+                }
             }
             if clicked {
                 std::thread::sleep(Duration::from_millis(2500));
@@ -979,11 +979,10 @@ fn solve_audio_challenge(
             }
         }
 
-        let body = eval_str(
-            cdp,
-            bctx,
-            "(() => document.body ? document.body.innerText.toLowerCase() : '')()",
-        );
+        let body = s
+            .bframe_eval("(() => document.body ? document.body.innerText.toLowerCase() : '')()")
+            .and_then(|v| v.as_str().map(|x| x.to_string()))
+            .unwrap_or_default();
         if [
             "try again later",
             "coba lagi nanti",
@@ -999,7 +998,10 @@ fn solve_audio_challenge(
             return false;
         }
 
-        let audio_url = eval_str(cdp, bctx, JS_AUDIO_URL);
+        let audio_url = s
+            .bframe_eval(JS_AUDIO_URL)
+            .and_then(|v| v.as_str().map(|x| x.to_string()))
+            .unwrap_or_default();
         if audio_url.is_empty() {
             log("[!] [Captcha] URL audio tidak ditemukan. Mengulang...");
             std::thread::sleep(Duration::from_millis(1500));
@@ -1040,31 +1042,32 @@ fn solve_audio_challenge(
             continue;
         }
 
-
         let fill_js = js_fill_and_verify(&code);
-        if !eval_bool(cdp, bctx, &fill_js) {
+        let filled = s
+            .bframe_eval(&fill_js)
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        if !filled {
             log("[!] [Captcha] Kolom jawaban audio tidak ditemukan.");
         }
         std::thread::sleep(Duration::from_millis(3500));
 
-        if password_visible_now(cdp) {
+        if s.password_visible() {
             log("[+] [Captcha] reCAPTCHA selesai! Halaman password terbuka.");
             return true;
         }
-        let f2 = rc_frames(cdp);
-        if f2.bframe_id.is_none() {
+        if !s.challenge_open() {
             log("[+] [Captcha] Frame tantangan tertutup — reCAPTCHA berhasil diselesaikan!");
-            if let Some(rctx) = create_world(cdp, &f2.root_id) {
-                let _ = eval_bool(cdp, rctx, JS_CLICK_NEXT);
-            }
+            let _ = eval_bool(&mut s.page, JS_CLICK_NEXT);
             std::thread::sleep(Duration::from_millis(1500));
             return true;
         }
-        let err_msg = eval_str(
-            cdp,
-            bctx,
-            "(() => { const el = document.querySelector('.rc-audiochallenge-error-message'); return el ? (el.innerText || '').toLowerCase() : ''; })()",
-        );
+        let err_msg = s
+            .bframe_eval(
+                "(() => { const el = document.querySelector('.rc-audiochallenge-error-message'); return el ? (el.innerText || '').toLowerCase() : ''; })()",
+            )
+            .and_then(|v| v.as_str().map(|x| x.to_string()))
+            .unwrap_or_default();
         if ["multiple", "beberapa", "lainnya", "solve more", "invalid"]
             .iter()
             .any(|w| err_msg.contains(w))
@@ -1078,6 +1081,110 @@ fn solve_audio_challenge(
     }
     false
 }
+
+
+/// Selesaikan reCAPTCHA (checkbox + audio challenge via Deepgram) di Chrome yang
+/// dibuka dengan `--remote-debugging-port=<port>` (atau proses Chrome yang sudah
+/// berjalan dengan port CDP lain — port dicari otomatis).
+/// `prefer_job_id` dipakai untuk memilih tab login milik job ini (mis. "login-6").
+pub fn solve_recaptcha(
+    job_port: u16,
+    prefer_job_id: &str,
+    keys: &[String],
+    log: &mut dyn FnMut(&str),
+) -> bool {
+    let (real_port, targets) = match connect_cdp(job_port, prefer_job_id) {
+        Ok(x) => x,
+        Err(e) => {
+            log(&format!("[!] [Captcha] {e}"));
+            return false;
+        }
+    };
+    let Some(page_ws) = targets.page_ws.clone() else {
+        log("[!] [Captcha] Tab login tidak ditemukan di CDP");
+        return false;
+    };
+    let page = match CdpClient::connect_ws_url(&page_ws) {
+        Ok(c) => c,
+        Err(e) => {
+            log(&format!("[!] [Captcha] Gagal konek WebSocket halaman: {e}"));
+            return false;
+        }
+    };
+    if real_port != job_port && job_port != 0 {
+        log(&format!(
+            "[*] [Captcha] CDP aktif di port {real_port} (flag port job {job_port} dipakai proses Chrome yang sudah berjalan)"
+        ));
+    }
+    let mut s = RcSolver {
+        port: real_port,
+        prefer: prefer_job_id.to_string(),
+        page,
+    };
+
+    for retry in 0..3 {
+        if s.password_visible() {
+            log("[+] [Captcha] Halaman password terdeteksi. Captcha selesai.");
+            return true;
+        }
+        let t = s.targets();
+        if t.anchor_ws.is_none() && !s.challenge_open() {
+            log(&format!(
+                "[!] [Captcha] Frame reCAPTCHA belum muncul (percobaan {}/3)...",
+                retry + 1
+            ));
+            std::thread::sleep(Duration::from_millis(1000));
+            continue;
+        }
+
+        if !s.challenge_open() {
+            if click_anchor_checkbox(&mut s, log) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(3500));
+            if s.password_visible() {
+                log("[+] [Captcha] Halaman password terdeteksi. Captcha selesai.");
+                return true;
+            }
+            if !s.challenge_open() {
+                // Cek apakah langsung tercentang (green checkmark) tanpa challenge lanjutan
+                let checked = s
+                    .anchor_eval(JS_ANCHOR_STATE)
+                    .and_then(|v| v.get("checked").and_then(Value::as_bool))
+                    .unwrap_or(false);
+                if checked {
+                    log("[+] [Captcha] reCAPTCHA langsung tercentang (green checkmark)!");
+                    let _ = eval_bool(&mut s.page, JS_CLICK_NEXT);
+                    std::thread::sleep(Duration::from_millis(1500));
+                    return true;
+                }
+                // Tunggu popup challenge hingga 4 detik
+                let mut opened = false;
+                for _ in 0..4 {
+                    if s.challenge_open() {
+                        opened = true;
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(1000));
+                }
+                if !opened {
+                    log(&format!(
+                        "[!] [Captcha] Checkbox belum tercentang / tantangan belum muncul (percobaan {}/3)...",
+                        retry + 1
+                    ));
+                    continue;
+                }
+            }
+        }
+
+        if solve_audio_challenge(&mut s, keys, log) {
+            return true;
+        }
+    }
+    log("[x] [Captcha] Batas percobaan reCAPTCHA tercapai");
+    false
+}
+
 
 #[cfg(test)]
 mod tests {
@@ -1115,12 +1222,32 @@ mod tests {
     }
 
     #[test]
-    fn test_pick_page_ws_url_prefers_google_tab() {
-        let raw = r#"[{"type":"page","url":"about:blank","webSocketDebuggerUrl":"ws://127.0.0.1:1/devtools/page/A"},{"type":"page","url":"https://accounts.google.com/ServiceLogin","webSocketDebuggerUrl":"ws://127.0.0.1:1/devtools/page/B"}]"#;
+    fn test_parse_targets_picks_job_tab_and_iframes() {
+        let raw = r#"[
+          {"type":"page","url":"https://accounts.google.com/v3/signin/identifier","webSocketDebuggerUrl":"ws://127.0.0.1:1/devtools/page/OLD"},
+          {"type":"page","url":"https://accounts.google.com/v3/signin/challenge/recaptcha?continue=https%3A%2F%2Fmail.google.com%2Fmail%2F%3Fcb_login%3Dlogin-6","webSocketDebuggerUrl":"ws://127.0.0.1:1/devtools/page/NEW"},
+          {"type":"iframe","url":"https://www.google.com/recaptcha/enterprise/anchor?ar=1&k=abc","webSocketDebuggerUrl":"ws://127.0.0.1:1/devtools/page/ANCHOR"},
+          {"type":"iframe","url":"https://www.google.com/recaptcha/enterprise/bframe?hl=en&k=abc","webSocketDebuggerUrl":"ws://127.0.0.1:1/devtools/page/BFRAME"},
+          {"type":"service_worker","url":"chrome-extension://x/background.js","webSocketDebuggerUrl":"ws://127.0.0.1:1/devtools/page/SW"}
+        ]"#;
+        let t = parse_targets(raw, "login-6");
         assert_eq!(
-            pick_page_ws_url(raw).as_deref(),
-            Some("ws://127.0.0.1:1/devtools/page/B")
+            t.page_ws.as_deref(),
+            Some("ws://127.0.0.1:1/devtools/page/NEW")
         );
+        assert_eq!(
+            t.anchor_ws.as_deref(),
+            Some("ws://127.0.0.1:1/devtools/page/ANCHOR")
+        );
+        assert_eq!(
+            t.bframe_ws.as_deref(),
+            Some("ws://127.0.0.1:1/devtools/page/BFRAME")
+        );
+
+        // Tanpa prefer job: tetap memilih tab accounts.google.com
+        let t2 = parse_targets(raw, "");
+        assert!(t2.page_ws.is_some());
+        assert!(t2.anchor_ws.is_some());
     }
 
     #[test]

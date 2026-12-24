@@ -35,12 +35,12 @@ use windows::Win32::System::Variant::{
 #[cfg(windows)]
 use windows::Win32::UI::Accessibility::{
     CUIAutomation, IUIAutomation, IUIAutomationCondition, IUIAutomationElement,
-    IUIAutomationInvokePattern, IUIAutomationLegacyIAccessiblePattern, IUIAutomationValuePattern,
-    TreeScope_Descendants, UIA_AutomationIdPropertyId, UIA_ButtonControlTypeId,
-    UIA_ComboBoxControlTypeId, UIA_ControlTypePropertyId, UIA_DocumentControlTypeId,
-    UIA_EditControlTypeId, UIA_HyperlinkControlTypeId, UIA_InvokePatternId,
-    UIA_LegacyIAccessiblePatternId, UIA_ListItemControlTypeId, UIA_TextControlTypeId,
-    UIA_ValuePatternId,
+    IUIAutomationInvokePattern, IUIAutomationLegacyIAccessiblePattern, IUIAutomationTogglePattern,
+    IUIAutomationValuePattern, ToggleState_On, TreeScope_Descendants, UIA_AutomationIdPropertyId,
+    UIA_ButtonControlTypeId, UIA_CheckBoxControlTypeId, UIA_ComboBoxControlTypeId,
+    UIA_ControlTypePropertyId, UIA_DocumentControlTypeId, UIA_EditControlTypeId,
+    UIA_HyperlinkControlTypeId, UIA_InvokePatternId, UIA_LegacyIAccessiblePatternId,
+    UIA_ListItemControlTypeId, UIA_TextControlTypeId, UIA_TogglePatternId, UIA_ValuePatternId,
 };
 #[cfg(windows)]
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -883,6 +883,8 @@ struct LoginUiaConditions {
     text: IUIAutomationCondition,
     phone_number_id: IUIAutomationCondition,
     sms_pin_id: IUIAutomationCondition,
+    captcha_anchor: IUIAutomationCondition,
+    checkbox: IUIAutomationCondition,
 }
 
 impl LoginUiaConditions {
@@ -896,6 +898,8 @@ impl LoginUiaConditions {
         let v_text = OwnedVariant::from_i32(UIA_TextControlTypeId.0);
         let v_phone_id = OwnedVariant::from_str("phoneNumberId");
         let v_sms_pin_id = OwnedVariant::from_str("idvPin");
+        let v_captcha_anchor = OwnedVariant::from_str("recaptcha-anchor");
+        let v_checkbox = OwnedVariant::from_i32(UIA_CheckBoxControlTypeId.0);
 
         Ok(Self {
             doc: uia
@@ -924,6 +928,12 @@ impl LoginUiaConditions {
                 .map_err(|e| e.to_string())?,
             sms_pin_id: uia
                 .CreatePropertyCondition(UIA_AutomationIdPropertyId, v_sms_pin_id.as_ref())
+                .map_err(|e| e.to_string())?,
+            captcha_anchor: uia
+                .CreatePropertyCondition(UIA_AutomationIdPropertyId, v_captcha_anchor.as_ref())
+                .map_err(|e| e.to_string())?,
+            checkbox: uia
+                .CreatePropertyCondition(UIA_ControlTypePropertyId, v_checkbox.as_ref())
                 .map_err(|e| e.to_string())?,
         })
     }
@@ -1218,6 +1228,72 @@ unsafe fn click_contains_element(
             let nm = normalize_page_text(name.to_string().trim());
             if needles_lc.iter().any(|&n| nm.contains(n)) && invoke_uia_element(&el) {
                 return true;
+            }
+        }
+    }
+    false
+}
+
+/// Cari checkbox reCAPTCHA ("I'm not a robot") lewat UI Automation lalu klik.
+/// Return `true` bila checkbox ditemukan, terlihat, dan berhasil diklik.
+unsafe fn uia_try_click_recaptcha(
+    root: &IUIAutomationElement,
+    conds: &LoginUiaConditions,
+    hwnd: isize,
+    log: &mut dyn FnMut(&str),
+) -> bool {
+    let mut target: Option<IUIAutomationElement> = None;
+
+    if let Ok(el) = root.FindFirst(TreeScope_Descendants, &conds.captcha_anchor) {
+        target = Some(el);
+    }
+    if target.is_none() {
+        if let Ok(els) = root.FindAll(TreeScope_Descendants, &conds.checkbox) {
+            if let Ok(cnt) = els.Length() {
+                for i in 0..cnt.min(80) {
+                    if let Ok(el) = els.GetElement(i) {
+                        let name = el
+                            .CurrentName()
+                            .map(|b| normalize_page_text(&b.to_string()))
+                            .unwrap_or_default();
+                        if ["not a robot", "bukan robot"]
+                            .iter()
+                            .any(|k| name.contains(k))
+                        {
+                            target = Some(el);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let Some(el) = target else {
+        return false;
+    };
+    if !el.CurrentIsEnabled().map(|b| b.as_bool()).unwrap_or(false) {
+        return false;
+    }
+    if el.CurrentIsOffscreen().map(|b| b.as_bool()).unwrap_or(false) {
+        return false;
+    }
+    log("[*] [Captcha] Checkbox 'I'm not a robot' ditemukan via UIA — mengklik...");
+    force_foreground_window(HWND(hwnd as *mut core::ffi::c_void));
+    thread::sleep(Duration::from_millis(120));
+    click_element_center(&el);
+    true
+}
+
+/// Apakah checkbox reCAPTCHA sudah tercentang (toggle On)?
+unsafe fn is_recaptcha_checked(
+    root: &IUIAutomationElement,
+    conds: &LoginUiaConditions,
+) -> bool {
+    if let Ok(el) = root.FindFirst(TreeScope_Descendants, &conds.captcha_anchor) {
+        if let Ok(tp) = el.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId) {
+            if let Ok(state) = tp.CurrentToggleState() {
+                return state == ToggleState_On;
             }
         }
     }
@@ -1829,7 +1905,7 @@ pub(super) fn run_auto_login_worker(
 
     // Port CDP khusus job ini agar solver reCAPTCHA bisa mengendalikan halaman login
     let cdp_port = if options.auto_solve_captcha {
-        crate::recaptcha::pick_free_port()
+        crate::recaptcha::choose_cdp_port()
     } else {
         0
     };
@@ -1922,6 +1998,7 @@ pub(super) fn run_auto_login_worker(
     let captcha_keys = crate::recaptcha::deepgram_keys(&captcha_cfg.deepgram_api_key);
     let captcha_auto_enabled = options.auto_solve_captcha && captcha_cfg.auto_solve;
     let mut captcha_solve_attempts = 0u32;
+    let mut captcha_uia_attempts = 0u32;
     let mut active_otp_order: Option<(String, String, Instant)> = None;
     let mut sms_order_attempts = 0u32;
     let mut phone_refill_attempts = 0u32;
@@ -2089,9 +2166,14 @@ pub(super) fn run_auto_login_worker(
                 let solved = {
                     let logger = Arc::clone(&mgr.logger);
                     let jid = job_id.clone();
-                    crate::recaptcha::solve_recaptcha(cdp_port, &captcha_keys, &mut |msg| {
-                        logger.log("info", "login", format!("[{jid}] {msg}"));
-                    })
+                    crate::recaptcha::solve_recaptcha(
+                        cdp_port,
+                        &job_id,
+                        &captcha_keys,
+                        &mut |msg| {
+                            logger.log("info", "login", format!("[{jid}] {msg}"));
+                        },
+                    )
                 };
                 if solved {
                     mgr.update_job(
@@ -2109,6 +2191,41 @@ pub(super) fn run_auto_login_worker(
                         "[{job_id}] Auto-solve reCAPTCHA gagal (percobaan {captcha_solve_attempts}/2)"
                     ),
                 );
+            }
+            // Fallback: klik checkbox "I'm not a robot" lewat Windows UI Automation
+            if captcha_auto_enabled && captcha_uia_attempts < 2 {
+                captcha_uia_attempts += 1;
+                mgr.update_job(
+                    &job_id,
+                    "running",
+                    format!(
+                        "reCAPTCHA: klik checkbox otomatis via UIA ({captcha_uia_attempts}/2)..."
+                    ),
+                );
+                let already_checked = unsafe { is_recaptcha_checked(&win, &conds) };
+                let captcha_root = doc_opt.as_ref().unwrap_or(&win);
+                let mut did_click = false;
+                if !already_checked {
+                    did_click = unsafe {
+                        uia_try_click_recaptcha(&win, &conds, target_hwnd, &mut |msg| {
+                            mgr.logger.log("info", "login", format!("[{job_id}] {msg}"));
+                        })
+                    };
+                }
+                if already_checked || did_click {
+                    thread::sleep(Duration::from_millis(3500));
+                    // Klik "Next" bila halaman masih menunggu konfirmasi
+                    let _ = unsafe {
+                        click_exact_element(
+                            captcha_root,
+                            &conds,
+                            &["next", "selanjutnya", "berikutnya"],
+                        )
+                    };
+                    thread::sleep(Duration::from_millis(1500));
+                    continue;
+                }
+                thread::sleep(Duration::from_millis(800));
             }
             if options.auto_skip_manual {
                 mgr.update_job(
