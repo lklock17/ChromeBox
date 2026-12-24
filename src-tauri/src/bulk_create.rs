@@ -98,6 +98,8 @@ pub struct BulkCreateOptions {
     #[serde(default)]
     pub use_proxy: bool,
     #[serde(default = "default_true")]
+    pub skip_existing_emails: bool,
+    #[serde(default = "default_true")]
     pub auto_skip_manual: bool,
     #[serde(default = "default_true")]
     pub close_window_on_finish: bool,
@@ -567,6 +569,11 @@ fn run_bulk_worker(
 ) {
     let total = summary.entries.len();
     let delay_secs = options.delay_between_secs.clamp(1, 15);
+    let mut existing_emails = if options.skip_existing_emails {
+        crate::collect_existing_profile_emails(&mgr.store, &user_data_override)
+    } else {
+        std::collections::HashMap::new()
+    };
 
     for (idx, entry) in summary.entries.into_iter().enumerate() {
         if mgr.stop_requested.load(Ordering::SeqCst) {
@@ -581,6 +588,45 @@ fn run_bulk_worker(
 
         mgr.skip_current.store(false, Ordering::SeqCst);
         let display_index = idx + 1;
+
+        let email_key = entry.email.trim().to_lowercase();
+        if options.skip_existing_emails {
+            if let Some(existing_label) = existing_emails.get(&email_key).cloned() {
+                let reason = format!("Auto-skip: email sudah ada di profil {existing_label}");
+                mgr.logger.info(
+                    "login",
+                    format!(
+                        "[bulk] [{display_index}/{total}] Auto-skip {} — sudah ada di profil {existing_label}",
+                        entry.email
+                    ),
+                );
+                if let Ok(mut snap) = mgr.snapshot.lock() {
+                    snap.current_index = display_index;
+                    snap.current_email = entry.email.clone();
+                    snap.current_directory = existing_label.clone();
+                    snap.current_job_id.clear();
+                    snap.current_step = format!(
+                        "[{display_index}/{total}] Auto-skip {} (sudah ada di {existing_label})",
+                        entry.email
+                    );
+                    snap.skipped_count += 1;
+                    snap.completed += 1;
+                    snap.results.push(BulkItemResult {
+                        index: display_index,
+                        email: entry.email,
+                        raw_line: entry.raw_line,
+                        directory: existing_label.clone(),
+                        is_custom: existing_label.contains("(Custom)"),
+                        status: "skipped".to_string(),
+                        reason,
+                        group_assigned: String::new(),
+                    });
+                    snap.updated_at = crate::now_unix_secs();
+                }
+                mgr.emit_snapshot();
+                continue;
+            }
+        }
 
         if let Ok(mut snap) = mgr.snapshot.lock() {
             snap.current_index = display_index;
@@ -782,6 +828,10 @@ fn run_bulk_worker(
             }
         }
 
+        if !(status == "failed" && options.delete_on_hard_fail) {
+            existing_emails.insert(email_key, dir_id.clone());
+        }
+
         mgr.logger.info(
             "login",
             format!(
@@ -893,5 +943,23 @@ mod tests {
         assert_eq!(summary.invalid_count, 1);
         assert_eq!(summary.entries[0].email, "user1@gmail.com");
         assert_eq!(summary.entries[64].email, "user65@gmail.com");
+    }
+
+    #[test]
+    fn test_extract_email_from_parsed_and_skip_matching() {
+        let p_login = parse_profile_account_input("Alice@Gmail.com|Pass123|JBSWY3DPEHPK3PXP");
+        let p_email = parse_profile_account_input("bob@gmail.com");
+        let p_empty = parse_profile_account_input("Nama Profil Biasa");
+        assert_eq!(crate::extract_email_from_parsed(&p_login), Some("Alice@Gmail.com"));
+        assert_eq!(crate::extract_email_from_parsed(&p_email), Some("bob@gmail.com"));
+        assert_eq!(crate::extract_email_from_parsed(&p_empty), None);
+
+        let mut existing = std::collections::HashMap::new();
+        existing.insert("alice@gmail.com".to_string(), "Profile 4".to_string());
+        let key = crate::extract_email_from_parsed(&p_login)
+            .unwrap()
+            .trim()
+            .to_lowercase();
+        assert_eq!(existing.get(&key).map(String::as_str), Some("Profile 4"));
     }
 }

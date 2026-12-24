@@ -1483,6 +1483,79 @@ pub(crate) async fn acquire_proxy_from_settings(store: Arc<StoreState>) -> Resul
     Ok(next)
 }
 
+pub(crate) fn extract_email_from_parsed(parsed: &ParsedAccountInput) -> Option<&str> {
+    match parsed {
+        ParsedAccountInput::AutoLogin(creds) => Some(creds.email.as_str()),
+        ParsedAccountInput::EmailOnly(email) => Some(email.as_str()),
+        ParsedAccountInput::Empty => None,
+    }
+}
+
+pub(crate) fn collect_existing_profile_emails(
+    store: &StoreState,
+    user_data_override: &str,
+) -> HashMap<String, String> {
+    let mut map: HashMap<String, String> = HashMap::new();
+    let (std_meta, custom_list) = match store.data.lock() {
+        Ok(s) => (s.profiles.clone(), s.custom_profiles.clone()),
+        Err(_) => return map,
+    };
+
+    if let Ok(udd) = resolve_user_data_dir(user_data_override) {
+        if let Ok(raw_profiles) = read_chrome_profiles(&udd) {
+            for raw in raw_profiles {
+                let label = std_meta
+                    .get(&raw.directory)
+                    .map(|m| m.alias.trim())
+                    .filter(|a| !a.is_empty())
+                    .map(|a| format!("{a} ({})", raw.directory))
+                    .unwrap_or_else(|| raw.directory.clone());
+
+                let primary = raw.email.trim().to_lowercase();
+                if !primary.is_empty() && primary.contains('@') {
+                    map.entry(primary).or_insert_with(|| label.clone());
+                }
+                for acc in raw.accounts {
+                    let em = acc.email.trim().to_lowercase();
+                    if !em.is_empty() && em.contains('@') {
+                        map.entry(em).or_insert_with(|| label.clone());
+                    }
+                }
+            }
+        }
+
+        for (dir, meta) in &std_meta {
+            let alias_lc = meta.alias.trim().to_lowercase();
+            if alias_lc.contains('@') && udd.join(dir).is_dir() {
+                map.entry(alias_lc).or_insert_with(|| dir.clone());
+            }
+        }
+    }
+
+    for cp in &custom_list {
+        let label = format!("{} (Custom)", cp.name.trim());
+        let name_lc = cp.name.trim().to_lowercase();
+        if name_lc.contains('@') {
+            map.entry(name_lc).or_insert_with(|| label.clone());
+        }
+        if let Some(raw) = read_custom_user_data_primary_profile(Path::new(cp.user_data_dir.trim()))
+        {
+            let primary = raw.email.trim().to_lowercase();
+            if !primary.is_empty() && primary.contains('@') {
+                map.entry(primary).or_insert_with(|| label.clone());
+            }
+            for acc in raw.accounts {
+                let em = acc.email.trim().to_lowercase();
+                if !em.is_empty() && em.contains('@') {
+                    map.entry(em).or_insert_with(|| label.clone());
+                }
+            }
+        }
+    }
+
+    map
+}
+
 #[tauri::command]
 async fn create_new_chrome_profile(
     store: State<'_, Arc<StoreState>>,
@@ -1493,6 +1566,7 @@ async fn create_new_chrome_profile(
     use_proxy: Option<bool>,
     proxy_override: Option<String>,
     create_gmail: Option<bool>,
+    skip_if_exists: Option<bool>,
 ) -> Result<CreateProfileResult, String> {
     let mut folder_opt = folder_name.filter(|s| !s.trim().is_empty());
     let mut account_raw = account_input.unwrap_or_default();
@@ -1512,6 +1586,27 @@ async fn create_new_chrome_profile(
     };
     let want_gmail = create_gmail.unwrap_or(false);
     let want_proxy = use_proxy.unwrap_or(false);
+
+    if !want_gmail && skip_if_exists.unwrap_or(true) {
+        if let Some(email) = extract_email_from_parsed(&parsed) {
+            let user_data_override = store
+                .data
+                .lock()
+                .map(|s| s.settings.user_data_dir_override.clone())
+                .unwrap_or_default();
+            let existing = collect_existing_profile_emails(&store, &user_data_override);
+            if let Some(existing_label) = existing.get(&email.trim().to_lowercase()) {
+                return Ok(CreateProfileResult {
+                    directory: existing_label.clone(),
+                    mode: "skipped_duplicate".to_string(),
+                    email: email.to_string(),
+                    job_id: None,
+                    is_custom: existing_label.contains("(Custom)"),
+                    proxy_label: String::new(),
+                });
+            }
+        }
+    }
 
     if want_proxy {
         let proxy_override_clean = proxy_override.unwrap_or_default().trim().to_string();

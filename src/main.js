@@ -556,7 +556,7 @@ async function loadDashboard(showNotify = false) {
     state.bulkCreate = data.bulkCreate || state.bulkCreate;
     state.proxyConfig = { ...state.proxyConfig, ...(data.proxyConfig || {}) };
     state.activeRelays = data.activeRelays || 0;
-    state.appVersion = data.appVersion || state.appVersion || "1.4.10";
+    state.appVersion = data.appVersion || state.appVersion || "1.4.11";
     state.extensionDir = data.extensionDir || "";
     state.settings = data.settings || state.settings;
     state.chromeExe = data.chromeExe || "";
@@ -3532,11 +3532,36 @@ function bindProfileProxyTestButtons(enabledId, rawId, resultId, pickBtnId, test
   });
 }
 
+function getExistingEmailsSet() {
+  const set = new Set();
+  const add = (val) => {
+    const clean = String(val || "").trim().toLowerCase();
+    if (clean && clean.includes("@")) set.add(clean);
+  };
+  for (const p of state.profiles || []) {
+    add(p.email);
+    add(p.alias);
+    for (const a of p.accounts || []) {
+      add(a.email);
+    }
+  }
+  for (const cp of state.customProfiles || []) {
+    add(cp.name);
+    add(cp.email);
+    for (const a of cp.accounts || []) {
+      add(a.email);
+    }
+  }
+  return set;
+}
+
 function parseBulkPreviewStats(raw) {
   const seen = new Set();
+  const existingSet = getExistingEmailsSet();
   let withTotp = 0;
   let noTotp = 0;
   let emailOnly = 0;
+  let existingCount = 0;
   let duplicates = 0;
   let invalid = 0;
 
@@ -3584,6 +3609,7 @@ function parseBulkPreviewStats(raw) {
       continue;
     }
     seen.add(key);
+    if (existingSet.has(key)) existingCount += 1;
     if (kind === "totp") withTotp += 1;
     else if (kind === "login") noTotp += 1;
     else emailOnly += 1;
@@ -3593,6 +3619,7 @@ function parseBulkPreviewStats(raw) {
     withTotp,
     noTotp,
     emailOnly,
+    existingCount,
     duplicates,
     invalid,
   };
@@ -3708,6 +3735,7 @@ function openBulkRecapModal() {
         <div style="display:flex;gap:6px;flex-wrap:wrap;">
           <button type="button" class="mini-pill-btn gray" id="btnRecapCopyQr">Salin Verif QR</button>
           <button type="button" class="mini-pill-btn gray" id="btnRecapCopyFailed">Salin Gagal</button>
+          <button type="button" class="mini-pill-btn gray" id="btnRecapCopySkipped">Salin Skip</button>
           <button type="button" class="mini-pill-btn green" id="btnRecapCopySuccess">Salin Sukses</button>
         </div>
         <button type="button" class="btn-secondary" data-close-modal>Tutup</button>
@@ -3723,6 +3751,7 @@ function openBulkRecapModal() {
     });
     el.modalDialog.querySelector("#btnRecapCopyQr")?.addEventListener("click", () => copyByStatus("needs_qr", "Verif QR"));
     el.modalDialog.querySelector("#btnRecapCopyFailed")?.addEventListener("click", () => copyByStatus("failed", "Gagal"));
+    el.modalDialog.querySelector("#btnRecapCopySkipped")?.addEventListener("click", () => copyByStatus("skipped", "Skip"));
     el.modalDialog.querySelector("#btnRecapCopySuccess")?.addEventListener("click", () => copyByStatus("success", "Sukses"));
   };
 
@@ -3767,6 +3796,10 @@ function openNewChromeProfileModal(initialTab = "single") {
           <label for="newProfileFolderInput">Nama Folder Profil (opsional)</label>
           <input type="text" name="folderName" id="newProfileFolderInput" placeholder="Kosongkan untuk otomatis (Profile N berikutnya)" />
         </div>
+        <label class="checkbox-row">
+          <input type="checkbox" id="newProfileSkipDuplicate" checked />
+          <span>Auto-skip jika email sudah ada di profil ChromeBox</span>
+        </label>
         <div class="proxy-inline-card">
           <div class="proxy-inline-head">
             <label class="checkbox-row" style="margin:0;">
@@ -3834,6 +3867,10 @@ function openNewChromeProfileModal(initialTab = "single") {
 
         <div class="bulk-options-grid">
           <label class="checkbox-row">
+            <input type="checkbox" id="bulkSkipExisting" checked />
+            <span>Auto-skip otomatis jika email sudah ada di profil ChromeBox</span>
+          </label>
+          <label class="checkbox-row">
             <input type="checkbox" id="bulkAutoSkipManual" checked />
             <span>Auto-skip cepat jika kena Verif QR / Barcode / HP / CAPTCHA</span>
           </label>
@@ -3882,6 +3919,7 @@ function openNewChromeProfileModal(initialTab = "single") {
   // Single profile wiring
   const accInput = document.getElementById("newProfileAccountInput");
   const folderInput = document.getElementById("newProfileFolderInput");
+  const skipDupChk = document.getElementById("newProfileSkipDuplicate");
   const modeHint = document.getElementById("newProfileModeHint");
   const submitBtn = document.getElementById("btnSubmitNewProfile");
   const useProxyChk = document.getElementById("newProfileUseProxy");
@@ -3905,6 +3943,15 @@ function openNewChromeProfileModal(initialTab = "single") {
     const candidate =
       rawAcc || (rawFolder && (rawFolder.includes("|") || rawFolder.includes("----") || (rawFolder.includes("@") && !/\s/.test(rawFolder))) ? rawFolder : "");
     const info = detectAccountInputPreview(candidate);
+    const parsedEmailMatch = String(info.text || "").match(/[\w.+-]+@[\w.-]+\.\w+/);
+    const typedEmail = parsedEmailMatch ? parsedEmailMatch[0].toLowerCase() : "";
+    const alreadyExists = Boolean(typedEmail && getExistingEmailsSet().has(typedEmail));
+    if (alreadyExists && skipDupChk?.checked) {
+      modeHint.className = "mode-preview-pill mode-blank";
+      modeHint.textContent = `Email ${typedEmail} sudah ada di profil ChromeBox — akan otomatis di-skip`;
+      submitBtn.textContent = "Cek & Skip jika Ada";
+      return;
+    }
     modeHint.className = `mode-preview-pill ${info.cls}`;
     modeHint.textContent = info.text;
     submitBtn.textContent = info.btnLabel;
@@ -3912,6 +3959,7 @@ function openNewChromeProfileModal(initialTab = "single") {
 
   accInput.addEventListener("input", updatePreview);
   folderInput.addEventListener("input", updatePreview);
+  skipDupChk?.addEventListener("change", updatePreview);
 
   const submitNewProfile = async (createGmail = false) => {
     const folderName = folderInput.value.trim();
@@ -3941,10 +3989,13 @@ function openNewChromeProfileModal(initialTab = "single") {
         useProxy,
         proxyOverride: proxyOverride || null,
         createGmail,
+        skipIfExists: Boolean(skipDupChk?.checked),
       });
       closeModal();
       const proxySuffix = res?.proxyLabel ? ` [Proxy: ${res.proxyLabel}]` : "";
-      if (res && res.mode === "create_gmail") {
+      if (res && res.mode === "skipped_duplicate") {
+        showToast(`Auto-skip: ${res.email} sudah ada di profil ${res.directory}`, "info");
+      } else if (res && res.mode === "create_gmail") {
         showToast(`Profil "${res.directory}" dibuka ke halaman Daftar Gmail${proxySuffix}`, "success");
         await loadDashboard(false);
       } else if (res && res.mode === "auto_login") {
@@ -3977,6 +4028,7 @@ function openNewChromeProfileModal(initialTab = "single") {
   const bulkSubmitBtn = document.getElementById("btnSubmitBulkCreate");
   const bulkGroupInput = document.getElementById("bulkGroupInput");
   const bulkUseProxyChk = document.getElementById("bulkUseProxy");
+  const bulkSkipExistingChk = document.getElementById("bulkSkipExisting");
   const bulkAutoSkipChk = document.getElementById("bulkAutoSkipManual");
   const bulkAutoTagChk = document.getElementById("bulkAutoTagGroups");
   const bulkCloseChk = document.getElementById("bulkCloseOnFinish");
@@ -4005,6 +4057,9 @@ function openNewChromeProfileModal(initialTab = "single") {
     if (s.withTotp) parts.push(`${s.withTotp} Auto-Login + 2FA`);
     if (s.noTotp) parts.push(`${s.noTotp} Auto-Login tanpa 2FA`);
     if (s.emailOnly) parts.push(`${s.emailOnly} Email saja`);
+    if (bulkSkipExistingChk?.checked && s.existingCount) {
+      parts.push(`${s.existingCount} sudah ada (auto-skip)`);
+    }
     if (s.duplicates) parts.push(`${s.duplicates} duplikat dilewati`);
     if (s.invalid) parts.push(`${s.invalid} baris tidak valid`);
     bulkPreviewPill.className = `mode-preview-pill ${s.withTotp ? "mode-auto-totp" : "mode-auto"}`;
@@ -4012,6 +4067,7 @@ function openNewChromeProfileModal(initialTab = "single") {
   };
 
   bulkTextarea?.addEventListener("input", updateBulkPreview);
+  bulkSkipExistingChk?.addEventListener("change", updateBulkPreview);
   updateBulkPreview();
 
   formBulk?.addEventListener("submit", async (e) => {
@@ -4033,6 +4089,7 @@ function openNewChromeProfileModal(initialTab = "single") {
           rawLines: bulkTextarea.value,
           group: bulkGroupInput?.value.trim() || "",
           useProxy,
+          skipExistingEmails: Boolean(bulkSkipExistingChk?.checked),
           autoSkipManual: Boolean(bulkAutoSkipChk?.checked),
           closeWindowOnFinish: Boolean(bulkCloseChk?.checked),
           autoTagGroups: Boolean(bulkAutoTagChk?.checked),
