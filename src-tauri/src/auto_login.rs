@@ -686,52 +686,149 @@ pub fn classify_google_challenge(cur_url_lc: &str, page_text_lc: &str) -> Google
         return GoogleChallengeKind::QrVerify;
     }
 
+    let is_totp_marker = cur_url_lc.contains("/challenge/totp")
+        || page_text_lc.contains("google authenticator")
+        || page_text_lc.contains("authenticator app")
+        || page_text_lc.contains("aplikasi authenticator")
+        || page_text_lc.contains("aplikasi autentikator");
+
     let has_sent_code_phrase = page_text_lc.contains("text message with a 6-digit")
         || page_text_lc.contains("pesan teks berisi kode 6 digit")
         || page_text_lc.contains("pesan teks berisi kode verifikasi 6 digit")
         || page_text_lc.contains("was just sent to")
+        || page_text_lc.contains("was sent to")
+        || page_text_lc.contains("code was sent")
+        || page_text_lc.contains("code sent to")
         || page_text_lc.contains("baru saja dikirim ke")
+        || page_text_lc.contains("telah dikirim ke")
+        || page_text_lc.contains("sudah dikirim ke")
+        || page_text_lc.contains("kode dikirim ke")
+        || page_text_lc.contains("kode verifikasi dikirim")
         || page_text_lc.contains("sent a text")
-        || page_text_lc.contains("mengirim pesan teks");
+        || page_text_lc.contains("sent a verification code")
+        || page_text_lc.contains("mengirim pesan teks")
+        || page_text_lc.contains("mengirim sms")
+        || page_text_lc.contains("mengirimkan kode");
 
+    let is_sms_challenge_url = cur_url_lc.contains("/challenge/ipp")
+        || cur_url_lc.contains("/challenge/sms")
+        || cur_url_lc.contains("/challenge/iap")
+        || cur_url_lc.contains("/idv");
+    let is_sms_code = has_sent_code_phrase
+        || (!is_totp_marker
+            && (page_text_lc.contains("enter the code")
+                || page_text_lc.contains("masukkan kode")
+                || (is_sms_challenge_url
+                    && (page_text_lc.contains("g-")
+                        || page_text_lc.contains("enter code")
+                        || page_text_lc.contains("didn't get it")
+                        || page_text_lc.contains("tidak menerima kode")
+                        || page_text_lc.contains("resend")))));
+
+    let has_explicit_phone_prompt = page_text_lc.contains("enter a phone number")
+        || page_text_lc.contains("masukkan nomor telepon")
+        || page_text_lc.contains("phone number to get a text")
+        || page_text_lc.contains("nomor telepon untuk mendapatkan pesan teks")
+        || page_text_lc.contains("get a text message with a verification code")
+        || page_text_lc.contains("mendapatkan pesan teks dengan kode verifikasi");
     let is_phone_entry = !cur_url_lc.contains("/identifier")
         && !has_sent_code_phrase
-        && (page_text_lc.contains("enter a phone number")
-            || page_text_lc.contains("masukkan nomor telepon")
-            || page_text_lc.contains("phone number to get a text")
-            || page_text_lc.contains("nomor telepon untuk mendapatkan pesan teks")
-            || page_text_lc.contains("get a text message with a verification code")
-            || page_text_lc.contains("mendapatkan pesan teks dengan kode verifikasi")
-            || ((cur_url_lc.contains("/challenge/iap")
-                || cur_url_lc.contains("/challenge/ipp")
-                || cur_url_lc.contains("/idv"))
+        && (has_explicit_phone_prompt
+            || (!is_sms_code
+                && (cur_url_lc.contains("/challenge/iap")
+                    || cur_url_lc.contains("/challenge/ipp")
+                    || cur_url_lc.contains("/idv"))
                 && (page_text_lc.contains("phone number")
                     || page_text_lc.contains("nomor telepon"))));
     if is_phone_entry {
         return GoogleChallengeKind::PhoneEntry;
     }
 
-    let is_sms_code = has_sent_code_phrase
-        || page_text_lc.contains("enter the code")
-        || page_text_lc.contains("masukkan kode")
-        || ((cur_url_lc.contains("/challenge/ipp")
-            || cur_url_lc.contains("/challenge/sms")
-            || cur_url_lc.contains("/challenge/iap"))
-            && (page_text_lc.contains("g-") || page_text_lc.contains("enter code")));
     if is_sms_code {
         return GoogleChallengeKind::SmsCode;
     }
 
-    let is_totp = cur_url_lc.contains("/challenge/totp")
-        || page_text_lc.contains("google authenticator")
-        || page_text_lc.contains("authenticator app")
-        || page_text_lc.contains("aplikasi authenticator")
-        || page_text_lc.contains("aplikasi autentikator");
-    if is_totp {
+    if is_totp_marker {
         return GoogleChallengeKind::Totp;
     }
 
     GoogleChallengeKind::Other
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn resolve_google_challenge_kind(
+    cur_url_lc: &str,
+    page_text_lc: &str,
+    phone_id_present: bool,
+    sms_pin_id_present: bool,
+) -> GoogleChallengeKind {
+    if sms_pin_id_present {
+        return GoogleChallengeKind::SmsCode;
+    }
+    let raw = classify_google_challenge(cur_url_lc, page_text_lc);
+    if phone_id_present
+        && raw != GoogleChallengeKind::QrVerify
+        && raw != GoogleChallengeKind::SmsCode
+    {
+        GoogleChallengeKind::PhoneEntry
+    } else {
+        raw
+    }
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn is_hard_manual_rejection(cur_url_lc: &str, page_text_lc: &str) -> bool {
+    cur_url_lc.contains("/signin/rejected")
+        || [
+            "couldn't sign you in",
+            "google couldn't verify this account",
+            "tidak dapat memverifikasi bahwa akun ini milik",
+            "too many failed attempts",
+            "terlalu banyak percobaan yang gagal",
+        ]
+        .iter()
+        .any(|p| page_text_lc.contains(p))
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn should_poll_active_otp(
+    sms_code_submitted: bool,
+    challenge_kind: GoogleChallengeKind,
+    sms_pin_id_present: bool,
+    cur_url_lc: &str,
+    page_text_lc: &str,
+) -> bool {
+    if sms_code_submitted
+        || matches!(
+            challenge_kind,
+            GoogleChallengeKind::PhoneEntry
+                | GoogleChallengeKind::QrVerify
+                | GoogleChallengeKind::Totp
+        )
+        || is_hard_manual_rejection(cur_url_lc, page_text_lc)
+    {
+        return false;
+    }
+    if sms_pin_id_present || challenge_kind == GoogleChallengeKind::SmsCode {
+        return true;
+    }
+    cur_url_lc.contains("/challenge/")
+        || cur_url_lc.contains("/speedbump/")
+        || cur_url_lc.contains("/idv")
+        || page_text_lc.contains("verify your identity")
+        || page_text_lc.contains("verifikasi identitas")
+        || page_text_lc.contains("verify it's you")
+        || page_text_lc.contains("verifikasi diri anda")
+        || page_text_lc.contains("something unusual about your activity")
+        || page_text_lc.contains("aktivitas yang tidak biasa")
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn is_otpcepat_order_terminated(status: &str) -> bool {
+    let st = status.trim().to_lowercase();
+    ["cancel", "batal", "expir", "refund", "failed", "gagal"]
+        .iter()
+        .any(|k| st.contains(k))
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -2006,6 +2103,7 @@ pub(super) fn run_auto_login_worker(
     let mut phone_refill_attempts = 0u32;
     let mut last_sms_poll_at = Instant::now() - Duration::from_secs(10);
     let mut sms_code_submitted = false;
+    let mut received_sms_otp: Option<String> = None;
 
     let mut email_fill_count = 0u32;
     let mut password_fill_count = 0u32;
@@ -2316,6 +2414,9 @@ pub(super) fn run_auto_login_worker(
         let phone_id_present = unsafe {
             find_visible_element_by_cond(&doc_opt, &win, &conds.phone_number_id).is_some()
         };
+        let sms_pin_id_present = unsafe {
+            find_visible_element_by_cond(&doc_opt, &win, &conds.sms_pin_id).is_some()
+        };
 
         // Post-login prompt 1: Recovery Info ("Make sure that you can always sign in")
         if let Some(doc) = doc_opt.as_ref() {
@@ -2357,7 +2458,7 @@ pub(super) fn run_auto_login_worker(
             }
 
             // Post-login prompt 2: Set home address (gds.google.com) / speedbump (never intercept IDV phone verification)
-            if should_skip_speedbump(&cur_url, &page_text, phone_id_present) {
+            if should_skip_speedbump(&cur_url, &page_text, phone_id_present || sms_pin_id_present) {
                 gds_skip_attempts += 1;
                 mgr.update_job(&job_id, "running", "Melewati prompt alamat / speedbump Google...");
                 if gds_skip_attempts <= 2
@@ -2394,15 +2495,12 @@ pub(super) fn run_auto_login_worker(
         let click_root = doc_opt.as_ref().unwrap_or(&win);
 
         // Strict Phone Entry vs SMS OTP vs 2FA Authenticator (TOTP) classification
-        let raw_challenge_kind = classify_google_challenge(&cur_url, &page_text);
-        let challenge_kind = if phone_id_present
-            && raw_challenge_kind != GoogleChallengeKind::QrVerify
-            && raw_challenge_kind != GoogleChallengeKind::SmsCode
-        {
-            GoogleChallengeKind::PhoneEntry
-        } else {
-            raw_challenge_kind
-        };
+        let challenge_kind = resolve_google_challenge_kind(
+            &cur_url,
+            &page_text,
+            phone_id_present,
+            sms_pin_id_present,
+        );
         let is_qr_verify_page = challenge_kind == GoogleChallengeKind::QrVerify;
         let is_phone_entry_page = challenge_kind == GoogleChallengeKind::PhoneEntry;
         let is_sms_code_page = challenge_kind == GoogleChallengeKind::SmsCode;
@@ -2434,23 +2532,42 @@ pub(super) fn run_auto_login_worker(
         if otp_ready {
             // Case 1: Google rejected the ordered phone number -> cancel & allow retry
             if let Some((oid, _num, _ordered_at)) = active_otp_order.as_ref() {
-                let phone_rejected = [
+                let always_rejected = [
                     "cannot be used for verification",
+                    "can't be used for verification",
                     "tidak dapat digunakan untuk verifikasi",
                     "too many times",
                     "terlalu sering",
                     "invalid phone number",
                     "nomor telepon tidak valid",
+                    "nomor tidak valid",
                 ]
                 .iter()
                 .any(|p| page_text.contains(p));
-                if phone_rejected {
+                let phone_screen_rejected = (is_phone_entry_page || phone_id_present)
+                    && [
+                        "problem sending",
+                        "masalah saat mengirim",
+                        "cannot be used",
+                        "tidak dapat digunakan",
+                        "tidak bisa digunakan",
+                        "try a different number",
+                        "coba nomor lain",
+                    ]
+                    .iter()
+                    .any(|p| page_text.contains(p));
+                if always_rejected || phone_screen_rejected {
                     let cancel_id = oid.clone();
+                    mgr.logger.warn(
+                        "login",
+                        format!("[{job_id}] Nomor OTPCepat (order={cancel_id}) ditolak Google — membatalkan & coba ulang"),
+                    );
                     let _ = otpcepat_set_status(&otp_cfg.api_key, &cancel_id, 2);
                     otp_guard.order_id = None;
                     active_otp_order = None;
                     phone_refill_attempts = 0;
                     sms_code_submitted = false;
+                    received_sms_otp = None;
                     mgr.update_job(
                         &job_id,
                         "running",
@@ -2461,13 +2578,57 @@ pub(super) fn run_auto_login_worker(
                 }
             }
 
-            // Case 2: Active OTPCepat order waiting on SMS code input screen
+            // Case 2: Active OTPCepat order waiting on SMS code input screen or transition
             if let Some((oid, num, ordered_at)) = active_otp_order.clone() {
-                if !sms_code_submitted && !is_phone_entry_page && is_sms_code_page {
+                if should_poll_active_otp(
+                    sms_code_submitted,
+                    challenge_kind,
+                    sms_pin_id_present,
+                    &cur_url,
+                    &page_text,
+                ) {
+                    if let Some(code) = received_sms_otp.clone() {
+                        let code_ed_opt = unsafe { find_sms_code_edit(&doc_opt, &win, &conds) };
+                        if let Some(code_ed) = code_ed_opt {
+                            mgr.update_job(
+                                &job_id,
+                                "running",
+                                format!("OTP SMS OTPCepat diterima ({code}) — mengisi kode..."),
+                            );
+                            unsafe {
+                                let mut ok =
+                                    fill_uia_input(target_hwnd, &code_ed, &code, false, false);
+                                if !ok {
+                                    ok = fill_uia_input(target_hwnd, &code_ed, &code, false, true);
+                                }
+                                if ok
+                                    && !click_exact_element(
+                                        click_root,
+                                        &conds,
+                                        &["next", "verify", "selanjutnya", "berikutnya", "verifikasi"],
+                                    )
+                                {
+                                    let _ = code_ed.SetFocus();
+                                    send_single_vk(VK_RETURN);
+                                }
+                            }
+                            let _ = otpcepat_set_status(&otp_cfg.api_key, &oid, 4);
+                            otp_guard.finished = true;
+                            otp_guard.order_id = None;
+                            sms_code_submitted = true;
+                            received_sms_otp = None;
+                            active_otp_order = None;
+                            phone_refill_attempts = 0;
+                            last_action_at = Instant::now();
+                            thread::sleep(Duration::from_millis(3200));
+                            continue;
+                        }
+                    }
                     if ordered_at.elapsed() >= Duration::from_secs(90) {
                         let _ = otpcepat_set_status(&otp_cfg.api_key, &oid, 2);
                         otp_guard.order_id = None;
                         active_otp_order = None;
+                        received_sms_otp = None;
                         phone_refill_attempts = 0;
                         mgr.update_job(
                             &job_id,
@@ -2481,6 +2642,7 @@ pub(super) fn run_auto_login_worker(
                         last_sms_poll_at = Instant::now();
                         match otpcepat_get_status(&otp_cfg.api_key, &oid) {
                             Ok(st) if st.received && !st.otp_code.is_empty() => {
+                                received_sms_otp = Some(st.otp_code.clone());
                                 let code_ed_opt = unsafe { find_sms_code_edit(&doc_opt, &win, &conds) };
                                 if let Some(code_ed) = code_ed_opt {
                                     mgr.update_job(
@@ -2508,12 +2670,41 @@ pub(super) fn run_auto_login_worker(
                                     otp_guard.finished = true;
                                     otp_guard.order_id = None;
                                     sms_code_submitted = true;
+                                    received_sms_otp = None;
                                     active_otp_order = None;
                                     phone_refill_attempts = 0;
                                     last_action_at = Instant::now();
                                     thread::sleep(Duration::from_millis(3200));
                                     continue;
                                 }
+                                mgr.update_job(
+                                    &job_id,
+                                    "running",
+                                    format!("OTP SMS OTPCepat diterima ({}) — menunggu kolom kode aktif...", st.otp_code),
+                                );
+                            }
+                            Ok(st) if is_otpcepat_order_terminated(&st.status) => {
+                                mgr.logger.warn(
+                                    "login",
+                                    format!(
+                                        "[{job_id}] Order OTPCepat ({num}, id={oid}) dihentikan: {}",
+                                        st.status
+                                    ),
+                                );
+                                otp_guard.order_id = None;
+                                active_otp_order = None;
+                                received_sms_otp = None;
+                                phone_refill_attempts = 0;
+                                mgr.update_job(
+                                    &job_id,
+                                    "running",
+                                    format!(
+                                        "Order OTPCepat ({num}) dibatalkan/kedaluwarsa ({}) — mengecek ulang...",
+                                        st.status
+                                    ),
+                                );
+                                thread::sleep(Duration::from_millis(1000));
+                                continue;
                             }
                             Ok(_) => {
                                 let rem = 90u64.saturating_sub(ordered_at.elapsed().as_secs());
@@ -2565,6 +2756,7 @@ pub(super) fn run_auto_login_worker(
                                 otp_guard.finished = false;
                                 phone_refill_attempts = 0;
                                 sms_code_submitted = false;
+                                received_sms_otp = None;
                                 active_otp_order =
                                     Some((order.order_id, order.number.clone(), Instant::now()));
                                 last_sms_poll_at = Instant::now();
@@ -2664,7 +2856,21 @@ pub(super) fn run_auto_login_worker(
                         thread::sleep(Duration::from_millis(700));
                         continue;
                     }
-                } else if let Some((_oid, num, ordered_at)) = active_otp_order.clone() {
+                } else if let Some((oid, num, ordered_at)) = active_otp_order.clone() {
+                    if ordered_at.elapsed() >= Duration::from_secs(90) {
+                        let _ = otpcepat_set_status(&otp_cfg.api_key, &oid, 2);
+                        otp_guard.order_id = None;
+                        active_otp_order = None;
+                        received_sms_otp = None;
+                        phone_refill_attempts = 0;
+                        mgr.update_job(
+                            &job_id,
+                            "running",
+                            "Halaman nomor HP tidak berpindah (90d) — order OTPCepat dibatalkan (refund)",
+                        );
+                        thread::sleep(Duration::from_millis(1000));
+                        continue;
+                    }
                     if ordered_at.elapsed() >= Duration::from_secs(4) && phone_refill_attempts < 2 {
                         let phone_ed_opt = unsafe { find_phone_edit(&doc_opt, &win, &conds) };
                         if let Some(phone_ed) = phone_ed_opt {
@@ -2717,6 +2923,22 @@ pub(super) fn run_auto_login_worker(
                         }
                     }
                     thread::sleep(Duration::from_millis(800));
+                    continue;
+                } else {
+                    if options.auto_skip_manual {
+                        mgr.update_job(
+                            &job_id,
+                            "needs_manual",
+                            "OTPCepat gagal/ditolak Google (2/2 percobaan) — ditandai Perlu Verif QR",
+                        );
+                        return;
+                    }
+                    mgr.update_job(
+                        &job_id,
+                        "waiting_manual",
+                        "OTPCepat sudah mencoba 2/2 nomor (ditolak/gagal) — selesaikan manual di Chrome",
+                    );
+                    thread::sleep(Duration::from_millis(1500));
                     continue;
                 }
             }
@@ -3009,6 +3231,24 @@ pub(super) fn run_auto_login_worker(
             .iter()
             .any(|p| page_text.contains(p));
         if needs_manual_verify {
+            if is_hard_manual_rejection(&cur_url, &page_text) {
+                if let Some((oid, _num, _)) = active_otp_order.take() {
+                    let _ = otpcepat_set_status(&otp_cfg.api_key, &oid, 2);
+                    otp_guard.order_id = None;
+                    received_sms_otp = None;
+                }
+            }
+            if last_diag_at.elapsed() >= Duration::from_secs(5) {
+                let text_preview: String = page_text.chars().take(120).collect();
+                mgr.logger.info(
+                    "login",
+                    format!(
+                        "[{job_id}] Fallback manual: url='{cur_url_raw}' kind={challenge_kind:?} phone_id={phone_id_present} sms_pin_id={sms_pin_id_present} active_otp={} attempts={sms_order_attempts} text='{text_preview}'",
+                        active_otp_order.is_some()
+                    ),
+                );
+                last_diag_at = Instant::now();
+            }
             if options.auto_skip_manual {
                 mgr.update_job(
                     &job_id,
@@ -3538,5 +3778,112 @@ mod tests {
             "set a home address",
             false,
         ));
+    }
+
+    #[test]
+    fn test_classify_sms_idv_and_totp_indonesian() {
+        assert_eq!(
+            classify_google_challenge(
+                "https://accounts.google.com/signin/v2/speedbump/idvchallenge?tl=abc",
+                "verify your identity enter code g- next"
+            ),
+            GoogleChallengeKind::SmsCode
+        );
+        assert_eq!(
+            classify_google_challenge(
+                "https://accounts.google.com/signin/v2/challenge/iap",
+                "kode verifikasi telah dikirim ke +628123456789 gunakan nomor telepon lain"
+            ),
+            GoogleChallengeKind::SmsCode
+        );
+        assert_eq!(
+            classify_google_challenge(
+                "https://accounts.google.com/v3/signin/challenge/totp",
+                "verifikasi 2 langkah aplikasi authenticator masukkan kode"
+            ),
+            GoogleChallengeKind::Totp
+        );
+    }
+
+    #[test]
+    fn test_resolve_challenge_and_active_otp_polling() {
+        assert_eq!(
+            resolve_google_challenge_kind(
+                "https://accounts.google.com/signin/v2/speedbump/idvchallenge",
+                "verify your identity",
+                false,
+                true,
+            ),
+            GoogleChallengeKind::SmsCode
+        );
+
+        assert!(should_poll_active_otp(
+            false,
+            GoogleChallengeKind::Other,
+            false,
+            "https://accounts.google.com/signin/v2/speedbump/idvchallenge",
+            "verify your identity",
+        ));
+        assert!(should_poll_active_otp(
+            false,
+            GoogleChallengeKind::SmsCode,
+            true,
+            "https://accounts.google.com/v3/signin/challenge/ipp",
+            "enter code",
+        ));
+        assert!(!should_poll_active_otp(
+            false,
+            GoogleChallengeKind::PhoneEntry,
+            false,
+            "https://accounts.google.com/v3/signin/challenge/ipp",
+            "enter a phone number",
+        ));
+        assert!(!should_poll_active_otp(
+            false,
+            GoogleChallengeKind::QrVerify,
+            false,
+            "https://accounts.google.com/v3/signin/idv",
+            "scan the qr code",
+        ));
+        assert!(!should_poll_active_otp(
+            false,
+            GoogleChallengeKind::Totp,
+            false,
+            "https://accounts.google.com/v3/signin/challenge/totp",
+            "google authenticator",
+        ));
+        assert!(!should_poll_active_otp(
+            true,
+            GoogleChallengeKind::SmsCode,
+            true,
+            "https://accounts.google.com/v3/signin/challenge/ipp",
+            "enter code",
+        ));
+        assert!(!should_poll_active_otp(
+            false,
+            GoogleChallengeKind::Other,
+            false,
+            "https://accounts.google.com/v3/signin/rejected",
+            "couldn't sign you in",
+        ));
+        assert!(!should_poll_active_otp(
+            false,
+            GoogleChallengeKind::Other,
+            false,
+            "https://accounts.google.com/v3/signin/challenge/ipp",
+            "couldn't sign you in",
+        ));
+    }
+
+    #[test]
+    fn test_is_otpcepat_order_terminated() {
+        assert!(is_otpcepat_order_terminated("Canceled"));
+        assert!(is_otpcepat_order_terminated("cancelled"));
+        assert!(is_otpcepat_order_terminated("Expired"));
+        assert!(is_otpcepat_order_terminated("Refunded"));
+        assert!(is_otpcepat_order_terminated("Dibatalkan"));
+        assert!(is_otpcepat_order_terminated("Failed"));
+        assert!(!is_otpcepat_order_terminated("Waiting SMS"));
+        assert!(!is_otpcepat_order_terminated("Recieved"));
     }
 }
