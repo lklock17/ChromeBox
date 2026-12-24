@@ -676,6 +676,8 @@ pub fn classify_google_challenge(cur_url_lc: &str, page_text_lc: &str) -> Google
             || page_text_lc.contains("masukkan nomor telepon")
             || page_text_lc.contains("phone number to get a text")
             || page_text_lc.contains("nomor telepon untuk mendapatkan pesan teks")
+            || page_text_lc.contains("get a text message with a verification code")
+            || page_text_lc.contains("mendapatkan pesan teks dengan kode verifikasi")
             || ((cur_url_lc.contains("/challenge/iap")
                 || cur_url_lc.contains("/challenge/ipp")
                 || cur_url_lc.contains("/idv"))
@@ -706,6 +708,45 @@ pub fn classify_google_challenge(cur_url_lc: &str, page_text_lc: &str) -> Google
     }
 
     GoogleChallengeKind::Other
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn should_click_try_another_way(
+    has_totp_secret: bool,
+    clicked_try_another: u32,
+    cur_url_lc: &str,
+    page_text_lc: &str,
+    challenge_kind: GoogleChallengeKind,
+    otp_ready: bool,
+    has_active_otp_order: bool,
+) -> bool {
+    if !has_totp_secret || clicked_try_another >= 2 || has_active_otp_order {
+        return false;
+    }
+    if !cur_url_lc.contains("/challenge/")
+        || cur_url_lc.contains("/challenge/selection")
+        || cur_url_lc.contains("/challenge/totp")
+        || cur_url_lc.contains("/challenge/pwd")
+    {
+        return false;
+    }
+    if page_text_lc.trim().is_empty() {
+        return false;
+    }
+    if challenge_kind == GoogleChallengeKind::PhoneEntry {
+        return false;
+    }
+    if otp_ready
+        && (cur_url_lc.contains("/challenge/iap")
+            || cur_url_lc.contains("/challenge/ipp")
+            || cur_url_lc.contains("/challenge/idv")
+            || cur_url_lc.contains("/challenge/sms")
+            || page_text_lc.contains("something unusual about your activity")
+            || page_text_lc.contains("aktivitas yang tidak biasa"))
+    {
+        return false;
+    }
+    true
 }
 
 #[cfg(windows)]
@@ -999,10 +1040,16 @@ unsafe fn read_window_url(
 
 unsafe fn read_doc_text(doc: &IUIAutomationElement, conds: &LoginUiaConditions) -> String {
     let mut parts = Vec::new();
-    for cond in [&conds.text, &conds.button, &conds.link, &conds.list_item] {
+    for cond in [
+        &conds.text,
+        &conds.button,
+        &conds.link,
+        &conds.list_item,
+        &conds.edit,
+    ] {
         if let Ok(els) = doc.FindAll(TreeScope_Descendants, cond) {
             if let Ok(cnt) = els.Length() {
-                for i in 0..cnt.min(80) {
+                for i in 0..cnt.min(300) {
                     if let Ok(el) = els.GetElement(i) {
                         if let Ok(name) = el.CurrentName() {
                             let s = name.to_string();
@@ -2030,6 +2077,14 @@ pub(super) fn run_auto_login_worker(
                                 false,
                                 &["phone", "telepon", "ponsel", "nomor", "number"],
                             )
+                            .or_else(|| {
+                                find_win_auth_edit(
+                                    &win,
+                                    &conds,
+                                    false,
+                                    &["phone", "telepon", "ponsel", "nomor", "number"],
+                                )
+                            })
                         },
                         None => unsafe {
                             find_win_auth_edit(
@@ -2107,6 +2162,17 @@ pub(super) fn run_auto_login_worker(
                                 continue;
                             }
                         }
+                    } else {
+                        if last_diag_at.elapsed() >= Duration::from_secs(3) {
+                            mgr.update_job(
+                                &job_id,
+                                "running",
+                                "Halaman verifikasi HP terdeteksi — menunggu kolom nomor HP aktif...",
+                            );
+                            last_diag_at = Instant::now();
+                        }
+                        thread::sleep(Duration::from_millis(700));
+                        continue;
                     }
                 } else if let Some((_oid, num, ordered_at)) = active_otp_order.clone() {
                     if ordered_at.elapsed() >= Duration::from_secs(6) && phone_refill_attempts < 1 {
@@ -2118,6 +2184,14 @@ pub(super) fn run_auto_login_worker(
                                     false,
                                     &["phone", "telepon", "ponsel", "nomor", "number"],
                                 )
+                                .or_else(|| {
+                                    find_win_auth_edit(
+                                        &win,
+                                        &conds,
+                                        false,
+                                        &["phone", "telepon", "ponsel", "nomor", "number"],
+                                    )
+                                })
                             },
                             None => unsafe {
                                 find_win_auth_edit(
@@ -2285,13 +2359,15 @@ pub(super) fn run_auto_login_worker(
         }
 
         // PRIORITY 3: "Try another way" / "Coba cara lain"
-        if !creds.totp_secret.is_empty()
-            && clicked_try_another < 2
-            && cur_url.contains("/challenge/")
-            && !cur_url.contains("/challenge/selection")
-            && !cur_url.contains("/challenge/totp")
-            && !cur_url.contains("/challenge/pwd")
-        {
+        if should_click_try_another_way(
+            !creds.totp_secret.is_empty(),
+            clicked_try_another,
+            &cur_url,
+            &page_text,
+            challenge_kind,
+            otp_ready,
+            active_otp_order.is_some(),
+        ) {
             if unsafe {
                 click_contains_element(click_root, &conds, &["try another way", "coba cara lain"])
             } {
@@ -2805,5 +2881,114 @@ mod tests {
             ),
             GoogleChallengeKind::Other
         );
+
+        // Truncated page where only input accessible name ("phone number") or phrase survived
+        assert_eq!(
+            classify_google_challenge(
+                "https://accounts.google.com/signin/v2/challenge/iap",
+                "phone number"
+            ),
+            GoogleChallengeKind::PhoneEntry
+        );
+        assert_eq!(
+            classify_google_challenge(
+                "https://accounts.google.com/v3/signin/challenge/ipp?tl=abc",
+                "get a text message with a verification code"
+            ),
+            GoogleChallengeKind::PhoneEntry
+        );
+    }
+
+    #[test]
+    fn test_should_click_try_another_way_guards() {
+        // Never click on PhoneEntry (whether OTPCepat is enabled or not)
+        assert!(!should_click_try_another_way(
+            true,
+            0,
+            "https://accounts.google.com/v3/signin/challenge/ipp?tl=abc",
+            "enter a phone number to get a text message with a verification code.",
+            GoogleChallengeKind::PhoneEntry,
+            true,
+            false,
+        ));
+        assert!(!should_click_try_another_way(
+            true,
+            0,
+            "https://accounts.google.com/v3/signin/challenge/ipp?tl=abc",
+            "enter a phone number to get a text message with a verification code.",
+            GoogleChallengeKind::PhoneEntry,
+            false,
+            false,
+        ));
+
+        // Never click while page text is empty (UIA/DOM still transitioning)
+        assert!(!should_click_try_another_way(
+            true,
+            0,
+            "https://accounts.google.com/v3/signin/challenge/ipp?tl=abc",
+            "   ",
+            GoogleChallengeKind::Other,
+            false,
+            false,
+        ));
+
+        // Never click on /challenge/iap or /challenge/ipp when OTPCepat is ready
+        assert!(!should_click_try_another_way(
+            true,
+            0,
+            "https://accounts.google.com/v3/signin/challenge/iap?tl=abc",
+            "verify it's you",
+            GoogleChallengeKind::Other,
+            true,
+            false,
+        ));
+        assert!(!should_click_try_another_way(
+            true,
+            0,
+            "https://accounts.google.com/v3/signin/challenge/ipp?tl=abc",
+            "verify it's you",
+            GoogleChallengeKind::Other,
+            true,
+            false,
+        ));
+
+        // Never click while an OTPCepat order is active
+        assert!(!should_click_try_another_way(
+            true,
+            0,
+            "https://accounts.google.com/v3/signin/challenge/dp?tl=abc",
+            "tap yes on your phone",
+            GoogleChallengeKind::Other,
+            true,
+            true,
+        ));
+
+        // Allow on Google Prompt when user has TOTP secret and no active OTP order
+        assert!(should_click_try_another_way(
+            true,
+            0,
+            "https://accounts.google.com/v3/signin/challenge/dp?tl=abc",
+            "tap yes on your phone",
+            GoogleChallengeKind::Other,
+            false,
+            false,
+        ));
+
+        // Never click on /challenge/totp, /challenge/selection, or /challenge/pwd
+        for url in [
+            "https://accounts.google.com/v3/signin/challenge/totp?tl=abc",
+            "https://accounts.google.com/v3/signin/challenge/selection?tl=abc",
+            "https://accounts.google.com/v3/signin/challenge/pwd?tl=abc",
+        ] {
+            assert!(!should_click_try_another_way(
+                true,
+                0,
+                url,
+                "verify it's you",
+                GoogleChallengeKind::Other,
+                false,
+                false,
+            ));
+        }
     }
 }
