@@ -2,7 +2,8 @@ use crate::chrome::{spawn_custom_profile, spawn_standard_profile};
 use crate::logger::AppLogger;
 #[cfg(windows)]
 use crate::otpcepat::{
-    format_phone_for_google, otpcepat_create_order, otpcepat_get_status, otpcepat_set_status,
+    format_phone_for_google, is_ambiguous_order_error, otpcepat_create_order, otpcepat_get_status,
+    otpcepat_set_status,
 };
 use crate::scanner::percent_encode_query;
 use crate::store::StoreState;
@@ -2104,6 +2105,7 @@ pub(super) fn run_auto_login_worker(
     let mut last_sms_poll_at = Instant::now() - Duration::from_secs(10);
     let mut sms_code_submitted = false;
     let mut received_sms_otp: Option<String> = None;
+    let mut last_otp_error = String::new();
 
     let mut email_fill_count = 0u32;
     let mut password_fill_count = 0u32;
@@ -2558,11 +2560,17 @@ pub(super) fn run_auto_login_worker(
                     .any(|p| page_text.contains(p));
                 if always_rejected || phone_screen_rejected {
                     let cancel_id = oid.clone();
+                    last_otp_error = "nomor ditolak Google".to_string();
                     mgr.logger.warn(
                         "login",
                         format!("[{job_id}] Nomor OTPCepat (order={cancel_id}) ditolak Google — membatalkan & coba ulang"),
                     );
-                    let _ = otpcepat_set_status(&otp_cfg.api_key, &cancel_id, 2);
+                    if let Err(e) = otpcepat_set_status(&otp_cfg.api_key, &cancel_id, 2) {
+                        mgr.logger.warn(
+                            "login",
+                            format!("[{job_id}] Gagal cancel order OTPCepat ({cancel_id}): {e}"),
+                        );
+                    }
                     otp_guard.order_id = None;
                     active_otp_order = None;
                     phone_refill_attempts = 0;
@@ -2597,9 +2605,9 @@ pub(super) fn run_auto_login_worker(
                             );
                             unsafe {
                                 let mut ok =
-                                    fill_uia_input(target_hwnd, &code_ed, &code, false, false);
+                                    fill_uia_input(target_hwnd, &code_ed, &code, false, true);
                                 if !ok {
-                                    ok = fill_uia_input(target_hwnd, &code_ed, &code, false, true);
+                                    ok = fill_uia_input(target_hwnd, &code_ed, &code, false, false);
                                 }
                                 if ok
                                     && !click_exact_element(
@@ -2625,7 +2633,13 @@ pub(super) fn run_auto_login_worker(
                         }
                     }
                     if ordered_at.elapsed() >= Duration::from_secs(90) {
-                        let _ = otpcepat_set_status(&otp_cfg.api_key, &oid, 2);
+                        last_otp_error = "timeout 90d menunggu SMS".to_string();
+                        if let Err(e) = otpcepat_set_status(&otp_cfg.api_key, &oid, 2) {
+                            mgr.logger.warn(
+                                "login",
+                                format!("[{job_id}] Gagal cancel order OTPCepat ({oid}) saat timeout: {e}"),
+                            );
+                        }
                         otp_guard.order_id = None;
                         active_otp_order = None;
                         received_sms_otp = None;
@@ -2651,9 +2665,9 @@ pub(super) fn run_auto_login_worker(
                                         format!("OTP SMS OTPCepat diterima ({}) — mengisi kode...", st.otp_code),
                                     );
                                     unsafe {
-                                        let mut ok = fill_uia_input(target_hwnd, &code_ed, &st.otp_code, false, false);
+                                        let mut ok = fill_uia_input(target_hwnd, &code_ed, &st.otp_code, false, true);
                                         if !ok {
-                                            ok = fill_uia_input(target_hwnd, &code_ed, &st.otp_code, false, true);
+                                            ok = fill_uia_input(target_hwnd, &code_ed, &st.otp_code, false, false);
                                         }
                                         if ok
                                             && !click_exact_element(
@@ -2684,6 +2698,8 @@ pub(super) fn run_auto_login_worker(
                                 );
                             }
                             Ok(st) if is_otpcepat_order_terminated(&st.status) => {
+                                last_otp_error =
+                                    format!("order dibatalkan/kedaluwarsa ({})", st.status);
                                 mgr.logger.warn(
                                     "login",
                                     format!(
@@ -2769,17 +2785,17 @@ pub(super) fn run_auto_login_worker(
                                         .map(|b| b.to_string())
                                         .unwrap_or_default()
                                 };
-                                let filled_vp = unsafe {
-                                    fill_uia_input(target_hwnd, &live_phone_ed, &formatted, false, false)
+                                let filled_kb = unsafe {
+                                    fill_uia_input(target_hwnd, &live_phone_ed, &formatted, false, true)
                                 };
-                                let filled_kb = if !filled_vp {
+                                let filled_vp = if !filled_kb {
                                     unsafe {
-                                        fill_uia_input(target_hwnd, &live_phone_ed, &formatted, false, true)
+                                        fill_uia_input(target_hwnd, &live_phone_ed, &formatted, false, false)
                                     }
                                 } else {
                                     false
                                 };
-                                let ok = filled_vp || filled_kb;
+                                let ok = filled_kb || filled_vp;
                                 let rb = unsafe { read_uia_input_value(&live_phone_ed) };
                                 mgr.logger.info(
                                     "login",
@@ -2831,6 +2847,11 @@ pub(super) fn run_auto_login_worker(
                                 continue;
                             }
                             Err(e) => {
+                                last_otp_error = e.clone();
+                                if is_ambiguous_order_error(&e) {
+                                    // Avoid firing a duplicate get_order that could double-book balance on OTPCepat
+                                    sms_order_attempts = 2;
+                                }
                                 mgr.logger.warn(
                                     "login",
                                     format!("[{job_id}] Order OTPCepat gagal: {e}"),
@@ -2858,7 +2879,13 @@ pub(super) fn run_auto_login_worker(
                     }
                 } else if let Some((oid, num, ordered_at)) = active_otp_order.clone() {
                     if ordered_at.elapsed() >= Duration::from_secs(90) {
-                        let _ = otpcepat_set_status(&otp_cfg.api_key, &oid, 2);
+                        last_otp_error = "halaman nomor HP tidak berpindah 90d".to_string();
+                        if let Err(e) = otpcepat_set_status(&otp_cfg.api_key, &oid, 2) {
+                            mgr.logger.warn(
+                                "login",
+                                format!("[{job_id}] Gagal cancel order OTPCepat ({oid}) di PhoneEntry timeout: {e}"),
+                            );
+                        }
                         otp_guard.order_id = None;
                         active_otp_order = None;
                         received_sms_otp = None;
@@ -2925,18 +2952,23 @@ pub(super) fn run_auto_login_worker(
                     thread::sleep(Duration::from_millis(800));
                     continue;
                 } else {
+                    let detail = if last_otp_error.is_empty() {
+                        "ditolak/gagal".to_string()
+                    } else {
+                        last_otp_error.clone()
+                    };
                     if options.auto_skip_manual {
                         mgr.update_job(
                             &job_id,
                             "needs_manual",
-                            "OTPCepat gagal/ditolak Google (2/2 percobaan) — ditandai Perlu Verif QR",
+                            format!("OTPCepat gagal 2/2 ({detail}) — ditandai Perlu Verif QR"),
                         );
                         return;
                     }
                     mgr.update_job(
                         &job_id,
                         "waiting_manual",
-                        "OTPCepat sudah mencoba 2/2 nomor (ditolak/gagal) — selesaikan manual di Chrome",
+                        format!("OTPCepat gagal 2/2 ({detail}) — selesaikan manual di Chrome"),
                     );
                     thread::sleep(Duration::from_millis(1500));
                     continue;

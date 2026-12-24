@@ -79,7 +79,14 @@ pub struct OtpCepatOrderStatus {
 fn json_status_ok(v: &Value) -> bool {
     match v.get("status") {
         Some(Value::Bool(b)) => *b,
-        Some(Value::String(s)) => s.trim().eq_ignore_ascii_case("true"),
+        Some(Value::Number(n)) => n.as_i64() == Some(1),
+        Some(Value::String(s)) => {
+            let st = s.trim();
+            st.eq_ignore_ascii_case("true")
+                || st == "1"
+                || st.eq_ignore_ascii_case("success")
+                || st.eq_ignore_ascii_case("ok")
+        }
         _ => false,
     }
 }
@@ -108,9 +115,41 @@ fn api_error_msg(v: &Value) -> String {
     }
 }
 
+fn sanitize_preview(raw: &str) -> String {
+    let single: String = raw
+        .chars()
+        .map(|c| if c == '\r' || c == '\n' || c == '\t' { ' ' } else { c })
+        .collect();
+    let trimmed = single.trim();
+    let preview: String = trimmed.chars().take(120).collect();
+    if let Some(pos) = preview.to_lowercase().find("api_key=") {
+        format!("{}api_key=[REDACTED]", &preview[..pos])
+    } else {
+        preview
+    }
+}
+
+fn try_parse_json_value(raw: &str) -> Option<Value> {
+    let cleaned = raw.trim().trim_start_matches('\u{feff}').trim();
+    if let Ok(v) = serde_json::from_str::<Value>(cleaned) {
+        return Some(v);
+    }
+    let start = cleaned.find('{')?;
+    let end = cleaned.rfind('}')?;
+    if end <= start {
+        return None;
+    }
+    serde_json::from_str::<Value>(&cleaned[start..=end]).ok()
+}
+
 fn parse_api_json(raw: &str) -> Result<Value, String> {
-    let val: Value =
-        serde_json::from_str(raw.trim()).map_err(|_| "Respons JSON OTPCepat tidak valid".to_string())?;
+    let cleaned = raw.trim().trim_start_matches('\u{feff}').trim();
+    let val = try_parse_json_value(cleaned).ok_or_else(|| {
+        format!(
+            "Respons JSON OTPCepat tidak valid ({})",
+            sanitize_preview(cleaned)
+        )
+    })?;
     if !json_status_ok(&val) {
         return Err(api_error_msg(&val));
     }
@@ -265,30 +304,100 @@ pub fn parse_services_json(raw: &str) -> Result<Vec<OtpCepatService>, String> {
     Ok(out)
 }
 
+fn extract_data_object<'a>(val: &'a Value) -> &'a Value {
+    let base = match val.get("data") {
+        Some(Value::Array(arr)) => arr.first().unwrap_or(val),
+        Some(Value::Object(_)) => val.get("data").unwrap_or(val),
+        _ => val,
+    };
+    if base.get("order_id").is_none() && base.get("number").is_none() {
+        for nested_key in ["order", "result"] {
+            if let Some(nested) = base.get(nested_key) {
+                if nested.is_object() {
+                    return nested;
+                }
+            }
+        }
+    }
+    base
+}
+
+fn object_keys_summary(v: &Value) -> String {
+    match v.as_object() {
+        Some(map) if !map.is_empty() => {
+            let keys: Vec<&str> = map.keys().map(String::as_str).collect();
+            keys.join(",")
+        }
+        _ => "(none)".to_string(),
+    }
+}
+
 pub fn parse_order_json(raw: &str) -> Result<OtpCepatOrder, String> {
     let val = parse_api_json(raw)?;
-    let data = val.get("data").unwrap_or(&val);
-    let order_id = json_val_to_string(data.get("order_id"));
-    let number = json_val_to_string(data.get("number"));
+    let data = extract_data_object(&val);
+    let mut order_id = json_val_to_string(
+        data.get("order_id")
+            .or_else(|| data.get("orderID"))
+            .or_else(|| data.get("orderId"))
+            .or_else(|| data.get("id"))
+            .or_else(|| data.get("trx_id")),
+    );
+    if order_id.is_empty() {
+        order_id = json_val_to_string(val.get("order_id"));
+    }
+    let mut number = json_val_to_string(
+        data.get("number")
+            .or_else(|| data.get("phone"))
+            .or_else(|| data.get("phone_number"))
+            .or_else(|| data.get("phoneNumber"))
+            .or_else(|| data.get("nomor"))
+            .or_else(|| data.get("no_hp")),
+    );
+    if number.is_empty() {
+        number = json_val_to_string(val.get("number"));
+    }
     if order_id.is_empty() || number.is_empty() {
-        return Err("OTPCepat tidak mengembalikan order_id / nomor HP".to_string());
+        return Err(format!(
+            "OTPCepat tidak mengembalikan order_id / nomor HP (keys=[{}])",
+            object_keys_summary(data)
+        ));
     }
     Ok(OtpCepatOrder {
         order_id,
         number,
-        price: json_val_to_string(data.get("price")),
+        price: json_val_to_string(data.get("price").or_else(|| data.get("harga"))),
         status: json_val_to_string(data.get("status")),
     })
 }
 
 pub fn parse_status_json(raw: &str) -> Result<OtpCepatOrderStatus, String> {
     let val = parse_api_json(raw)?;
-    let data = val.get("data").unwrap_or(&val);
-    let order_id = json_val_to_string(data.get("order_id"));
-    let number = json_val_to_string(data.get("number"));
-    let service_name = json_val_to_string(data.get("serviceName"));
+    let data = extract_data_object(&val);
+    let order_id = json_val_to_string(
+        data.get("order_id")
+            .or_else(|| data.get("orderID"))
+            .or_else(|| data.get("orderId"))
+            .or_else(|| data.get("id")),
+    );
+    let number = json_val_to_string(
+        data.get("number")
+            .or_else(|| data.get("phone"))
+            .or_else(|| data.get("phone_number"))
+            .or_else(|| data.get("nomor")),
+    );
+    let service_name = json_val_to_string(
+        data.get("serviceName")
+            .or_else(|| data.get("service_name"))
+            .or_else(|| data.get("service")),
+    );
     let status = json_val_to_string(data.get("status"));
-    let sms_raw = json_val_to_string(data.get("sms"));
+    let sms_raw = json_val_to_string(
+        data.get("sms")
+            .or_else(|| data.get("otp"))
+            .or_else(|| data.get("code"))
+            .or_else(|| data.get("text_sms"))
+            .or_else(|| data.get("message")),
+    );
     let sms = if sms_raw.eq_ignore_ascii_case("null") || sms_raw.eq_ignore_ascii_case("text_sms") {
         String::new()
     } else {
@@ -305,6 +414,31 @@ pub fn parse_status_json(raw: &str) -> Result<OtpCepatOrderStatus, String> {
         otp_code,
         received,
     })
+}
+
+pub fn is_ambiguous_order_error(err: &str) -> bool {
+    let lc = err.to_lowercase();
+    lc.contains("http 50") || lc.contains("curl exit 28")
+}
+
+fn handle_http_response(http_code: u16, body: String) -> Result<String, String> {
+    if http_code == 403 {
+        return Err("OTPCepat memblokir permintaan (HTTP 403). Coba lagi nanti atau cek API Key.".to_string());
+    }
+    if http_code >= 500 {
+        if let Some(val) = try_parse_json_value(&body) {
+            if json_status_ok(&val) {
+                return Ok(body);
+            }
+        }
+        let preview = sanitize_preview(&body);
+        return Err(if preview.is_empty() {
+            format!("Server OTPCepat sedang bermasalah (HTTP {http_code})")
+        } else {
+            format!("Server OTPCepat sedang bermasalah (HTTP {http_code}: {preview})")
+        });
+    }
+    Ok(body)
 }
 
 fn otpcepat_get(api_key: &str, params: &[(&str, &str)], timeout_secs: u32) -> Result<String, String> {
@@ -326,6 +460,7 @@ fn otpcepat_get(api_key: &str, params: &[(&str, &str)], timeout_secs: u32) -> Re
     let mut cmd = Command::new(curl_exe_path());
     apply_no_window(&mut cmd);
     cmd.arg("-sS")
+        .arg("-L")
         .arg("--max-time")
         .arg(timeout_secs.to_string())
         .arg("-A")
@@ -338,7 +473,17 @@ fn otpcepat_get(api_key: &str, params: &[(&str, &str)], timeout_secs: u32) -> Re
         .output()
         .map_err(|_| "Gagal menjalankan curl untuk OTPCepat API".to_string())?;
     if !out.status.success() {
-        return Err("Gagal menghubungi server OTPCepat API".to_string());
+        let code = out
+            .status
+            .code()
+            .map(|c| c.to_string())
+            .unwrap_or_else(|| "?".to_string());
+        let stderr = sanitize_preview(&String::from_utf8_lossy(&out.stderr));
+        return Err(if stderr.is_empty() {
+            format!("Gagal menghubungi server OTPCepat API (curl exit {code})")
+        } else {
+            format!("Gagal menghubungi server OTPCepat API (curl exit {code}: {stderr})")
+        });
     }
 
     let raw = String::from_utf8_lossy(&out.stdout).to_string();
@@ -349,13 +494,7 @@ fn otpcepat_get(api_key: &str, params: &[(&str, &str)], timeout_secs: u32) -> Re
     } else {
         (0, raw)
     };
-    if http_code == 403 {
-        return Err("OTPCepat memblokir permintaan (HTTP 403). Coba lagi nanti atau cek API Key.".to_string());
-    }
-    if http_code >= 500 {
-        return Err(format!("Server OTPCepat sedang bermasalah (HTTP {http_code})"));
-    }
-    Ok(body)
+    handle_http_response(http_code, body)
 }
 
 pub fn otpcepat_get_balance(api_key: &str) -> Result<OtpCepatProfile, String> {
@@ -426,7 +565,7 @@ pub fn otpcepat_create_order(
             ("service_id", sid),
             ("country_id", cid),
         ],
-        20,
+        45,
     )?;
     parse_order_json(&body)
 }
@@ -545,5 +684,67 @@ mod tests {
         assert_eq!(format_phone_for_google("628123456789"), "+628123456789");
         assert_eq!(format_phone_for_google("+62 812-3456-789"), "+628123456789");
         assert_eq!(format_phone_for_google("0852-2017-6614"), "085220176614");
+    }
+
+    #[test]
+    fn test_parse_order_json_variants_and_diagnostics() {
+        // Leading BOM + PHP warning before JSON
+        let dirty = "\u{feff}<br /><b>Notice</b>: Undefined index in handler_api.php<br />\n{\"status\":true,\"data\":{\"order_id\":\"abc-1\",\"number\":\"6283188965925\",\"price\":1250,\"status\":\"Waiting SMS\"}}";
+        let o1 = parse_order_json(dirty).expect("dirty JSON order parse");
+        assert_eq!(o1.order_id, "abc-1");
+        assert_eq!(o1.number, "6283188965925");
+        assert_eq!(o1.price, "1250");
+
+        // data as array
+        let arr = r#"{"status":"true","data":[{"order_id":"arr-2","number":"6285310836778","price":"1250","status":"Waiting SMS"}]}"#;
+        let o2 = parse_order_json(arr).expect("array data order parse");
+        assert_eq!(o2.order_id, "arr-2");
+        assert_eq!(o2.number, "6285310836778");
+
+        // Alternate keys + numeric status 1
+        let alt = r#"{"status":1,"data":{"orderID":"alt-3","phone_number":"+628111222333","harga":999,"status":"Waiting SMS"}}"#;
+        let o3 = parse_order_json(alt).expect("alt keys order parse");
+        assert_eq!(o3.order_id, "alt-3");
+        assert_eq!(o3.number, "+628111222333");
+        assert_eq!(o3.price, "999");
+
+        // String status "success"
+        let ok_str = r#"{"status":"success","data":{"orderId":"ok-4","nomor":"628999000111","status":"Waiting SMS"}}"#;
+        let o4 = parse_order_json(ok_str).expect("success status order parse");
+        assert_eq!(o4.order_id, "ok-4");
+        assert_eq!(o4.number, "628999000111");
+
+        // Missing keys includes diagnostic key list
+        let bad = r#"{"status":true,"data":{"foo":"bar","baz":1}}"#;
+        let err = parse_order_json(bad).unwrap_err();
+        assert!(err.contains("keys=["), "err={err}");
+        assert!(err.contains("foo"), "err={err}");
+        assert!(err.contains("baz"), "err={err}");
+
+        // Invalid non-JSON preview
+        let non_json = parse_order_json("<html>502 Bad Gateway</html>").unwrap_err();
+        assert!(non_json.contains("502 Bad Gateway"), "err={non_json}");
+    }
+
+    #[test]
+    fn test_handle_http_500_recovery_and_ambiguous_errors() {
+        let ok_body = r#"{"status":true,"data":{"order_id":"o1","number":"628123","price":1250,"status":"Waiting SMS"}}"#;
+        let recovered = handle_http_response(500, ok_body.to_string()).expect("recover HTTP 500 valid JSON");
+        let ord = parse_order_json(&recovered).expect("parse recovered order");
+        assert_eq!(ord.order_id, "o1");
+        assert_eq!(ord.number, "628123");
+
+        let fatal = handle_http_response(500, "<b>Fatal error</b>: Uncaught Error".to_string()).unwrap_err();
+        assert!(fatal.contains("HTTP 500"), "err={fatal}");
+        assert!(fatal.contains("Fatal error"), "err={fatal}");
+
+        let empty = handle_http_response(500, String::new()).unwrap_err();
+        assert_eq!(empty, "Server OTPCepat sedang bermasalah (HTTP 500)");
+
+        assert!(is_ambiguous_order_error("Server OTPCepat sedang bermasalah (HTTP 500)"));
+        assert!(is_ambiguous_order_error("Server OTPCepat sedang bermasalah (HTTP 502: Bad Gateway)"));
+        assert!(is_ambiguous_order_error("Gagal menghubungi server OTPCepat API (curl exit 28: timed out)"));
+        assert!(!is_ambiguous_order_error("OTPCepat: NO BALANCE"));
+        assert!(!is_ambiguous_order_error("OTPCepat: WRONG OPERATOR ID"));
     }
 }
