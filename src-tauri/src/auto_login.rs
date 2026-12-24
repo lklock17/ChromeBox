@@ -1999,6 +1999,8 @@ pub(super) fn run_auto_login_worker(
     let captcha_auto_enabled = options.auto_solve_captcha && captcha_cfg.auto_solve;
     let mut captcha_solve_attempts = 0u32;
     let mut captcha_uia_attempts = 0u32;
+    let mut captcha_uia_clicked = false;
+    let mut captcha_wait_rounds = 0u32;
     let mut active_otp_order: Option<(String, String, Instant)> = None;
     let mut sms_order_attempts = 0u32;
     let mut phone_refill_attempts = 0u32;
@@ -2153,14 +2155,60 @@ pub(super) fn run_auto_login_worker(
             || page_text.contains("konfirmasikan bahwa anda bukan robot")
             || page_text.contains("type the text you hear or see")
             || page_text.contains("ketik teks yang anda dengar atau lihat");
+        if !has_captcha {
+            // Reset status captcha begitu halaman berpindah (untuk captcha berikutnya)
+            captcha_uia_clicked = false;
+            captcha_uia_attempts = 0;
+            captcha_wait_rounds = 0;
+            captcha_solve_attempts = 0;
+        }
         if has_captcha {
+            let captcha_root = doc_opt.as_ref().unwrap_or(&win);
+
+            // 1) CEPAT: centang checkbox "I'm not a robot" langsung via UI Automation
+            //    (tanpa menunggu probe CDP yang bisa makan beberapa detik)
+            if captcha_auto_enabled && !captcha_uia_clicked && captcha_uia_attempts < 2 {
+                if unsafe { is_recaptcha_checked(&win, &conds) } {
+                    captcha_uia_clicked = true;
+                } else {
+                    captcha_uia_attempts += 1;
+                    mgr.update_job(
+                        &job_id,
+                        "running",
+                        format!(
+                            "reCAPTCHA terdeteksi — mencentang checkbox ({captcha_uia_attempts}/2)..."
+                        ),
+                    );
+                    let clicked = unsafe {
+                        uia_try_click_recaptcha(&win, &conds, target_hwnd, &mut |msg| {
+                            mgr.logger.log("info", "login", format!("[{job_id}] {msg}"));
+                        })
+                    };
+                    if clicked {
+                        captcha_uia_clicked = true;
+                        thread::sleep(Duration::from_millis(2000));
+                        let _ = unsafe {
+                            click_exact_element(
+                                captcha_root,
+                                &conds,
+                                &["next", "selanjutnya", "berikutnya"],
+                            )
+                        };
+                        thread::sleep(Duration::from_millis(700));
+                        continue;
+                    }
+                    thread::sleep(Duration::from_millis(400));
+                }
+            }
+
+            // 2) CDP solver: selesaikan challenge gambar/audio (atau klik checkbox bila UIA gagal)
             if captcha_auto_enabled && captcha_solve_attempts < 2 && cdp_port != 0 {
                 captcha_solve_attempts += 1;
                 mgr.update_job(
                     &job_id,
                     "running",
                     format!(
-                        "reCAPTCHA terdeteksi — menyelesaikan otomatis ({captcha_solve_attempts}/2)..."
+                        "reCAPTCHA — menyelesaikan challenge otomatis ({captcha_solve_attempts}/2)..."
                     ),
                 );
                 let solved = {
@@ -2182,7 +2230,7 @@ pub(super) fn run_auto_login_worker(
                         "reCAPTCHA selesai otomatis — melanjutkan login...",
                     );
                     last_action_at = Instant::now();
-                    thread::sleep(Duration::from_millis(2500));
+                    thread::sleep(Duration::from_millis(2000));
                     continue;
                 }
                 mgr.logger.warn(
@@ -2192,41 +2240,22 @@ pub(super) fn run_auto_login_worker(
                     ),
                 );
             }
-            // Fallback: klik checkbox "I'm not a robot" lewat Windows UI Automation
-            if captcha_auto_enabled && captcha_uia_attempts < 2 {
-                captcha_uia_attempts += 1;
-                mgr.update_job(
-                    &job_id,
-                    "running",
-                    format!(
-                        "reCAPTCHA: klik checkbox otomatis via UIA ({captcha_uia_attempts}/2)..."
-                    ),
-                );
-                let already_checked = unsafe { is_recaptcha_checked(&win, &conds) };
-                let captcha_root = doc_opt.as_ref().unwrap_or(&win);
-                let mut did_click = false;
-                if !already_checked {
-                    did_click = unsafe {
-                        uia_try_click_recaptcha(&win, &conds, target_hwnd, &mut |msg| {
-                            mgr.logger.log("info", "login", format!("[{job_id}] {msg}"));
-                        })
-                    };
-                }
-                if already_checked || did_click {
-                    thread::sleep(Duration::from_millis(3500));
-                    // Klik "Next" bila halaman masih menunggu konfirmasi
-                    let _ = unsafe {
-                        click_exact_element(
-                            captcha_root,
-                            &conds,
-                            &["next", "selanjutnya", "berikutnya"],
-                        )
-                    };
-                    thread::sleep(Duration::from_millis(1500));
-                    continue;
-                }
-                thread::sleep(Duration::from_millis(800));
+
+            // 3) Checkbox sudah dicentang tapi URL masih di halaman captcha → tunggu transisi / klik Next
+            if captcha_auto_enabled && captcha_uia_clicked && captcha_wait_rounds < 4 {
+                captcha_wait_rounds += 1;
+                let _ = unsafe {
+                    click_exact_element(
+                        captcha_root,
+                        &conds,
+                        &["next", "selanjutnya", "berikutnya"],
+                    )
+                };
+                mgr.update_job(&job_id, "running", "Menunggu reCAPTCHA selesai...");
+                thread::sleep(Duration::from_millis(1500));
+                continue;
             }
+
             if options.auto_skip_manual {
                 mgr.update_job(
                     &job_id,

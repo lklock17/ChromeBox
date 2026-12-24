@@ -242,31 +242,45 @@ fn transcribe_audio(
 // Minimal WebSocket + CDP (Chrome DevTools Protocol) client
 // ---------------------------------------------------------------------------
 
+fn find_header_end(buf: &[u8]) -> Option<usize> {
+    buf.windows(4).position(|w| w == b"\r\n\r\n").map(|p| p + 4)
+}
+
 fn http_get_local(port: u16, path: &str) -> Result<String, String> {
     let mut stream = TcpStream::connect(("127.0.0.1", port))
         .map_err(|e| format!("gagal konek CDP 127.0.0.1:{port}: {e}"))?;
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(2500)));
-    let _ = stream.set_write_timeout(Some(Duration::from_millis(2500)));
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(1200)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(1200)));
     let req = format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
     stream
         .write_all(req.as_bytes())
         .map_err(|e| format!("gagal kirim request CDP: {e}"))?;
-    let mut buf = Vec::new();
-    stream
-        .read_to_end(&mut buf)
-        .map_err(|e| format!("gagal baca respons CDP: {e}"))?;
-    let text = String::from_utf8_lossy(&buf).to_string();
-    let Some(idx) = text.find("\r\n\r\n") else {
+
+    let mut chunk = [0u8; 4096];
+    let mut data: Vec<u8> = Vec::new();
+    let header_end = loop {
+        if let Some(he) = find_header_end(&data) {
+            break Some(he);
+        }
+        if data.len() > 256 * 1024 {
+            break None;
+        }
+        match stream.read(&mut chunk) {
+            Ok(0) => break find_header_end(&data),
+            Ok(n) => data.extend_from_slice(&chunk[..n]),
+            Err(_) => break find_header_end(&data),
+        }
+    };
+    let Some(he) = header_end else {
         return Err("respons HTTP CDP tidak valid".to_string());
     };
-    let head = &text[..idx];
+    let head = String::from_utf8_lossy(&data[..he]).to_string();
     if !head.starts_with("HTTP/1.1 200") && !head.starts_with("HTTP/1.0 200") {
         return Err(format!(
             "CDP HTTP {}",
             head.lines().next().unwrap_or("").trim()
         ));
     }
-    let mut body = text[idx + 4..].to_string();
     let content_len = head.lines().find_map(|line| {
         let (k, v) = line.split_once(':')?;
         if k.trim().eq_ignore_ascii_case("content-length") {
@@ -276,11 +290,25 @@ fn http_get_local(port: u16, path: &str) -> Result<String, String> {
         }
     });
     if let Some(cl) = content_len {
-        if body.len() > cl {
-            body.truncate(cl);
+        // Baca sampai body lengkap saja (tidak menunggu koneksi keep-alive ditutup).
+        while data.len() < he + cl {
+            match stream.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => data.extend_from_slice(&chunk[..n]),
+                Err(_) => break,
+            }
+        }
+        let end = (he + cl).min(data.len());
+        return Ok(String::from_utf8_lossy(&data[he..end]).to_string());
+    }
+    loop {
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => data.extend_from_slice(&chunk[..n]),
+            Err(_) => break,
         }
     }
-    Ok(body)
+    Ok(String::from_utf8_lossy(&data[he..]).to_string())
 }
 
 fn ws_encode_frame(opcode: u8, payload: &[u8]) -> Vec<u8> {
@@ -672,7 +700,7 @@ fn cdp_candidate_ports(job_port: u16) -> Vec<u16> {
 fn connect_cdp(job_port: u16, prefer: &str) -> Result<(u16, RcTargets), String> {
     let candidates = cdp_candidate_ports(job_port);
     let mut last_err = String::from("CDP Chrome tidak bisa dihubungi");
-    for _ in 0..6 {
+    for _ in 0..4 {
         for &port in &candidates {
             if !port_has_cdp(port) {
                 continue;
@@ -684,7 +712,7 @@ fn connect_cdp(job_port: u16, prefer: &str) -> Result<(u16, RcTargets), String> 
                 Err(e) => last_err = e,
             }
         }
-        std::thread::sleep(Duration::from_millis(350));
+        std::thread::sleep(Duration::from_millis(250));
     }
     Err(last_err)
 }
