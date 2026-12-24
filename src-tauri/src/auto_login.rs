@@ -27,6 +27,8 @@ use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
 };
 #[cfg(windows)]
+use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+#[cfg(windows)]
 use windows::Win32::System::Variant::{
     VariantClear, VARIANT, VARIANT_0, VARIANT_0_0, VARIANT_0_0_0, VT_BSTR, VT_I4,
 };
@@ -34,10 +36,11 @@ use windows::Win32::System::Variant::{
 use windows::Win32::UI::Accessibility::{
     CUIAutomation, IUIAutomation, IUIAutomationCondition, IUIAutomationElement,
     IUIAutomationInvokePattern, IUIAutomationLegacyIAccessiblePattern, IUIAutomationValuePattern,
-    TreeScope_Descendants, UIA_ButtonControlTypeId, UIA_ComboBoxControlTypeId,
-    UIA_ControlTypePropertyId, UIA_DocumentControlTypeId, UIA_EditControlTypeId,
-    UIA_HyperlinkControlTypeId, UIA_InvokePatternId, UIA_LegacyIAccessiblePatternId,
-    UIA_ListItemControlTypeId, UIA_TextControlTypeId, UIA_ValuePatternId,
+    TreeScope_Descendants, UIA_AutomationIdPropertyId, UIA_ButtonControlTypeId,
+    UIA_ComboBoxControlTypeId, UIA_ControlTypePropertyId, UIA_DocumentControlTypeId,
+    UIA_EditControlTypeId, UIA_HyperlinkControlTypeId, UIA_InvokePatternId,
+    UIA_LegacyIAccessiblePatternId, UIA_ListItemControlTypeId, UIA_TextControlTypeId,
+    UIA_ValuePatternId,
 };
 #[cfg(windows)]
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -47,8 +50,9 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 #[cfg(windows)]
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetClassNameW, GetWindowRect, GetWindowTextW, IsWindow, IsWindowVisible,
-    PostMessageW, SetCursorPos, SetForegroundWindow, ShowWindow, SW_RESTORE, WM_CLOSE,
+    BringWindowToTop, EnumWindows, GetClassNameW, GetForegroundWindow, GetWindowRect,
+    GetWindowTextW, GetWindowThreadProcessId, IsWindow, IsWindowVisible, PostMessageW,
+    SetCursorPos, SetForegroundWindow, ShowWindow, SW_RESTORE, WM_CLOSE,
 };
 
 static LOGIN_JOB_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -796,6 +800,29 @@ pub fn should_click_try_another_way(
     true
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn should_skip_speedbump(
+    cur_url_lc: &str,
+    page_text_lc: &str,
+    phone_id_present: bool,
+) -> bool {
+    if phone_id_present
+        || cur_url_lc.contains("/speedbump/idv")
+        || page_text_lc.contains("enter a phone number")
+        || page_text_lc.contains("masukkan nomor telepon")
+        || page_text_lc.contains("scan the qr code")
+        || page_text_lc.contains("pindai kode qr")
+        || page_text_lc.contains("verification code")
+        || page_text_lc.contains("kode verifikasi")
+    {
+        return false;
+    }
+    cur_url_lc.contains("gds.google.com")
+        || cur_url_lc.contains("/speedbump/")
+        || page_text_lc.contains("set a home address")
+        || page_text_lc.contains("tetapkan alamat rumah")
+}
+
 #[cfg(windows)]
 mod win_auto_login {
     use super::*;
@@ -817,7 +844,6 @@ impl OwnedVariant {
         })
     }
 
-    #[allow(dead_code)]
     fn from_str(val: &str) -> Self {
         Self(VARIANT {
             Anonymous: VARIANT_0 {
@@ -855,6 +881,8 @@ struct LoginUiaConditions {
     link: IUIAutomationCondition,
     list_item: IUIAutomationCondition,
     text: IUIAutomationCondition,
+    phone_number_id: IUIAutomationCondition,
+    sms_pin_id: IUIAutomationCondition,
 }
 
 impl LoginUiaConditions {
@@ -866,6 +894,8 @@ impl LoginUiaConditions {
         let v_link = OwnedVariant::from_i32(UIA_HyperlinkControlTypeId.0);
         let v_li = OwnedVariant::from_i32(UIA_ListItemControlTypeId.0);
         let v_text = OwnedVariant::from_i32(UIA_TextControlTypeId.0);
+        let v_phone_id = OwnedVariant::from_str("phoneNumberId");
+        let v_sms_pin_id = OwnedVariant::from_str("idvPin");
 
         Ok(Self {
             doc: uia
@@ -888,6 +918,12 @@ impl LoginUiaConditions {
                 .map_err(|e| e.to_string())?,
             text: uia
                 .CreatePropertyCondition(UIA_ControlTypePropertyId, v_text.as_ref())
+                .map_err(|e| e.to_string())?,
+            phone_number_id: uia
+                .CreatePropertyCondition(UIA_AutomationIdPropertyId, v_phone_id.as_ref())
+                .map_err(|e| e.to_string())?,
+            sms_pin_id: uia
+                .CreatePropertyCondition(UIA_AutomationIdPropertyId, v_sms_pin_id.as_ref())
                 .map_err(|e| e.to_string())?,
         })
     }
@@ -1280,11 +1316,39 @@ unsafe fn find_edit_in_container(
     }
 }
 
+unsafe fn find_visible_element_by_cond(
+    doc_opt: &Option<IUIAutomationElement>,
+    win: &IUIAutomationElement,
+    cond: &IUIAutomationCondition,
+) -> Option<IUIAutomationElement> {
+    let check_root = |root: &IUIAutomationElement| -> Option<IUIAutomationElement> {
+        let el = root.FindFirst(TreeScope_Descendants, cond).ok()?;
+        let enabled = el.CurrentIsEnabled().map(|b| b.as_bool()).unwrap_or(false);
+        if !enabled {
+            return None;
+        }
+        let rect = el.CurrentBoundingRectangle().ok()?;
+        if (rect.right - rect.left) < 12 || (rect.bottom - rect.top) < 8 {
+            return None;
+        }
+        Some(el)
+    };
+    if let Some(doc) = doc_opt {
+        if let Some(found) = check_root(doc) {
+            return Some(found);
+        }
+    }
+    check_root(win)
+}
+
 unsafe fn find_phone_edit(
     doc_opt: &Option<IUIAutomationElement>,
     win: &IUIAutomationElement,
     conds: &LoginUiaConditions,
 ) -> Option<IUIAutomationElement> {
+    if let Some(exact) = find_visible_element_by_cond(doc_opt, win, &conds.phone_number_id) {
+        return Some(exact);
+    }
     let kws = &["phone", "telepon", "ponsel", "nomor", "number"];
     if let Some(doc) = doc_opt {
         if let Some(found) = find_edit_in_container(doc, &conds.edit, false, kws, false) {
@@ -1292,6 +1356,21 @@ unsafe fn find_phone_edit(
         }
     }
     find_edit_in_container(win, &conds.edit, false, kws, true)
+}
+
+unsafe fn find_sms_code_edit(
+    doc_opt: &Option<IUIAutomationElement>,
+    win: &IUIAutomationElement,
+    conds: &LoginUiaConditions,
+) -> Option<IUIAutomationElement> {
+    if let Some(exact) = find_visible_element_by_cond(doc_opt, win, &conds.sms_pin_id) {
+        return Some(exact);
+    }
+    let kws = &["code", "kode", "enter", "verification", "verifikasi"];
+    match doc_opt {
+        Some(doc) => find_doc_edit(doc, conds, false, kws),
+        None => find_win_auth_edit(win, conds, false, kws),
+    }
 }
 
 unsafe fn find_doc_edit(
@@ -1492,6 +1571,44 @@ unsafe fn click_element_center(el: &IUIAutomationElement) {
     thread::sleep(Duration::from_millis(60));
 }
 
+unsafe fn force_foreground_window(hwnd_win: HWND) {
+    let _ = ShowWindow(hwnd_win, SW_RESTORE);
+    let fg = GetForegroundWindow();
+    let fg_tid = if !fg.0.is_null() {
+        GetWindowThreadProcessId(fg, None)
+    } else {
+        0
+    };
+    let cur_tid = GetCurrentThreadId();
+    if fg_tid != 0 && fg_tid != cur_tid {
+        let attached = AttachThreadInput(cur_tid, fg_tid, true).as_bool();
+        let _ = BringWindowToTop(hwnd_win);
+        let _ = SetForegroundWindow(hwnd_win);
+        if attached {
+            let _ = AttachThreadInput(cur_tid, fg_tid, false);
+        }
+    } else {
+        let _ = BringWindowToTop(hwnd_win);
+        let _ = SetForegroundWindow(hwnd_win);
+    }
+}
+
+unsafe fn read_uia_input_value(el: &IUIAutomationElement) -> String {
+    if let Ok(vp) = el.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId) {
+        if let Ok(v) = vp.CurrentValue() {
+            return v.to_string();
+        }
+    }
+    if let Ok(lp) =
+        el.GetCurrentPatternAs::<IUIAutomationLegacyIAccessiblePattern>(UIA_LegacyIAccessiblePatternId)
+    {
+        if let Ok(v) = lp.CurrentValue() {
+            return v.to_string();
+        }
+    }
+    String::new()
+}
+
 unsafe fn fill_uia_input(
     hwnd: isize,
     el: &IUIAutomationElement,
@@ -1502,26 +1619,43 @@ unsafe fn fill_uia_input(
     let vp_opt = el
         .GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
         .ok();
+    let lp_opt = el
+        .GetCurrentPatternAs::<IUIAutomationLegacyIAccessiblePattern>(UIA_LegacyIAccessiblePatternId)
+        .ok();
+
     if !force_keyboard {
+        // Layer 1: Focus + UIA ValuePattern::SetValue
         if let Some(ref vp) = vp_opt {
             let _ = el.SetFocus();
+            thread::sleep(Duration::from_millis(80));
             if vp.SetValue(&BSTR::from(value)).is_ok() {
                 thread::sleep(Duration::from_millis(150));
                 if is_password {
                     return true;
                 }
-                if let Ok(readback) = vp.CurrentValue() {
-                    if values_match_after_fill(value, &readback.to_string()) {
-                        return true;
-                    }
+                if values_match_after_fill(value, &read_uia_input_value(el)) {
+                    return true;
+                }
+            }
+        }
+        // Layer 2: UIA LegacyIAccessiblePattern::SetValue
+        if let Some(ref lp) = lp_opt {
+            if lp.SetValue(&BSTR::from(value)).is_ok() {
+                thread::sleep(Duration::from_millis(150));
+                if is_password {
+                    return true;
+                }
+                if values_match_after_fill(value, &read_uia_input_value(el)) {
+                    return true;
                 }
             }
         }
     }
 
+    // Layer 3: AttachThreadInput foreground + click center + Ctrl+A / Backspace / Unicode SendInput
     let hwnd_win = HWND(hwnd as *mut core::ffi::c_void);
-    let _ = ShowWindow(hwnd_win, SW_RESTORE);
-    let _ = SetForegroundWindow(hwnd_win);
+    force_foreground_window(hwnd_win);
+    thread::sleep(Duration::from_millis(80));
     click_element_center(el);
     let _ = el.SetFocus();
     thread::sleep(Duration::from_millis(120));
@@ -1531,21 +1665,24 @@ unsafe fn fill_uia_input(
     send_single_vk(VK_BACK);
     thread::sleep(Duration::from_millis(40));
     send_unicode_string(value);
-    thread::sleep(Duration::from_millis(150));
+    thread::sleep(Duration::from_millis(180));
 
-    if !is_password {
-        if let Some(ref vp) = vp_opt {
-            let matches = vp
-                .CurrentValue()
-                .map(|rb| values_match_after_fill(value, &rb.to_string()))
-                .unwrap_or(false);
-            if !matches {
-                let _ = vp.SetValue(&BSTR::from(value));
-                thread::sleep(Duration::from_millis(120));
-            }
-        }
+    if is_password {
+        return true;
     }
-    true
+    if values_match_after_fill(value, &read_uia_input_value(el)) {
+        return true;
+    }
+
+    // Last resort: ValuePattern / LegacyIAccessiblePattern after keyboard attempt
+    if let Some(ref vp) = vp_opt {
+        let _ = vp.SetValue(&BSTR::from(value));
+    }
+    if let Some(ref lp) = lp_opt {
+        let _ = lp.SetValue(&BSTR::from(value));
+    }
+    thread::sleep(Duration::from_millis(150));
+    values_match_after_fill(value, &read_uia_input_value(el))
 }
 
 unsafe fn navigate_via_address_bar(
@@ -2030,6 +2167,10 @@ pub(super) fn run_auto_login_worker(
             return;
         }
 
+        let phone_id_present = unsafe {
+            find_visible_element_by_cond(&doc_opt, &win, &conds.phone_number_id).is_some()
+        };
+
         // Post-login prompt 1: Recovery Info ("Make sure that you can always sign in")
         if let Some(doc) = doc_opt.as_ref() {
             if page_text.contains("make sure that you can always sign in")
@@ -2069,12 +2210,8 @@ pub(super) fn run_auto_login_worker(
                 }
             }
 
-            // Post-login prompt 2: Set home address (gds.google.com) / speedbump
-            if cur_url.contains("gds.google.com")
-                || cur_url.contains("/speedbump/")
-                || page_text.contains("set a home address")
-                || page_text.contains("tetapkan alamat rumah")
-            {
+            // Post-login prompt 2: Set home address (gds.google.com) / speedbump (never intercept IDV phone verification)
+            if should_skip_speedbump(&cur_url, &page_text, phone_id_present) {
                 gds_skip_attempts += 1;
                 mgr.update_job(&job_id, "running", "Melewati prompt alamat / speedbump Google...");
                 if gds_skip_attempts <= 2
@@ -2111,7 +2248,15 @@ pub(super) fn run_auto_login_worker(
         let click_root = doc_opt.as_ref().unwrap_or(&win);
 
         // Strict Phone Entry vs SMS OTP vs 2FA Authenticator (TOTP) classification
-        let challenge_kind = classify_google_challenge(&cur_url, &page_text);
+        let raw_challenge_kind = classify_google_challenge(&cur_url, &page_text);
+        let challenge_kind = if phone_id_present
+            && raw_challenge_kind != GoogleChallengeKind::QrVerify
+            && raw_challenge_kind != GoogleChallengeKind::SmsCode
+        {
+            GoogleChallengeKind::PhoneEntry
+        } else {
+            raw_challenge_kind
+        };
         let is_qr_verify_page = challenge_kind == GoogleChallengeKind::QrVerify;
         let is_phone_entry_page = challenge_kind == GoogleChallengeKind::PhoneEntry;
         let is_sms_code_page = challenge_kind == GoogleChallengeKind::SmsCode;
@@ -2190,24 +2335,7 @@ pub(super) fn run_auto_login_worker(
                         last_sms_poll_at = Instant::now();
                         match otpcepat_get_status(&otp_cfg.api_key, &oid) {
                             Ok(st) if st.received && !st.otp_code.is_empty() => {
-                                let code_ed_opt = match &doc_opt {
-                                    Some(doc) => unsafe {
-                                        find_doc_edit(
-                                            doc,
-                                            &conds,
-                                            false,
-                                            &["code", "kode", "enter", "verification", "verifikasi"],
-                                        )
-                                    },
-                                    None => unsafe {
-                                        find_win_auth_edit(
-                                            &win,
-                                            &conds,
-                                            false,
-                                            &["code", "kode", "enter", "verification", "verifikasi"],
-                                        )
-                                    },
-                                };
+                                let code_ed_opt = unsafe { find_sms_code_edit(&doc_opt, &win, &conds) };
                                 if let Some(code_ed) = code_ed_opt {
                                     mgr.update_job(
                                         &job_id,
@@ -2215,12 +2343,17 @@ pub(super) fn run_auto_login_worker(
                                         format!("OTP SMS OTPCepat diterima ({}) — mengisi kode...", st.otp_code),
                                     );
                                     unsafe {
-                                        fill_uia_input(target_hwnd, &code_ed, &st.otp_code, false, false);
-                                        if !click_exact_element(
-                                            click_root,
-                                            &conds,
-                                            &["next", "verify", "selanjutnya", "berikutnya", "verifikasi"],
-                                        ) {
+                                        let mut ok = fill_uia_input(target_hwnd, &code_ed, &st.otp_code, false, false);
+                                        if !ok {
+                                            ok = fill_uia_input(target_hwnd, &code_ed, &st.otp_code, false, true);
+                                        }
+                                        if ok
+                                            && !click_exact_element(
+                                                click_root,
+                                                &conds,
+                                                &["next", "verify", "selanjutnya", "berikutnya", "verifikasi"],
+                                            )
+                                        {
                                             let _ = code_ed.SetFocus();
                                             send_single_vk(VK_RETURN);
                                         }
@@ -2289,41 +2422,74 @@ pub(super) fn run_auto_login_worker(
                                 active_otp_order =
                                     Some((order.order_id, order.number.clone(), Instant::now()));
                                 last_sms_poll_at = Instant::now();
+                                // Re-acquire phoneNumberId fresh after blocking OTPCepat HTTP call
+                                let live_phone_ed = unsafe { find_phone_edit(&doc_opt, &win, &conds) }
+                                    .unwrap_or(phone_ed);
+                                let auto_id = unsafe {
+                                    live_phone_ed
+                                        .CurrentAutomationId()
+                                        .map(|b| b.to_string())
+                                        .unwrap_or_default()
+                                };
+                                let filled_vp = unsafe {
+                                    fill_uia_input(target_hwnd, &live_phone_ed, &formatted, false, false)
+                                };
+                                let filled_kb = if !filled_vp {
+                                    unsafe {
+                                        fill_uia_input(target_hwnd, &live_phone_ed, &formatted, false, true)
+                                    }
+                                } else {
+                                    false
+                                };
+                                let ok = filled_vp || filled_kb;
+                                let rb = unsafe { read_uia_input_value(&live_phone_ed) };
                                 mgr.logger.info(
                                     "login",
                                     format!(
-                                        "[{job_id}] Mengisi nomor OTPCepat ({formatted}) ke kolom '{col_name}'..."
+                                        "[{job_id}] Isi nomor OTPCepat ({formatted}) ke id='{auto_id}' name='{col_name}': ok={ok}, readback='{rb}'"
                                     ),
                                 );
-                                unsafe {
-                                    fill_uia_input(target_hwnd, &phone_ed, &formatted, false, false);
-                                    if !click_exact_element(
-                                        click_root,
-                                        &conds,
-                                        &[
-                                            "next",
-                                            "get code",
-                                            "send",
-                                            "selanjutnya",
-                                            "berikutnya",
-                                            "dapatkan kode",
-                                            "kirim",
-                                        ],
-                                    ) {
-                                        let _ = phone_ed.SetFocus();
-                                        send_single_vk(VK_RETURN);
+                                if ok {
+                                    unsafe {
+                                        if !click_exact_element(
+                                            click_root,
+                                            &conds,
+                                            &[
+                                                "next",
+                                                "get code",
+                                                "send",
+                                                "selanjutnya",
+                                                "berikutnya",
+                                                "dapatkan kode",
+                                                "kirim",
+                                            ],
+                                        ) {
+                                            let _ = live_phone_ed.SetFocus();
+                                            send_single_vk(VK_RETURN);
+                                        }
                                     }
+                                    mgr.update_job(
+                                        &job_id,
+                                        "running",
+                                        format!(
+                                            "Nomor OTPCepat ({}) dimasukkan — menunggu SMS OTP...",
+                                            order.number
+                                        ),
+                                    );
+                                    last_action_at = Instant::now();
+                                    thread::sleep(Duration::from_millis(3200));
+                                } else {
+                                    mgr.update_job(
+                                        &job_id,
+                                        "running",
+                                        format!(
+                                            "Nomor OTPCepat ({}) gagal terbaca di kolom '{col_name}' — mencoba isi ulang...",
+                                            order.number
+                                        ),
+                                    );
+                                    last_action_at = Instant::now();
+                                    thread::sleep(Duration::from_millis(1500));
                                 }
-                                mgr.update_job(
-                                    &job_id,
-                                    "running",
-                                    format!(
-                                        "Nomor OTPCepat ({}) dimasukkan — menunggu SMS OTP...",
-                                        order.number
-                                    ),
-                                );
-                                last_action_at = Instant::now();
-                                thread::sleep(Duration::from_millis(3200));
                                 continue;
                             }
                             Err(e) => {
@@ -2353,28 +2519,45 @@ pub(super) fn run_auto_login_worker(
                         continue;
                     }
                 } else if let Some((_oid, num, ordered_at)) = active_otp_order.clone() {
-                    if ordered_at.elapsed() >= Duration::from_secs(6) && phone_refill_attempts < 1 {
+                    if ordered_at.elapsed() >= Duration::from_secs(4) && phone_refill_attempts < 2 {
                         let phone_ed_opt = unsafe { find_phone_edit(&doc_opt, &win, &conds) };
                         if let Some(phone_ed) = phone_ed_opt {
                             let formatted = format_phone_for_google(&num);
+                            let auto_id = unsafe {
+                                phone_ed
+                                    .CurrentAutomationId()
+                                    .map(|b| b.to_string())
+                                    .unwrap_or_default()
+                            };
                             phone_refill_attempts += 1;
-                            unsafe {
-                                fill_uia_input(target_hwnd, &phone_ed, &formatted, false, true);
-                                if !click_exact_element(
-                                    click_root,
-                                    &conds,
-                                    &[
-                                        "next",
-                                        "get code",
-                                        "send",
-                                        "selanjutnya",
-                                        "berikutnya",
-                                        "dapatkan kode",
-                                        "kirim",
-                                    ],
-                                ) {
-                                    let _ = phone_ed.SetFocus();
-                                    send_single_vk(VK_RETURN);
+                            let ok = unsafe {
+                                fill_uia_input(target_hwnd, &phone_ed, &formatted, false, true)
+                            };
+                            let rb = unsafe { read_uia_input_value(&phone_ed) };
+                            mgr.logger.info(
+                                "login",
+                                format!(
+                                    "[{job_id}] Refill nomor OTPCepat ({formatted}) #{phone_refill_attempts} ke id='{auto_id}': ok={ok}, readback='{rb}'"
+                                ),
+                            );
+                            if ok {
+                                unsafe {
+                                    if !click_exact_element(
+                                        click_root,
+                                        &conds,
+                                        &[
+                                            "next",
+                                            "get code",
+                                            "send",
+                                            "selanjutnya",
+                                            "berikutnya",
+                                            "dapatkan kode",
+                                            "kirim",
+                                        ],
+                                    ) {
+                                        let _ = phone_ed.SetFocus();
+                                        send_single_vk(VK_RETURN);
+                                    }
                                 }
                             }
                             mgr.update_job(
@@ -3180,5 +3363,34 @@ mod tests {
                 false,
             ));
         }
+    }
+
+    #[test]
+    fn test_should_skip_speedbump() {
+        assert!(!should_skip_speedbump(
+            "https://accounts.google.com/signin/v2/speedbump/idvchallenge?tl=abc",
+            "verify it's you",
+            false,
+        ));
+        assert!(!should_skip_speedbump(
+            "https://accounts.google.com/signin/v2/speedbump/anything?tl=abc",
+            "verify it's you",
+            true,
+        ));
+        assert!(!should_skip_speedbump(
+            "https://accounts.google.com/signin/v2/speedbump/anything?tl=abc",
+            "enter a phone number to get a text message",
+            false,
+        ));
+        assert!(should_skip_speedbump(
+            "https://gds.google.com/web/homeaddress",
+            "home address",
+            false,
+        ));
+        assert!(should_skip_speedbump(
+            "https://accounts.google.com/signin/v2/speedbump/gaplustos",
+            "set a home address",
+            false,
+        ));
     }
 }
